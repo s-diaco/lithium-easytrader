@@ -3,6 +3,7 @@
 
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const announcer = document.getElementById("a11y-announcer");
+  const getLang = () => (document.documentElement.lang === "fa" ? "fa" : "en");
 
   // 1. Attach CSRF token header automatically to all HTMX requests
   document.body.addEventListener("htmx:configRequest", (event) => {
@@ -19,10 +20,15 @@
     const input = document.getElementById(targetId);
     if (!input) return;
     const showing = input.type === "text";
+    const isFa = getLang() === "fa";
+    const showText = toggle.dataset.labelShow || (isFa ? "نمایش" : "Show");
+    const hideText = toggle.dataset.labelHide || (isFa ? "پنهان" : "Hide");
+    const showAria = toggle.dataset.ariaShow || (isFa ? "نمایش رمز عبور" : "Show password");
+    const hideAria = toggle.dataset.ariaHide || (isFa ? "پنهان کردن رمز عبور" : "Hide password");
     input.type = showing ? "password" : "text";
     toggle.setAttribute("aria-pressed", String(!showing));
-    toggle.setAttribute("aria-label", showing ? "Show password" : "Hide password");
-    toggle.textContent = showing ? "Show" : "Hide";
+    toggle.setAttribute("aria-label", showing ? showAria : hideAria);
+    toggle.textContent = showing ? showText : hideText;
   });
 
   // 3. Native <dialog> confirmation for HTMX requests & regular forms
@@ -75,7 +81,10 @@
     const btn = event.target.closest("[data-screenshot]");
     if (!btn || !screenshotDialog) return;
     const src = btn.getAttribute("data-screenshot") || "";
-    const title = btn.getAttribute("data-screenshot-title") || "Execution Artifact";
+    const defaultTitle =
+      screenshotDialog.dataset.defaultTitle ||
+      (getLang() === "fa" ? "تصویر ثبت‌شده اجرا" : "Execution Artifact");
+    const title = btn.getAttribute("data-screenshot-title") || defaultTitle;
     screenshotTitle.textContent = title;
     screenshotImg.src = src;
     screenshotCaption.textContent = src;
@@ -139,7 +148,7 @@
   };
 
   const syncFieldState = (el, announce = false) => {
-    if (!el || !el.matches?.("input, select, textarea")) return;
+    if (!el || !el.matches?.("input, select:not(.lang-select), textarea")) return;
     const invalid = supportsUserInvalid
       ? el.matches(":user-invalid")
       : Boolean(dirtyState.get(el)?.hasBlurred && !el.validity.valid);
@@ -164,7 +173,7 @@
   };
 
   const initFields = (root = document) => {
-    root.querySelectorAll("input, select, textarea").forEach((el) => {
+    root.querySelectorAll("input, select:not(.lang-select), textarea").forEach((el) => {
       if (!el.hasAttribute("aria-invalid")) el.setAttribute("aria-invalid", "false");
     });
   };
@@ -174,7 +183,7 @@
     "blur",
     (e) => {
       const el = e.target;
-      if (!el.matches?.("input, select, textarea")) return;
+      if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
       const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
       st.hasBlurred = true;
       dirtyState.set(el, st);
@@ -185,11 +194,21 @@
 
   document.addEventListener("input", (e) => {
     const el = e.target;
-    if (!el.matches?.("input, select, textarea")) return;
+    if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
     const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
     st.hasInteracted = true;
     dirtyState.set(el, st);
     syncFieldState(el, false);
+  });
+
+  document.addEventListener("change", (e) => {
+    const el = e.target;
+    if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
+    const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
+    st.hasInteracted = true;
+    st.hasBlurred = true;
+    dirtyState.set(el, st);
+    syncFieldState(el, true);
   });
 
   document.addEventListener(
@@ -199,6 +218,26 @@
       dirtyState.set(el, { hasInteracted: true, hasBlurred: true });
       announced.add(el);
       syncFieldState(el, false);
+    },
+    true
+  );
+
+  document.addEventListener(
+    "reset",
+    (e) => {
+      const form = e.target;
+      if (!form?.elements) return;
+      setTimeout(() => {
+        for (const el of form.elements) {
+          dirtyState.delete(el);
+          announced.delete(el);
+          el.classList?.remove("user-invalid-fallback", "user-valid-fallback");
+          if (el.matches?.("input, select:not(.lang-select), textarea")) {
+            el.setAttribute("aria-invalid", "false");
+            linkError(el, false);
+          }
+        }
+      });
     },
     true
   );
@@ -238,18 +277,37 @@
       if (Number.isFinite(targetMs)) {
         const diffS = Math.floor((targetMs - nowMs) / 1000);
         if (diffS <= 0) {
-          cdEl.textContent = "Triggering / window active";
+          cdEl.textContent =
+            cdEl.dataset.activeText ||
+            (getLang() === "fa" ? "در حال اجرا / بازه فعال" : "Triggering / window active");
         } else {
           const hrs = Math.floor(diffS / 3600);
           const mins = Math.floor((diffS % 3600) / 60);
           const secs = diffS % 60;
-          cdEl.textContent = `in ${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+          if (getLang() === "fa") {
+            cdEl.textContent = `تا ${hrs} ساعت و ${String(mins).padStart(2, "0")} دقیقه و ${String(secs).padStart(2, "0")} ثانیه`;
+          } else {
+            cdEl.textContent = `in ${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+          }
         }
       }
     }
   };
 
   setInterval(updateClockAndCountdown, 1000);
+  document.body.addEventListener("htmx:beforeSwap", (event) => {
+    const status = event.detail.xhr?.status;
+    if (status === 400 || status === 403 || status === 404 || status === 409 || status === 422) {
+      event.detail.shouldSwap = true;
+      event.detail.isError = false;
+    }
+  });
+  document.body.addEventListener("htmx:afterRequest", (event) => {
+    const elt = event.detail.elt;
+    if (event.detail.successful && elt?.dataset?.resetOnSuccess === "true") {
+      elt.reset();
+    }
+  });
   document.body.addEventListener("htmx:afterSwap", () => {
     syncServerClockOffset();
     updateClockAndCountdown();

@@ -4,8 +4,12 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 
 ## Key Features
 
-- **Low Memory Footprint (~50–80 MB idle)**: Single Python container (`uvicorn --workers 1`) running FastAPI, HTMX, Jinja2, SQLite (WAL), and one precision `asyncio` scheduler. Playwright Chromium launches **only on demand** around check/pre-warm windows and shuts down immediately afterward.
-- **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Log in interactively on your local workstation (`lithium-easytrader login`), then upload the `0600`-protected `storage_state.json` via the authenticated Web Dashboard.
+- **Low Memory Footprint (~50–80 MB idle)**: Single Python container (`uvicorn --workers 1`) running FastAPI, HTMX, Jinja2, SQLite (WAL), and one precision `asyncio` scheduler. Playwright Chromium launches **only on demand** around check/pre-warm windows (sharing one Chromium process across isolated per-user `BrowserContext`s) and shuts down immediately afterward.
+- **Multi-Tenant Control Plane**:
+  - `.env` (`DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD_HASH`) bootstraps the initial `admin` account on startup.
+  - Admins can add, enable/disable, promote/demote, reset passwords for, or remove users via the Dashboard (**Admin: Multi-Tenant User Management**) or CLI (`create-user`, `list-users`, `set-password`, `set-user-status`).
+  - Each user gets an isolated order ledger, `0600`-protected `data/sessions/user_<id>.json`, scoped execution screenshots, per-user **Kill Switch**, and optional personal **Telegram Chat ID** (while global `FORCE_DRY_RUN` still applies).
+- **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Each user logs in interactively on their local workstation (`lithium-easytrader login`), then uploads their own `storage_state.json` via the authenticated Web Dashboard.
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
@@ -122,3 +126,18 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
 3. **Run a Dry-Run Order**: Schedule a test order 2–3 minutes ahead with `dry_run: true`, confirm the pre-warm screenshot shows the exact right symbol, side, quantity, and price, and confirm `DRY_RUN_DONE` completes cleanly near `0 ms` drift.
 4. **Confirm NTP Sync**: Verify the Dashboard **NTP Clock Sync** card reports `SYNCHRONIZED`.
 5. Only then set `FORCE_DRY_RUN=false` in `.env` and restart (`docker compose up -d`), keeping `max_total_value` tight on every live order.
+
+---
+
+## Managing Multiple Users
+
+1. **Sign in as Admin** using the initial account bootstrapped from `DASHBOARD_USERNAME` and `DASHBOARD_PASSWORD_HASH` in `.env`.
+2. **Add users** in the Dashboard under **Admin: Multi-Tenant User Management**, or via CLI:
+   ```bash
+   lithium-easytrader create-user --username alice --role user --telegram-chat-id 123456789
+   lithium-easytrader list-users
+   lithium-easytrader set-password --username alice
+   lithium-easytrader set-user-status --username alice --disable
+   ```
+3. **Per-user EasyTrader session:** Each user runs `lithium-easytrader login` locally (or `lithium-easytrader login --user alice` on the same machine), signs into their own EasyTrader account, and uploads their `storage_state.json` inside their own Dashboard.
+4. **Alerts & passwords:** Each user can set or clear their own **Personal Telegram Chat ID** and update their password from **Account & Telegram Alerts** (`TELEGRAM_BOT_TOKEN` must still be set in `.env` for Telegram delivery).

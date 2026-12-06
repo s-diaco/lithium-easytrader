@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import time
 from collections import defaultdict, deque
@@ -14,12 +15,26 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SESSION_TTL_SECONDS = 12 * 3600
+USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,31}$")
+# Valid scrypt hash used for constant-time dummy checks when username is unknown
+DUMMY_SCRYPT_HASH = (
+    "$scrypt$n=16384,r=8,p=1$AAAAAAAAAAAAAAAAAAAAAA==$"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
 
 
-def hash_password(password: str) -> str:
-    """Hash a plaintext password using memory-hard scrypt in portable string format."""
-    if len(password) < 8:
-        raise ValueError("Password must be at least 8 characters long")
+def normalize_username(username: str) -> str:
+    """Normalize and validate a dashboard username for safe DB and filesystem use."""
+    cleaned = username.strip().lower()
+    if ".." in cleaned or not USERNAME_RE.match(cleaned):
+        raise ValueError(
+            "Username must be 2–32 chars (lowercase letters, digits, _, ., -) "
+            "starting with a letter or digit, without '..'"
+        )
+    return cleaned
+
+
+def _scrypt_encode(password: str) -> str:
     salt = secrets.token_bytes(16)
     digest = hashlib.scrypt(
         password.encode("utf-8"),
@@ -32,6 +47,13 @@ def hash_password(password: str) -> str:
     salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii")
     hash_b64 = base64.urlsafe_b64encode(digest).decode("ascii")
     return f"$scrypt$n={SCRYPT_N},r={SCRYPT_R},p={SCRYPT_P}${salt_b64}${hash_b64}"
+
+
+def hash_password(password: str, *, min_length: int = 8) -> str:
+    """Hash a plaintext password using memory-hard scrypt in portable string format."""
+    if len(password) < min_length:
+        raise ValueError(f"Password must be at least {min_length} characters long")
+    return _scrypt_encode(password)
 
 
 def verify_scrypt_hash(password: str, encoded: str) -> bool:
@@ -75,6 +97,14 @@ def verify_credentials(
     else:
         pass_ok = False
     return user_ok and pass_ok
+
+
+def verify_user_password(password: str, password_hash: str | None) -> bool:
+    """Verify a plaintext password against a stored hash (constant-time dummy fallback)."""
+    if not password_hash or not password_hash.strip():
+        verify_scrypt_hash(password, DUMMY_SCRYPT_HASH)
+        return False
+    return verify_scrypt_hash(password, password_hash)
 
 
 def create_session_token(username: str, secret: str, ttl_seconds: int = SESSION_TTL_SECONDS) -> str:

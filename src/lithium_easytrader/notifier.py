@@ -35,10 +35,18 @@ class TelegramNotifier:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.bot_token and self.chat_id)
+        return bool(self.bot_token)
 
-    async def notify(self, title: str, message: str, level: str = "INFO") -> None:
-        if not self.enabled:
+    async def send_to(
+        self,
+        title: str,
+        message: str,
+        *,
+        level: str = "INFO",
+        chat_id: str | None = None,
+    ) -> None:
+        target_chat_id = (chat_id if chat_id is not None else self.chat_id).strip()
+        if not self.bot_token or not target_chat_id:
             return
         text = f"[{level.upper()}] {title}\n{message}"
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
@@ -47,7 +55,7 @@ class TelegramNotifier:
                 resp = await client.post(
                     url,
                     json={
-                        "chat_id": self.chat_id,
+                        "chat_id": target_chat_id,
                         "text": text[:4000],
                         "disable_web_page_preview": True,
                     },
@@ -61,6 +69,9 @@ class TelegramNotifier:
         except Exception as exc:
             logger.warning("Telegram alert error: %s", exc)
 
+    async def notify(self, title: str, message: str, level: str = "INFO") -> None:
+        await self.send_to(title, message, level=level)
+
 
 class CompositeNotifier:
     """Fans out alerts across multiple configured notifiers."""
@@ -69,9 +80,24 @@ class CompositeNotifier:
         self._notifiers = notifiers
 
     async def notify(self, title: str, message: str, level: str = "INFO") -> None:
+        await self.notify_user(title, message, level=level, chat_id="")
+
+    async def notify_user(
+        self,
+        title: str,
+        message: str,
+        *,
+        level: str = "INFO",
+        chat_id: str = "",
+    ) -> None:
+        """Deliver alert to console + per-user Telegram chat ID (falling back to global chat)."""
         for notifier in self._notifiers:
             try:
-                await notifier.notify(title, message, level=level)
+                if isinstance(notifier, TelegramNotifier):
+                    target = chat_id.strip() or notifier.chat_id
+                    await notifier.send_to(title, message, level=level, chat_id=target)
+                else:
+                    await notifier.notify(title, message, level=level)
             except Exception as exc:
                 logger.warning("Notifier %s raised unexpectedly: %s", type(notifier).__name__, exc)
 

@@ -169,9 +169,18 @@ class Settings(BaseSettings):
     def storage_state_path(self) -> Path:
         return self.data_dir / "storage_state.json"
 
+    @property
+    def sessions_dir(self) -> Path:
+        return self.data_dir / "sessions"
+
+    def user_storage_state_path(self, user_id: int) -> Path:
+        """Return per-user EasyTrader storage_state.json path inside sessions_dir."""
+        return self.sessions_dir / f"user_{user_id}.json"
+
     def ensure_directories(self) -> None:
         """Create required runtime directories safely."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
 
     def effective_session_secret(self) -> str:

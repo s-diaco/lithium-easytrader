@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import Settings
 from lithium_easytrader.web.app import create_app
+from lithium_easytrader.web.i18n import TRANSLATIONS
 
 
 def _make_client(tmp_path: Path) -> tuple[TestClient, Settings]:
@@ -137,8 +138,9 @@ def test_login_rate_limit_csrf_and_order_workflow(tmp_path: Path) -> None:
             headers={"HX-Request": "true"},
         )
         assert good_upload.status_code == 200
-        assert settings2.storage_state_path.exists()
-        mode = settings2.storage_state_path.stat().st_mode & 0o777
+        admin_state = settings2.user_storage_state_path(1)
+        assert admin_state.exists()
+        mode = admin_state.stat().st_mode & 0o777
         assert mode == 0o600
 
         # Artifact path traversal blocked
@@ -152,3 +154,335 @@ def test_login_rate_limit_csrf_and_order_workflow(tmp_path: Path) -> None:
         assert art.status_code == 200
         assert art.headers["content-type"] == "image/png"
         assert os.path.basename(str(sample_png)) == "sample_shot.png"
+
+
+def test_i18n_translation_keys_match() -> None:
+    en_keys = set(TRANSLATIONS["en"].keys())
+    fa_keys = set(TRANSLATIONS["fa"].keys())
+    assert en_keys == fa_keys
+    for key in en_keys:
+        if key == "login_subtitle_after":
+            continue
+        assert TRANSLATIONS["en"][key].strip(), f"Empty EN translation for {key}"
+        assert TRANSLATIONS["fa"][key].strip(), f"Empty FA translation for {key}"
+
+
+def test_language_select_switching_persists_across_login_and_partials(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    with client:
+        # Default is English LTR with language select present on /login
+        login_en = client.get("/login")
+        assert login_en.status_code == 200
+        assert '<html lang="en" dir="ltr">' in login_en.text
+        assert 'id="lang-select"' in login_en.text
+        assert '<option value="en" lang="en" selected>' in login_en.text
+        assert '<option value="fa" lang="fa" >' in login_en.text
+        login_csrf = _extract_csrf(login_en.text)
+
+        # Invalid CSRF on /language is rejected
+        bad_csrf = client.post(
+            "/language",
+            data={"lang": "fa", "csrf_token": "bogus"},
+            follow_redirects=False,
+        )
+        assert bad_csrf.status_code == 403
+
+        # Unsupported language code is rejected
+        bad_lang = client.post(
+            "/language",
+            data={"lang": "de", "csrf_token": login_csrf},
+            follow_redirects=False,
+        )
+        assert bad_lang.status_code == 400
+
+        # Switch to Persian on /login
+        to_fa = client.post(
+            "/language",
+            data={"lang": "fa", "csrf_token": login_csrf},
+            follow_redirects=False,
+        )
+        assert to_fa.status_code == 303
+        assert to_fa.headers["location"] == "/login"
+        assert client.cookies.get("le_lang") == "fa"
+
+        login_fa = client.get("/login")
+        assert login_fa.status_code == 200
+        assert '<html lang="fa" dir="rtl">' in login_fa.text
+        assert '<option value="fa" lang="fa" selected>' in login_fa.text
+        assert "نام کاربری" in login_fa.text
+        assert "رمز عبور" in login_fa.text
+
+        # Sign in and verify Persian persists across dashboard & HTMX partials
+        login_csrf_fa = _extract_csrf(login_fa.text)
+        logged_in = client.post(
+            "/login",
+            data={
+                "username": "admin",
+                "password": "TestPass1234!",
+                "csrf_token": login_csrf_fa,
+            },
+            follow_redirects=False,
+        )
+        assert logged_in.status_code == 303
+        assert logged_in.headers["location"] == "/"
+
+        dash_fa = client.get("/")
+        assert dash_fa.status_code == 200
+        assert '<html lang="fa" dir="rtl">' in dash_fa.text
+        assert "زمان‌بندی سفارش جدید" in dash_fa.text
+        assert "سفارش‌های زمان‌بندی‌شده و اجراشده" in dash_fa.text
+        dash_csrf = _extract_csrf(dash_fa.text)
+
+        create_fa = client.post(
+            "/orders",
+            data={
+                "csrf_token": dash_csrf,
+                "order_id": "fa-test-1",
+                "symbol": "فولاد",
+                "side": "buy",
+                "quantity": "10",
+                "price": "5000",
+                "execute_at": "2026-12-07T08:45:00+03:30",
+                "dry_run": "true",
+                "enabled": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert create_fa.status_code == 200
+        assert "fa-test-1" in create_fa.text
+        assert "ثبت شد" in create_fa.text
+        assert "خرید" in create_fa.text
+        assert "در انتظار" in create_fa.text
+
+        status_fa = client.get("/partials/status")
+        assert status_fa.status_code == 200
+        assert "ساعت سرور (تهران)" in status_fa.text
+
+        logs_fa = client.get("/partials/logs")
+        assert logs_fa.status_code == 200
+        assert "جزئیات" in logs_fa.text
+
+        # Switch back to English from dashboard
+        to_en = client.post(
+            "/language",
+            data={"lang": "en", "csrf_token": dash_csrf},
+            follow_redirects=False,
+        )
+        assert to_en.status_code == 303
+        assert to_en.headers["location"] == "/"
+        assert client.cookies.get("le_lang") == "en"
+
+        dash_en = client.get("/")
+        assert dash_en.status_code == 200
+        assert '<html lang="en" dir="ltr">' in dash_en.text
+        assert "Schedule New Order" in dash_en.text
+        assert "Scheduled &amp; Executed Orders" in dash_en.text
+
+
+def _login_client(client: TestClient, username: str, password: str) -> str:
+    login_page = client.get("/login")
+    assert login_page.status_code == 200
+    login_csrf = _extract_csrf(login_page.text)
+    resp = client.post(
+        "/login",
+        data={"username": username, "password": password, "csrf_token": login_csrf},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    dash = client.get("/")
+    assert dash.status_code == 200
+    return _extract_csrf(dash.text)
+
+
+def test_multi_tenant_user_management_and_isolation(tmp_path: Path) -> None:
+    # Seed a legacy storage_state.json to verify automatic migration to admin session
+    legacy_dir = tmp_path / "data"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "storage_state.json").write_text(
+        '{"cookies":[{"name":"legacy","value":"1","domain":"d.easytrader.ir","path":"/"}],"origins":[]}',
+        encoding="utf-8",
+    )
+
+    admin_client, settings = _make_client(tmp_path)
+    with admin_client:
+        admin_csrf = _login_client(admin_client, "admin", "TestPass1234!")
+        assert settings.user_storage_state_path(1).exists()
+
+        # Admin creates two regular users: alice and bob
+        create_alice = admin_client.post(
+            "/admin/users",
+            data={
+                "csrf_token": admin_csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+                "telegram_chat_id": "100001",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert create_alice.status_code == 200
+        assert "alice" in create_alice.text
+
+        create_bob = admin_client.post(
+            "/admin/users",
+            data={
+                "csrf_token": admin_csrf,
+                "username": "bob",
+                "password": "BobPass1234!",
+                "role": "user",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert create_bob.status_code == 200
+        assert "bob" in create_bob.text
+
+        # Duplicate username rejected with 409
+        dup = admin_client.post(
+            "/admin/users",
+            data={
+                "csrf_token": admin_csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert dup.status_code == 409
+
+        # Admin cannot disable themselves
+        self_dis = admin_client.post(
+            "/admin/users/1/toggle-enabled",
+            data={"csrf_token": admin_csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert self_dis.status_code == 400
+
+        # Sign in as Alice in a separate client
+        app = admin_client.app
+        alice_client = TestClient(app)
+        bob_client = TestClient(app)
+        with alice_client, bob_client:
+            alice_csrf = _login_client(alice_client, "alice", "AlicePass123!")
+            bob_csrf = _login_client(bob_client, "bob", "BobPass1234!")
+
+            # Non-admin cannot access admin panel or user management endpoints
+            alice_dash = alice_client.get("/").text
+            assert 'id="admin-users-section"' not in alice_dash
+            assert alice_client.get("/partials/users").status_code == 403
+            assert (
+                alice_client.post(
+                    "/admin/users",
+                    data={
+                        "csrf_token": alice_csrf,
+                        "username": "eve",
+                        "password": "EvePass1234!",
+                        "role": "user",
+                    },
+                    headers={"HX-Request": "true"},
+                ).status_code
+                == 403
+            )
+
+            # Both Alice and Bob create an order with the same order_id ("open-1")
+            for c, csrf_tok, sym in (
+                (alice_client, alice_csrf, "فولاد"),
+                (bob_client, bob_csrf, "شستا"),
+            ):
+                r = c.post(
+                    "/orders",
+                    data={
+                        "csrf_token": csrf_tok,
+                        "order_id": "open-1",
+                        "symbol": sym,
+                        "side": "buy",
+                        "quantity": "10",
+                        "price": "5000",
+                        "execute_at": "2026-12-07T08:45:00+03:30",
+                        "dry_run": "true",
+                        "enabled": "true",
+                    },
+                    headers={"HX-Request": "true"},
+                )
+                assert r.status_code == 200
+
+            # Alice sees only فولاد, Bob sees only شستا, Admin sees neither
+            assert "فولاد" in alice_client.get("/partials/orders").text
+            assert "شستا" not in alice_client.get("/partials/orders").text
+            assert "شستا" in bob_client.get("/partials/orders").text
+            assert "فولاد" not in bob_client.get("/partials/orders").text
+            assert "open-1" not in admin_client.get("/partials/orders").text
+
+            # Alice uploads her own storage_state.json -> user_2.json, not Bob's user_3.json
+            up = alice_client.post(
+                "/session/upload",
+                data={"csrf_token": alice_csrf},
+                files={
+                    "state_file": (
+                        "storage_state.json",
+                        b'{"cookies":[{"name":"alice","value":"1","domain":"d.easytrader.ir","path":"/"}],"origins":[]}',
+                        "application/json",
+                    )
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert up.status_code == 200
+            assert settings.user_storage_state_path(2).exists()
+            assert not settings.user_storage_state_path(3).exists()
+
+            # Tenant artifact isolation: Bob cannot fetch Alice's u2__* screenshot
+            alice_shot = settings.artifacts_dir / "u2__open-1_prewarm.png"
+            alice_shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            assert alice_client.get("/artifacts/u2__open-1_prewarm.png").status_code == 200
+            assert bob_client.get("/artifacts/u2__open-1_prewarm.png").status_code == 403
+            assert admin_client.get("/artifacts/u2__open-1_prewarm.png").status_code == 403
+
+            # Alice updates her Telegram ID and password
+            tg_resp = alice_client.post(
+                "/account/telegram",
+                data={"csrf_token": alice_csrf, "telegram_chat_id": "777888"},
+                headers={"HX-Request": "true"},
+            )
+            assert tg_resp.status_code == 200
+            assert "777888" in tg_resp.text
+
+            pw_resp = alice_client.post(
+                "/account/password",
+                data={
+                    "csrf_token": alice_csrf,
+                    "current_password": "AlicePass123!",
+                    "new_password": "AliceNewPass99!",
+                    "confirm_password": "AliceNewPass99!",
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert pw_resp.status_code == 200
+
+            # Admin disables Alice -> Alice's active session immediately becomes 401/redirected
+            dis = admin_client.post(
+                "/admin/users/2/toggle-enabled",
+                data={"csrf_token": admin_csrf},
+                headers={"HX-Request": "true"},
+            )
+            assert dis.status_code == 200
+            assert alice_client.get("/", follow_redirects=False).status_code == 303
+
+            # Disabled Alice gets 403 even with her new password
+            alice_login_page = alice_client.get("/login")
+            dis_login = alice_client.post(
+                "/login",
+                data={
+                    "username": "alice",
+                    "password": "AliceNewPass99!",
+                    "csrf_token": _extract_csrf(alice_login_page.text),
+                },
+            )
+            assert dis_login.status_code == 403
+
+            # Admin deletes Alice -> removes Alice and her user_2.json file
+            del_resp = admin_client.post(
+                "/admin/users/2/delete",
+                data={"csrf_token": admin_csrf},
+                headers={"HX-Request": "true"},
+            )
+            assert del_resp.status_code == 200
+            assert not settings.user_storage_state_path(2).exists()

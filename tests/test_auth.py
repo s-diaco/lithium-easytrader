@@ -5,10 +5,12 @@ from lithium_easytrader.auth import (
     create_csrf_token,
     create_session_token,
     hash_password,
+    normalize_username,
     verify_credentials,
     verify_csrf_token,
     verify_scrypt_hash,
     verify_session_token,
+    verify_user_password,
 )
 
 
@@ -50,3 +52,18 @@ def test_login_rate_limiter() -> None:
     assert rl.is_blocked(key) is True
     rl.reset(key)
     assert rl.is_blocked(key) is False
+
+
+def test_normalize_username_and_verify_user_password() -> None:
+    assert normalize_username("  Alice_01 ") == "alice_01"
+    assert normalize_username("trader.ali-2") == "trader.ali-2"
+
+    for bad in ("a", "../etc", "user..name", "bad user", "_leading", "a/b"):
+        with pytest.raises(ValueError):
+            normalize_username(bad)
+
+    hashed = hash_password("SecurePass99!")
+    assert verify_user_password("SecurePass99!", hashed) is True
+    assert verify_user_password("wrong", hashed) is False
+    assert verify_user_password("anything", None) is False
+    assert verify_user_password("anything", "") is False

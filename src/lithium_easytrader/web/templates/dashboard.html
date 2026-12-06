@@ -1,23 +1,29 @@
 {% extends "base.html" %}
-{% block title %}Dashboard | lithium-easytrader{% endblock %}
+{% block title %}{{ t.dashboard_page_title }}{% endblock %}
 
 {% block body %}
 <header class="topbar">
   <div class="container topbar-inner">
     <div class="brand">
-      <h1>lithium-easytrader</h1>
-      <span class="badge badge-neutral">d.easytrader.ir</span>
+      <h1 dir="ltr">{{ t.app_name }}</h1>
+      <span class="badge badge-neutral" dir="ltr">d.easytrader.ir</span>
       {% if settings.force_dry_run %}
-      <span class="badge badge-warning">GLOBAL FORCE_DRY_RUN=ON</span>
+      <span class="badge badge-warning">{{ t.badge_force_dry_run }}</span>
       {% else %}
-      <span class="badge badge-danger">LIVE SUBMISSION ALLOWED</span>
+      <span class="badge badge-danger">{{ t.badge_live_allowed }}</span>
       {% endif %}
     </div>
-    <nav aria-label="Account controls" class="topbar-actions">
-      <span class="muted">Signed in as <strong>{{ user }}</strong></span>
+    <nav aria-label="{{ t.nav_account_label }}" class="topbar-actions">
+      {% include "partials/language_select.html" %}
+      <span class="muted">
+        {{ t.signed_in_as }} <strong dir="ltr">{{ user.username }}</strong>
+        {% if user.is_admin %}
+        <span class="badge badge-info">{{ t.badge_admin }}</span>
+        {% endif %}
+      </span>
       <form action="/logout" method="POST">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn btn-secondary">Log out</button>
+        <button type="submit" class="btn btn-secondary">{{ t.logout }}</button>
       </form>
     </nav>
   </div>
@@ -31,9 +37,9 @@
     {% include "partials/status_bar.html" %}
   </div>
 
-  <section class="grid-two" aria-label="Order creation and session tools">
+  <section class="grid-two" aria-label="{{ t.section_tools_label }}">
     <article class="card">
-      <h2 id="create-order-heading">Schedule New Order</h2>
+      <h2 id="create-order-heading">{{ t.create_order_heading }}</h2>
       <form
         id="create-order-form"
         action="/orders"
@@ -48,12 +54,13 @@
 
         <div class="field-row">
           <div class="field">
-            <label for="order-id">Order ID <span aria-hidden="true">*</span></label>
-            <span id="order-id-hint" class="hint">Unique key: letters, digits, <code>_</code>, <code>.</code>, <code>-</code></span>
+            <label for="order-id">{{ t.order_id_label }} <span aria-hidden="true">*</span></label>
+            <span id="order-id-hint" class="hint">{{ t.order_id_hint }} <code>_</code>{{ t.list_sep }} <code>.</code>{{ t.list_sep }} <code>-</code></span>
             <input
               type="text"
               id="order-id"
               name="order_id"
+              dir="ltr"
               required
               pattern="[A-Za-z0-9_.-]{1,64}"
               autocorrect="off"
@@ -61,53 +68,55 @@
               spellcheck="false"
               aria-describedby="order-id-hint"
               data-error="order-id-err"
-              placeholder="foolad-open-01"
+              placeholder="{{ t.order_id_placeholder }}"
             >
             <div id="order-id-err" class="error-msg">
-              <span role="img" aria-label="Error">!</span> Use 1–64 letters, digits, underscores, dots, or hyphens.
+              <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.order_id_err }}
             </div>
           </div>
 
           <div class="field">
-            <label for="order-symbol">Symbol <span aria-hidden="true">*</span></label>
-            <span id="order-symbol-hint" class="hint">Exact EasyTrader ticker (e.g. فولاد)</span>
+            <label for="order-symbol">{{ t.symbol_label }} <span aria-hidden="true">*</span></label>
+            <span id="order-symbol-hint" class="hint">{{ t.symbol_hint }}</span>
             <input
               type="text"
               id="order-symbol"
               name="symbol"
+              dir="auto"
               required
               maxlength="32"
               aria-describedby="order-symbol-hint"
               data-error="order-symbol-err"
-              placeholder="فولاد"
+              placeholder="{{ t.symbol_placeholder }}"
             >
             <div id="order-symbol-err" class="error-msg">
-              <span role="img" aria-label="Error">!</span> Symbol is required.
+              <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.symbol_err }}
             </div>
           </div>
         </div>
 
         <fieldset class="radio-fieldset">
-          <legend>Side <span aria-hidden="true">*</span></legend>
+          <legend>{{ t.side_legend }} <span aria-hidden="true">*</span></legend>
           <div class="radio-group">
             <div class="radio-option">
               <input type="radio" id="side-buy" name="side" value="buy" checked required>
-              <label for="side-buy">Buy</label>
+              <label for="side-buy">{{ t.side_buy }}</label>
             </div>
             <div class="radio-option">
               <input type="radio" id="side-sell" name="side" value="sell">
-              <label for="side-sell">Sell</label>
+              <label for="side-sell">{{ t.side_sell }}</label>
             </div>
           </div>
         </fieldset>
 
         <div class="field-row">
           <div class="field">
-            <label for="order-qty">Quantity <span aria-hidden="true">*</span></label>
+            <label for="order-qty">{{ t.qty_label }} <span aria-hidden="true">*</span></label>
             <input
               type="number"
               id="order-qty"
               name="quantity"
+              dir="ltr"
               min="1"
               step="1"
               inputmode="numeric"
@@ -115,16 +124,17 @@
               data-error="order-qty-err"
             >
             <div id="order-qty-err" class="error-msg">
-              <span role="img" aria-label="Error">!</span> Enter a positive whole share quantity.
+              <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.qty_err }}
             </div>
           </div>
 
           <div class="field">
-            <label for="order-price">Price (Rials) <span aria-hidden="true">*</span></label>
+            <label for="order-price">{{ t.price_label }} <span aria-hidden="true">*</span></label>
             <input
               type="number"
               id="order-price"
               name="price"
+              dir="ltr"
               min="1"
               step="1"
               inputmode="numeric"
@@ -132,36 +142,38 @@
               data-error="order-price-err"
             >
             <div id="order-price-err" class="error-msg">
-              <span role="img" aria-label="Error">!</span> Enter a positive integer price in Rials.
+              <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.price_err }}
             </div>
           </div>
         </div>
 
         <div class="field-row">
           <div class="field">
-            <label for="order-execute-at">Execute At (Asia/Tehran ISO) <span aria-hidden="true">*</span></label>
-            <span id="exec-hint" class="hint">Format: <code>YYYY-MM-DDTHH:MM:SS+03:30</code></span>
+            <label for="order-execute-at">{{ t.exec_at_label }} <span aria-hidden="true">*</span></label>
+            <span id="exec-hint" class="hint">{{ t.exec_at_hint }} <code>YYYY-MM-DDTHH:MM:SS+03:30</code></span>
             <input
               type="text"
               id="order-execute-at"
               name="execute_at"
+              dir="ltr"
               value="{{ default_execute_at }}"
               required
               aria-describedby="exec-hint"
               data-error="order-exec-err"
             >
             <div id="order-exec-err" class="error-msg">
-              <span role="img" aria-label="Error">!</span> Enter a valid ISO-8601 date/time.
+              <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.exec_at_err }}
             </div>
           </div>
 
           <div class="field">
-            <label for="order-cap">Max Total Value Cap (Rials)</label>
-            <span id="cap-hint" class="hint">Defaults to {{ "{:,}".format(settings.default_max_order_value) }} IRR</span>
+            <label for="order-cap">{{ t.cap_label }}</label>
+            <span id="cap-hint" class="hint">{{ t.cap_hint_before }} <span class="ltr-isolate">{{ "{:,}".format(settings.default_max_order_value) }}</span> {{ t.cap_hint_after }}</span>
             <input
               type="number"
               id="order-cap"
               name="max_total_value"
+              dir="ltr"
               min="1"
               step="1"
               inputmode="numeric"
@@ -171,35 +183,34 @@
         </div>
 
         <div class="field">
-          <label for="order-notes">Notes</label>
-          <input type="text" id="order-notes" name="notes" maxlength="500" placeholder="Optional rationale">
+          <label for="order-notes">{{ t.notes_label }}</label>
+          <input type="text" id="order-notes" name="notes" dir="auto" maxlength="500" placeholder="{{ t.notes_placeholder }}">
         </div>
 
         <fieldset class="checkbox-fieldset">
-          <legend>Execution Flags</legend>
+          <legend>{{ t.flags_legend }}</legend>
           <div class="checkbox-row">
             <input type="checkbox" id="order-dry-run" name="dry_run" value="true" checked>
-            <label for="order-dry-run">Dry-run only (recommended until verified)</label>
+            <label for="order-dry-run">{{ t.flag_dry_run }}</label>
           </div>
           <div class="checkbox-row">
             <input type="checkbox" id="order-enabled" name="enabled" value="true" checked>
-            <label for="order-enabled">Enabled in scheduler</label>
+            <label for="order-enabled">{{ t.flag_enabled }}</label>
           </div>
         </fieldset>
 
         <div class="actions-row">
-          <button type="submit" class="btn btn-primary">Save Order</button>
-          <a href="/orders/export" class="btn btn-secondary">Export YAML</a>
+          <button type="submit" class="btn btn-primary">{{ t.save_order }}</button>
+          <a href="/orders/export" class="btn btn-secondary">{{ t.export_yaml }}</a>
         </div>
       </form>
     </article>
 
     <div class="stack">
       <article class="card">
-        <h2 id="session-heading">EasyTrader Session (<code>storage_state.json</code>)</h2>
+        <h2 id="session-heading">{{ t.session_heading }} (<code>storage_state.json</code>)</h2>
         <p class="muted">
-          Authenticate locally via <code>lithium-easytrader login</code> (solving any CAPTCHA/OTP yourself),
-          then upload the generated <code>storage_state.json</code> here.
+          {{ t.session_desc_1 }} <code>lithium-easytrader login</code> {{ t.session_desc_2 }} <code>storage_state.json</code> {{ t.session_desc_3 }}
         </p>
 
         <form
@@ -215,11 +226,11 @@
         >
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field">
-            <label for="state-file">Upload <code>storage_state.json</code></label>
+            <label for="state-file">{{ t.upload_state_label }} <code>storage_state.json</code></label>
             <input type="file" id="state-file" name="state_file" accept=".json,application/json" required>
           </div>
           <div class="actions-row">
-            <button type="submit" class="btn btn-primary">Upload Session</button>
+            <button type="submit" class="btn btn-primary">{{ t.upload_session_btn }}</button>
             <button
               type="button"
               class="btn btn-secondary"
@@ -228,14 +239,14 @@
               hx-swap="innerHTML"
               hx-vals='{"csrf_token": "{{ csrf_token }}"}'
             >
-              Verify Session Now
+              {{ t.verify_session_btn }}
             </button>
           </div>
         </form>
       </article>
 
       <article class="card">
-        <h2 id="import-heading">Import <code>orders.yaml</code></h2>
+        <h2 id="import-heading">{{ t.import_heading }} <code>orders.yaml</code></h2>
         <form
           action="/orders/import"
           method="POST"
@@ -249,15 +260,15 @@
         >
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field">
-            <label for="orders-yaml-file">Select YAML file</label>
+            <label for="orders-yaml-file">{{ t.import_file_label }}</label>
             <input type="file" id="orders-yaml-file" name="orders_file" accept=".yaml,.yml" required>
           </div>
-          <button type="submit" class="btn btn-secondary">Import Orders</button>
+          <button type="submit" class="btn btn-secondary">{{ t.import_btn }}</button>
         </form>
       </article>
 
       <article class="card">
-        <h2 id="diag-heading">Selector Diagnostics (Read-Only)</h2>
+        <h2 id="diag-heading">{{ t.diag_heading }}</h2>
         <form
           action="/diagnostics/selectors"
           method="POST"
@@ -269,19 +280,152 @@
         >
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <div class="field">
-            <label for="diag-symbol">Optional symbol template check</label>
-            <input type="text" id="diag-symbol" name="symbol" placeholder="فولاد">
+            <label for="diag-symbol">{{ t.diag_symbol_label }}</label>
+            <input type="text" id="diag-symbol" name="symbol" dir="auto" placeholder="{{ t.symbol_placeholder }}">
           </div>
-          <button type="submit" class="btn btn-secondary">Verify Selectors</button>
+          <button type="submit" class="btn btn-secondary">{{ t.diag_btn }}</button>
         </form>
         <div id="selectors-result-region">
           {% include "partials/selectors_result.html" %}
         </div>
       </article>
+
+      <article class="card">
+        <h2 id="account-settings-heading">{{ t.account_heading }}</h2>
+        <div id="account-settings-region">
+          {% include "partials/account_settings.html" %}
+        </div>
+      </article>
     </div>
   </section>
 
-  <section class="card" aria-label="Scheduled orders">
+  {% if user.is_admin %}
+  <section class="card" id="admin-users-section" aria-label="{{ t.admin_users_section_label }}">
+    <h2 id="admin-users-heading">{{ t.admin_users_heading }}</h2>
+    <p class="muted section-lead">{{ t.admin_users_desc }}</p>
+
+    <form
+      id="add-user-form"
+      action="/admin/users"
+      method="POST"
+      hx-post="/admin/users"
+      hx-target="#users-table-region"
+      hx-swap="innerHTML"
+      data-reset-on-success="true"
+      aria-labelledby="admin-users-heading"
+      class="stack user-create-form"
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="field-row">
+        <div class="field">
+          <label for="new-username">{{ t.admin_username_label }} <span aria-hidden="true">*</span></label>
+          <span id="new-username-hint" class="hint">{{ t.admin_username_hint }}</span>
+          <input
+            type="text"
+            id="new-username"
+            name="username"
+            dir="ltr"
+            required
+            pattern="[A-Za-z0-9][A-Za-z0-9_.-]{1,31}"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            enterkeyhint="next"
+            aria-describedby="new-username-hint"
+            data-error="new-username-err"
+            placeholder="{{ t.admin_username_placeholder }}"
+          >
+          <div id="new-username-err" class="error-msg">
+            <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_username_err }}
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="new-user-password">{{ t.admin_pw_label }} <span aria-hidden="true">*</span></label>
+          <span id="new-user-pw-hint" class="hint">{{ t.admin_pw_hint }}</span>
+          <div class="password-row">
+            <input
+              type="password"
+              id="new-user-password"
+              name="password"
+              dir="ltr"
+              minlength="8"
+              autocomplete="new-password"
+              enterkeyhint="next"
+              required
+              aria-describedby="new-user-pw-hint"
+              data-error="new-user-pw-err"
+            >
+            <button
+              type="button"
+              class="btn btn-secondary"
+              aria-pressed="false"
+              aria-label="{{ t.login_show_aria }}"
+              data-toggle-password="new-user-password"
+              data-label-show="{{ t.login_show }}"
+              data-label-hide="{{ t.login_hide }}"
+              data-aria-show="{{ t.login_show_aria }}"
+              data-aria-hide="{{ t.login_hide_aria }}"
+            >
+              {{ t.login_show }}
+            </button>
+          </div>
+          <div id="new-user-pw-err" class="error-msg">
+            <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_pw_err }}
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="new-user-telegram">{{ t.admin_tg_label }}</label>
+          <span id="new-user-tg-hint" class="hint">{{ t.admin_tg_hint }}</span>
+          <input
+            type="text"
+            id="new-user-telegram"
+            name="telegram_chat_id"
+            dir="ltr"
+            pattern="(?:-?\d{3,32}|@[A-Za-z0-9_]{5,32})?"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            enterkeyhint="done"
+            aria-describedby="new-user-tg-hint"
+            data-error="new-user-tg-err"
+            placeholder="123456789"
+          >
+          <div id="new-user-tg-err" class="error-msg">
+            <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_tg_err }}
+          </div>
+        </div>
+      </div>
+
+      <fieldset class="radio-fieldset">
+        <legend>{{ t.admin_role_legend }} <span aria-hidden="true">*</span></legend>
+        <div class="radio-group">
+          <div class="radio-option">
+            <input type="radio" id="new-role-user" name="role" value="user" checked required>
+            <label for="new-role-user">{{ t.admin_role_user }}</label>
+          </div>
+          <div class="radio-option">
+            <input type="radio" id="new-role-admin" name="role" value="admin">
+            <label for="new-role-admin">{{ t.admin_role_admin }}</label>
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="actions-row">
+        <button type="submit" class="btn btn-primary">{{ t.admin_add_user_btn }}</button>
+      </div>
+    </form>
+
+    <div id="users-table-region">
+      {% include "partials/users_table.html" %}
+    </div>
+  </section>
+  {% endif %}
+
+  <section class="card" aria-label="{{ t.section_orders_label }}">
     <div id="orders-table-region"
          hx-get="/partials/orders"
          hx-trigger="every 5s"
@@ -290,9 +434,9 @@
     </div>
   </section>
 
-  <section class="card" aria-label="Audit log">
+  <section class="card" aria-label="{{ t.section_audit_label }}">
     <div class="section-header">
-      <h2>Recent Audit Events</h2>
+      <h2>{{ t.logs_heading }}</h2>
       <button
         type="button"
         class="btn btn-secondary"
@@ -300,7 +444,7 @@
         hx-target="#logs-table-region"
         hx-swap="innerHTML"
       >
-        Refresh Logs
+        {{ t.logs_refresh }}
       </button>
     </div>
     <div id="logs-table-region"
@@ -313,28 +457,28 @@
 </main>
 
 <footer class="container footer muted">
-  <p>lithium-easytrader — Single-scheduler SQLite control plane. Keep <code>dry_run</code> enabled until verified.</p>
+  <p>{{ t.footer_before }} <code>dry_run</code> {{ t.footer_after }}</p>
 </footer>
 
 <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
-  <h1 id="confirm-dialog-title">Confirm Action</h1>
+  <h1 id="confirm-dialog-title">{{ t.confirm_title }}</h1>
   <p id="confirm-dialog-message"></p>
   <form method="dialog" class="dialog-actions">
-    <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
-    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-proceed">Confirm</button>
+    <button type="submit" value="cancel" class="btn btn-secondary" autofocus>{{ t.dialog_cancel }}</button>
+    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-proceed">{{ t.dialog_confirm }}</button>
   </form>
 </dialog>
 
-<dialog id="screenshot-dialog" closedby="any" aria-labelledby="screenshot-dialog-title">
+<dialog id="screenshot-dialog" closedby="any" aria-labelledby="screenshot-dialog-title" data-default-title="{{ t.shot_title }}">
   <div class="dialog-header">
-    <h1 id="screenshot-dialog-title">Execution Artifact</h1>
+    <h1 id="screenshot-dialog-title">{{ t.shot_title }}</h1>
     <form method="dialog">
-      <button type="submit" value="close" class="btn btn-secondary" aria-label="Close preview">Close</button>
+      <button type="submit" value="close" class="btn btn-secondary" aria-label="{{ t.shot_close_aria }}">{{ t.shot_close }}</button>
     </form>
   </div>
   <figure class="screenshot-figure">
-    <img id="screenshot-dialog-img" src="" alt="EasyTrader execution screenshot" width="1366" height="840">
-    <figcaption id="screenshot-dialog-caption"></figcaption>
+    <img id="screenshot-dialog-img" src="" alt="{{ t.shot_img_alt }}" width="1366" height="840">
+    <figcaption id="screenshot-dialog-caption" dir="ltr"></figcaption>
   </figure>
 </dialog>
 {% endblock %}

@@ -1,0 +1,172 @@
+{% if account_flash %}
+<div class="banner banner-{{ account_flash[0] }}" role="alert">
+  {{ account_flash[1] }}
+</div>
+{% endif %}
+
+<div class="stack">
+  <form
+    action="/account/telegram"
+    method="POST"
+    hx-post="/account/telegram"
+    hx-target="#account-settings-region"
+    hx-swap="innerHTML"
+    aria-labelledby="account-telegram-heading"
+    class="stack"
+  >
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label id="account-telegram-heading" for="account-telegram-id">
+        {{ t.account_tg_label }}
+      </label>
+      <span id="account-tg-hint" class="hint">
+        {{ t.account_tg_hint }}
+        {% if not telegram_bot_configured %}
+          <strong>{{ t.account_tg_bot_unset }}</strong>
+        {% endif %}
+      </span>
+      <input
+        type="text"
+        id="account-telegram-id"
+        name="telegram_chat_id"
+        dir="ltr"
+        value="{{ user.telegram_chat_id }}"
+        pattern="(?:-?\d{3,32}|@[A-Za-z0-9_]{5,32})?"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="done"
+        aria-describedby="account-tg-hint"
+        data-error="account-tg-err"
+        placeholder="{{ t.account_tg_placeholder }}"
+      >
+      <div id="account-tg-err" class="error-msg">
+        <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.account_tg_err }}
+      </div>
+    </div>
+    <div class="actions-row">
+      <button type="submit" class="btn btn-secondary">{{ t.account_tg_save }}</button>
+    </div>
+  </form>
+
+  <details class="inline-details">
+    <summary class="btn btn-secondary btn-sm">{{ t.account_pw_toggle }}</summary>
+    <form
+      action="/account/password"
+      method="POST"
+      hx-post="/account/password"
+      hx-target="#account-settings-region"
+      hx-swap="innerHTML"
+      aria-label="{{ t.account_pw_form_label }}"
+      class="stack details-body"
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="username_hint" value="{{ user.username }}" autocomplete="username">
+
+      <div class="field">
+        <label for="cur-password">{{ t.account_cur_pw }} <span aria-hidden="true">*</span></label>
+        <div class="password-row">
+          <input
+            type="password"
+            id="cur-password"
+            name="current_password"
+            dir="ltr"
+            autocomplete="current-password"
+            enterkeyhint="next"
+            required
+            data-error="cur-password-err"
+          >
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-pressed="false"
+            aria-label="{{ t.login_show_aria }}"
+            data-toggle-password="cur-password"
+            data-label-show="{{ t.login_show }}"
+            data-label-hide="{{ t.login_hide }}"
+            data-aria-show="{{ t.login_show_aria }}"
+            data-aria-hide="{{ t.login_hide_aria }}"
+          >
+            {{ t.login_show }}
+          </button>
+        </div>
+        <div id="cur-password-err" class="error-msg">
+          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.account_cur_pw_err }}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="new-own-password">{{ t.account_new_pw }} <span aria-hidden="true">*</span></label>
+        <span id="new-own-pw-hint" class="hint">{{ t.account_new_pw_hint }}</span>
+        <div class="password-row">
+          <input
+            type="password"
+            id="new-own-password"
+            name="new_password"
+            dir="ltr"
+            autocomplete="new-password"
+            minlength="8"
+            enterkeyhint="next"
+            required
+            aria-describedby="new-own-pw-hint"
+            data-error="new-own-pw-err"
+          >
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-pressed="false"
+            aria-label="{{ t.login_show_aria }}"
+            data-toggle-password="new-own-password"
+            data-label-show="{{ t.login_show }}"
+            data-label-hide="{{ t.login_hide }}"
+            data-aria-show="{{ t.login_show_aria }}"
+            data-aria-hide="{{ t.login_hide_aria }}"
+          >
+            {{ t.login_show }}
+          </button>
+        </div>
+        <div id="new-own-pw-err" class="error-msg">
+          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.account_new_pw_err }}
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="confirm-own-password">{{ t.account_confirm_pw }} <span aria-hidden="true">*</span></label>
+        <div class="password-row">
+          <input
+            type="password"
+            id="confirm-own-password"
+            name="confirm_password"
+            dir="ltr"
+            autocomplete="new-password"
+            minlength="8"
+            enterkeyhint="done"
+            required
+            data-error="confirm-own-pw-err"
+          >
+          <button
+            type="button"
+            class="btn btn-secondary"
+            aria-pressed="false"
+            aria-label="{{ t.login_show_aria }}"
+            data-toggle-password="confirm-own-password"
+            data-label-show="{{ t.login_show }}"
+            data-label-hide="{{ t.login_hide }}"
+            data-aria-show="{{ t.login_show_aria }}"
+            data-aria-hide="{{ t.login_hide_aria }}"
+          >
+            {{ t.login_show }}
+          </button>
+        </div>
+        <div id="confirm-own-pw-err" class="error-msg">
+          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.account_confirm_pw_err }}
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button type="submit" class="btn btn-primary">{{ t.account_pw_save }}</button>
+      </div>
+    </form>
+  </details>
+</div>

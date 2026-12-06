@@ -15,6 +15,7 @@ from lithium_easytrader.adapter import (
     is_login_redirect_url,
     normalize_numeric_text,
 )
+from lithium_easytrader.auth import hash_password
 from lithium_easytrader.browser import BrowserManager
 from lithium_easytrader.config import OrderInput, load_selectors
 from lithium_easytrader.ledger import Ledger
@@ -116,8 +117,10 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
     )
     adapter = EasyTraderAdapter(selectors, artifacts_dir)
     ledger = Ledger(tmp_path / "ledger.db")
+    user = ledger.create_user("alice", hash_password("AlicePass123!"))
 
     ledger.import_orders(
+        user.id,
         [
             OrderInput(
                 order_id="mock-dry",
@@ -174,11 +177,12 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert probe_map["submit_button"] > 0
 
         # 2. Dry-run must NOT click submit
-        dry_rec = ledger.get_order("mock-dry")
+        dry_rec = ledger.get_order(user.id, "mock-dry")
         assert dry_rec is not None
         async with browser.page_lease() as page:
             prewarm_shot = await adapter.prewarm_order(page, dry_rec)
             assert prewarm_shot is not None
+            assert prewarm_shot.startswith(f"u{user.id}__")
             assert (artifacts_dir / prewarm_shot).exists()
             outcome = await adapter.execute_prepared_order(
                 page, dry_rec, effective_dry_run=True
@@ -188,7 +192,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert submitted == []
 
         # 3. Live submit success -> SUBMITTED
-        live_ok = ledger.get_order("mock-live-ok")
+        live_ok = ledger.get_order(user.id, "mock-live-ok")
         assert live_ok is not None
         async with browser.page_lease() as page:
             await adapter.prewarm_order(page, live_ok)
@@ -198,7 +202,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert outcome.status == "SUBMITTED"
 
         # 4. Explicit broker rejection -> FAILED
-        live_rej = ledger.get_order("mock-live-reject")
+        live_rej = ledger.get_order(user.id, "mock-live-reject")
         assert live_rej is not None
         async with browser.page_lease() as page:
             await adapter.prewarm_order(page, live_rej)
@@ -208,7 +212,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert outcome.status == "FAILED"
 
         # 5. Ambiguous no-toast timeout -> UNKNOWN (never auto-retry!)
-        live_unk = ledger.get_order("mock-live-unknown")
+        live_unk = ledger.get_order(user.id, "mock-live-unknown")
         assert live_unk is not None
         async with browser.page_lease() as page:
             await adapter.prewarm_order(page, live_unk)
@@ -259,5 +263,21 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             expired = await adapter_login.check_session(page)
             assert expired.authenticated is False
             assert expired.status == "expired"
+
+        # 9. Isolated BrowserContexts per user storage_state_path
+        state_a = tmp_path / "user_a.json"
+        state_b = tmp_path / "user_b.json"
+        state_a.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+        state_b.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+        async with (
+            browser.page_lease(storage_state_path=state_a) as page_a,
+            browser.page_lease(storage_state_path=state_b) as page_b,
+        ):
+            await page_a.goto(mock_broker_url)
+            await page_b.goto(mock_broker_url)
+            await page_a.evaluate("localStorage.setItem('who', 'alice')")
+            await page_b.evaluate("localStorage.setItem('who', 'bob')")
+            assert await page_a.evaluate("localStorage.getItem('who')") == "alice"
+            assert await page_b.evaluate("localStorage.getItem('who')") == "bob"
     finally:
         await browser.shutdown()

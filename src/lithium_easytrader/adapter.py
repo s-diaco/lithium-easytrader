@@ -192,6 +192,10 @@ class EasyTraderAdapter:
         sel, loc = await self._find_first(page, self.selectors.symbol_search_input)
         return sel, loc, trigger_sel
 
+    @staticmethod
+    def _order_shot_prefix(order: OrderRecord, label: str) -> str:
+        return f"u{order.user_id}__{order.order_key}_{label}"
+
     async def _capture_screenshot(self, page: Page, prefix: str) -> str | None:
         ts = now_tehran().strftime("%Y%m%d_%H%M%S_%f")[:-3]
         safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix)
@@ -326,14 +330,14 @@ class EasyTraderAdapter:
         """Navigate, verify auth, select symbol & side, populate qty/price, and verify readback."""
         session = await self.check_session(page)
         if not session.authenticated:
-            await self._capture_screenshot(page, f"{order.order_key}_auth_fail")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "auth_fail"))
             raise RuntimeError(f"Session not authenticated: {session.detail}")
 
         # Symbol selection if search input exists
         if self.selectors.symbol_search_input:
             _, search_loc, _ = await self._ensure_search_open(page)
             if search_loc is None:
-                await self._capture_screenshot(page, f"{order.order_key}_prewarm_err")
+                await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm_err"))
                 raise RuntimeError("Could not locate symbol_search_input using selectors.yaml")
             await search_loc.click()
             await search_loc.fill(order.symbol)
@@ -344,7 +348,9 @@ class EasyTraderAdapter:
                     template_vars={"symbol": order.symbol},
                 )
                 if res_loc is None:
-                    await self._capture_screenshot(page, f"{order.order_key}_symbol_err")
+                    await self._capture_screenshot(
+                        page, self._order_shot_prefix(order, "symbol_err")
+                    )
                     raise RuntimeError(
                         f"Could not find symbol search result for {order.symbol!r}"
                     )
@@ -357,21 +363,21 @@ class EasyTraderAdapter:
         )
         _, side_loc = await self._find_first(page, side_candidates)
         if side_loc is None:
-            await self._capture_screenshot(page, f"{order.order_key}_side_err")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "side_err"))
             raise RuntimeError(f"Could not locate {order.side}_tab selector")
         await side_loc.click()
 
         # Fill quantity & price
         _, qty_loc = await self._find_first(page, self.selectors.quantity_input)
         if qty_loc is None:
-            await self._capture_screenshot(page, f"{order.order_key}_qty_err")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "qty_err"))
             raise RuntimeError("Could not locate quantity_input selector")
         await qty_loc.click()
         await qty_loc.fill(str(order.quantity))
 
         _, price_loc = await self._find_first(page, self.selectors.price_input)
         if price_loc is None:
-            await self._capture_screenshot(page, f"{order.order_key}_price_err")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "price_err"))
             raise RuntimeError("Could not locate price_input selector")
         await price_loc.click()
         await price_loc.fill(str(order.price))
@@ -380,12 +386,12 @@ class EasyTraderAdapter:
         qty_actual = normalize_numeric_text(await qty_loc.input_value())
         price_actual = normalize_numeric_text(await price_loc.input_value())
         if qty_actual != str(order.quantity):
-            await self._capture_screenshot(page, f"{order.order_key}_qty_mismatch")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "qty_mismatch"))
             raise RuntimeError(
                 f"Quantity readback mismatch: expected {order.quantity}, got {qty_actual!r}"
             )
         if price_actual != str(order.price):
-            await self._capture_screenshot(page, f"{order.order_key}_price_mismatch")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "price_mismatch"))
             raise RuntimeError(
                 f"Price readback mismatch: expected {order.price}, got {price_actual!r}"
             )
@@ -393,10 +399,10 @@ class EasyTraderAdapter:
         # Ensure submit button is ready on screen
         _, submit_loc = await self._find_first(page, self.selectors.submit_button)
         if submit_loc is None:
-            await self._capture_screenshot(page, f"{order.order_key}_submit_missing")
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "submit_missing"))
             raise RuntimeError("Could not locate submit_button during prewarm")
 
-        return await self._capture_screenshot(page, f"{order.order_key}_prewarm")
+        return await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
 
     async def execute_prepared_order(
         self,
@@ -410,7 +416,9 @@ class EasyTraderAdapter:
             page, self.selectors.submit_button, timeout_ms=2000
         )
         if submit_loc is None:
-            shot = await self._capture_screenshot(page, f"{order.order_key}_submit_missing")
+            shot = await self._capture_screenshot(
+                page, self._order_shot_prefix(order, "submit_missing")
+            )
             return SubmitOutcome(
                 status="FAILED",
                 detail="Submit button disappeared before trigger",
@@ -418,7 +426,7 @@ class EasyTraderAdapter:
             )
 
         if effective_dry_run:
-            shot = await self._capture_screenshot(page, f"{order.order_key}_dryrun")
+            shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "dryrun"))
             return SubmitOutcome(
                 status="DRY_RUN_DONE",
                 detail="Dry-run completed; order inputs verified without clicking final submit.",
@@ -444,7 +452,9 @@ class EasyTraderAdapter:
         while elapsed <= deadline_ms:
             err_match = await self._any_visible_now(page, self.selectors.error_indicators)
             if err_match:
-                shot = await self._capture_screenshot(page, f"{order.order_key}_rejected")
+                shot = await self._capture_screenshot(
+                    page, self._order_shot_prefix(order, "rejected")
+                )
                 return SubmitOutcome(
                     status="FAILED",
                     detail=f"Broker rejected order (matched error indicator: {err_match})",
@@ -452,7 +462,9 @@ class EasyTraderAdapter:
                 )
             ok_match = await self._any_visible_now(page, self.selectors.success_indicators)
             if ok_match:
-                shot = await self._capture_screenshot(page, f"{order.order_key}_submitted")
+                shot = await self._capture_screenshot(
+                    page, self._order_shot_prefix(order, "submitted")
+                )
                 return SubmitOutcome(
                     status="SUBMITTED",
                     detail=f"Order submitted (matched success indicator: {ok_match})",
@@ -462,7 +474,7 @@ class EasyTraderAdapter:
             elapsed += step
 
         # Click happened, outcome ambiguous -> UNKNOWN (never auto-retry!)
-        shot = await self._capture_screenshot(page, f"{order.order_key}_unknown")
+        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "unknown"))
         return SubmitOutcome(
             status="UNKNOWN",
             detail=(
