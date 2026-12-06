@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 
 from playwright.async_api import Locator, Page
 
@@ -17,12 +19,29 @@ from .timeutil import now_tehran
 logger = logging.getLogger(__name__)
 
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+AUTH_CALLBACK_PATHS = ("auth-callback", "oidc-callback", "signin-oidc", "/auth/callback")
+LOGIN_PATH_RE = re.compile(r"(^|[./_-])(login|signin|sso|auth)([./_-]|$)")
 
 
 def normalize_numeric_text(text: str) -> str:
     """Convert Persian/Arabic digits to ASCII and strip grouping separators."""
     translated = text.translate(PERSIAN_ARABIC_DIGITS)
     return re.sub(r"[^\d]", "", translated)
+
+
+def is_auth_callback_url(url: str) -> bool:
+    """Return True if URL is an OIDC/SSO callback route currently exchanging tokens."""
+    path = urlparse(url).path.lower()
+    return any(marker in path for marker in AUTH_CALLBACK_PATHS)
+
+
+def is_login_redirect_url(url: str) -> bool:
+    """Return True if URL host/path (excluding query params & auth callbacks) indicates login."""
+    if is_auth_callback_url(url):
+        return False
+    parsed = urlparse(url)
+    target = f"{parsed.netloc}{parsed.path}".lower()
+    return bool(LOGIN_PATH_RE.search(target))
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,16 +89,28 @@ class EasyTraderAdapter:
         require_visible: bool = True,
         template_vars: dict[str, str] | None = None,
     ) -> tuple[str | None, Locator | None]:
-        timeout = timeout_ms if timeout_ms is not None else self.selectors.action_timeout_ms
-        per_candidate = max(400, min(timeout, 2500))
-
-        for raw_selector in candidates:
-            selector = (
-                raw_selector.format(**template_vars) if template_vars else raw_selector
-            )
+        resolved = [
+            raw_selector.format(**template_vars) if template_vars else raw_selector
+            for raw_selector in candidates
+        ]
+        # Fast non-blocking pass avoids waiting per-candidate when a later fallback matches
+        for selector in resolved:
             locator = page.locator(selector).first
             try:
-                state = "visible" if require_visible else "attached"
+                if await locator.count() > 0 and (
+                    not require_visible or await locator.is_visible()
+                ):
+                    return selector, locator
+            except Exception:
+                continue
+
+        timeout = timeout_ms if timeout_ms is not None else self.selectors.action_timeout_ms
+        per_candidate = max(400, min(timeout, 2500))
+        state = "visible" if require_visible else "attached"
+
+        for selector in resolved:
+            locator = page.locator(selector).first
+            try:
                 await locator.wait_for(state=state, timeout=per_candidate)
                 return selector, locator
             except Exception:
@@ -98,6 +129,69 @@ class EasyTraderAdapter:
                 continue
         return None
 
+    async def _probe_group(
+        self,
+        page: Page,
+        group: str,
+        candidates: list[str],
+        *,
+        template_vars: dict[str, str] | None = None,
+    ) -> SelectorProbe:
+        matched_sel: str | None = None
+        matched_count = 0
+        for raw_sel in candidates:
+            sel = raw_sel.format(**template_vars) if template_vars else raw_sel
+            try:
+                cnt = await page.locator(sel).count()
+                if cnt > 0:
+                    matched_sel = sel
+                    matched_count = cnt
+                    break
+            except Exception:
+                continue
+        return SelectorProbe(group=group, matched_selector=matched_sel, count=matched_count)
+
+    async def _goto_and_settle(self, page: Page) -> None:
+        """Navigate to trade_url and wait for OIDC /auth-callback and SPA hydration to settle."""
+        await page.goto(
+            self.selectors.trade_url,
+            wait_until="domcontentloaded",
+            timeout=self.selectors.navigation_timeout_ms,
+        )
+        settle_seconds = min(self.selectors.navigation_timeout_ms, 15_000) / 1000.0
+        deadline = asyncio.get_running_loop().time() + settle_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            if await self._any_visible_now(page, self.selectors.login_indicators):
+                return
+            current_url = page.url
+            if (
+                not is_auth_callback_url(current_url)
+                and not is_login_redirect_url(current_url)
+                and await self._any_visible_now(page, self.selectors.authenticated_indicators)
+            ):
+                return
+            await page.wait_for_timeout(250)
+
+    async def _ensure_search_open(
+        self, page: Page
+    ) -> tuple[str | None, Locator | None, str | None]:
+        """Open symbol search drawer if needed and return (input_sel, input_loc, trigger_sel)."""
+        if await self._any_visible_now(page, self.selectors.symbol_search_input):
+            sel, loc = await self._find_first(page, self.selectors.symbol_search_input)
+            return sel, loc, None
+
+        trigger_sel: str | None = None
+        if self.selectors.symbol_search_trigger:
+            trigger_sel, trigger_loc = await self._find_first(
+                page, self.selectors.symbol_search_trigger, timeout_ms=3000
+            )
+            if trigger_loc is not None:
+                await trigger_loc.click()
+                await page.wait_for_timeout(300)
+
+        sel, loc = await self._find_first(page, self.selectors.symbol_search_input)
+        return sel, loc, trigger_sel
+
     async def _capture_screenshot(self, page: Page, prefix: str) -> str | None:
         ts = now_tehran().strftime("%Y%m%d_%H%M%S_%f")[:-3]
         safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix)
@@ -112,16 +206,10 @@ class EasyTraderAdapter:
 
     async def check_session(self, page: Page) -> SessionCheckResult:
         """Navigate to trade_url and inspect whether session is authenticated."""
-        await page.goto(
-            self.selectors.trade_url,
-            wait_until="domcontentloaded",
-            timeout=self.selectors.navigation_timeout_ms,
-        )
-        # Allow brief SPA hydration / redirect check
-        await page.wait_for_timeout(800)
+        await self._goto_and_settle(page)
         current_url = page.url
 
-        if any(k in current_url.lower() for k in ("login", "signin", "sso", "auth")):
+        if is_auth_callback_url(current_url) or is_login_redirect_url(current_url):
             return SessionCheckResult(
                 authenticated=False,
                 status="expired",
@@ -165,50 +253,73 @@ class EasyTraderAdapter:
         self, page: Page, *, symbol: str | None = None
     ) -> list[SelectorProbe]:
         """Test all configured selector groups on the current page without clicking submit."""
-        await page.goto(
-            self.selectors.trade_url,
-            wait_until="domcontentloaded",
-            timeout=self.selectors.navigation_timeout_ms,
-        )
-        await page.wait_for_timeout(1000)
+        await self._goto_and_settle(page)
+        await page.wait_for_timeout(500)
 
-        groups: list[tuple[str, list[str], dict[str, str] | None]] = [
-            ("authenticated_indicators", self.selectors.authenticated_indicators, None),
-            ("login_indicators", self.selectors.login_indicators, None),
-            ("symbol_search_input", self.selectors.symbol_search_input, None),
-            ("buy_tab", self.selectors.buy_tab, None),
-            ("sell_tab", self.selectors.sell_tab, None),
-            ("quantity_input", self.selectors.quantity_input, None),
-            ("price_input", self.selectors.price_input, None),
-            ("submit_button", self.selectors.submit_button, None),
-            ("confirm_button", self.selectors.confirm_button, None),
+        results: list[SelectorProbe] = [
+            await self._probe_group(
+                page, "authenticated_indicators", self.selectors.authenticated_indicators
+            ),
+            await self._probe_group(page, "login_indicators", self.selectors.login_indicators),
+            await self._probe_group(
+                page, "symbol_search_trigger", self.selectors.symbol_search_trigger
+            ),
         ]
+
+        # Open symbol search drawer briefly if needed so search input/results can be probed
+        _, search_loc, opened_by_trigger = await self._ensure_search_open(page)
+        results.append(
+            await self._probe_group(
+                page, "symbol_search_input", self.selectors.symbol_search_input
+            )
+        )
         if symbol:
-            groups.append(
-                (
-                    "symbol_result_item_template",
-                    self.selectors.symbol_result_item_template,
-                    {"symbol": symbol},
+            if search_loc is not None:
+                await search_loc.fill(symbol)
+            res_sel, res_loc = await self._find_first(
+                page,
+                self.selectors.symbol_result_item_template,
+                timeout_ms=2500,
+                require_visible=False,
+                template_vars={"symbol": symbol},
+            )
+            res_count = await page.locator(res_sel).count() if res_sel else 0
+            results.append(
+                SelectorProbe(
+                    group="symbol_result_item_template",
+                    matched_selector=res_sel,
+                    count=res_count,
                 )
             )
+            if res_loc is not None:
+                await res_loc.click()
+                await page.wait_for_timeout(600)
+                opened_by_trigger = None
 
-        results: list[SelectorProbe] = []
-        for name, candidates, tvars in groups:
-            matched_sel: str | None = None
-            matched_count = 0
-            for raw_sel in candidates:
-                sel = raw_sel.format(**tvars) if tvars else raw_sel
-                try:
-                    cnt = await page.locator(sel).count()
-                    if cnt > 0:
-                        matched_sel = sel
-                        matched_count = cnt
-                        break
-                except Exception:
-                    continue
-            results.append(
-                SelectorProbe(group=name, matched_selector=matched_sel, count=matched_count)
-            )
+        if opened_by_trigger is not None:
+            # Close the search drawer so it doesn't intercept clicks on buy_tab
+            await page.locator(opened_by_trigger).first.click()
+            await page.wait_for_timeout(300)
+
+        buy_probe = await self._probe_group(page, "buy_tab", self.selectors.buy_tab)
+        sell_probe = await self._probe_group(page, "sell_tab", self.selectors.sell_tab)
+        results.extend([buy_probe, sell_probe])
+
+        # EasyTrader mounts quantity/price/submit inputs only after opening Buy/Sell ticket
+        if (
+            not await self._any_visible_now(page, self.selectors.quantity_input)
+            and buy_probe.matched_selector
+        ):
+            await page.locator(buy_probe.matched_selector).first.click()
+            await page.wait_for_timeout(500)
+
+        for name, candidates in (
+            ("quantity_input", self.selectors.quantity_input),
+            ("price_input", self.selectors.price_input),
+            ("submit_button", self.selectors.submit_button),
+            ("confirm_button", self.selectors.confirm_button),
+        ):
+            results.append(await self._probe_group(page, name, candidates))
         return results
 
     async def prewarm_order(self, page: Page, order: OrderRecord) -> str | None:
@@ -220,7 +331,7 @@ class EasyTraderAdapter:
 
         # Symbol selection if search input exists
         if self.selectors.symbol_search_input:
-            sel_s, search_loc = await self._find_first(page, self.selectors.symbol_search_input)
+            _, search_loc, _ = await self._ensure_search_open(page)
             if search_loc is None:
                 await self._capture_screenshot(page, f"{order.order_key}_prewarm_err")
                 raise RuntimeError("Could not locate symbol_search_input using selectors.yaml")
@@ -238,6 +349,7 @@ class EasyTraderAdapter:
                         f"Could not find symbol search result for {order.symbol!r}"
                     )
                 await res_loc.click()
+                await page.wait_for_timeout(400)
 
         # Select buy/sell side
         side_candidates = (

@@ -109,6 +109,7 @@ class SelectorsConfig(BaseModel):
     confirm_wait_ms: int = Field(default=5_000, ge=500, le=60_000)
     authenticated_indicators: list[str] = Field(default_factory=list)
     login_indicators: list[str] = Field(default_factory=list)
+    symbol_search_trigger: list[str] = Field(default_factory=list)
     symbol_search_input: list[str] = Field(default_factory=list)
     symbol_result_item_template: list[str] = Field(default_factory=list)
     buy_tab: list[str] = Field(default_factory=list)

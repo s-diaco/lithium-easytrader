@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from lithium_easytrader.adapter import EasyTraderAdapter, normalize_numeric_text
+from lithium_easytrader.adapter import (
+    EasyTraderAdapter,
+    is_auth_callback_url,
+    is_login_redirect_url,
+    normalize_numeric_text,
+)
 from lithium_easytrader.browser import BrowserManager
 from lithium_easytrader.config import OrderInput, load_selectors
 from lithium_easytrader.ledger import Ledger
@@ -18,9 +23,34 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
+class _MockBrokerHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path.startswith("/auth-callback"):
+            body = (
+                b"<!doctype html><html><body>Completing OIDC login...<script>"
+                b"setTimeout(function(){ window.location.replace('/mock_easytrader.html'); }, 950);"
+                b"</script></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/stuck-auth-callback"):
+            body = b"<!doctype html><html><body>Stuck callback</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
+
 @pytest.fixture()
 def mock_broker_url() -> Iterator[str]:
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(FIXTURES_DIR))
+    handler = functools.partial(_MockBrokerHandler, directory=str(FIXTURES_DIR))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -50,6 +80,17 @@ def _find_chromium_executable() -> str:
 def test_normalize_numeric_text_handles_persian_and_commas() -> None:
     assert normalize_numeric_text("۱۲,۳۴۵") == "12345"
     assert normalize_numeric_text(" 100 000 ") == "100000"
+
+
+def test_auth_callback_and_login_url_classification() -> None:
+    cb_url = (
+        "https://d.easytrader.ir/auth-callback?code=ABC&state=123"
+        "&iss=https:%2F%2Flogin.emofid.com"
+    )
+    assert is_auth_callback_url(cb_url) is True
+    assert is_login_redirect_url(cb_url) is False
+    assert is_login_redirect_url("https://login.emofid.com/auth/realms/mofid") is True
+    assert is_login_redirect_url("https://d.easytrader.ir/") is False
 
 
 @pytest.mark.asyncio
@@ -176,7 +217,40 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             )
             assert outcome.status == "UNKNOWN"
 
-        # 6. Login mode redirect/prompt -> expired
+        # 6. OIDC /auth-callback settling >800ms resolves cleanly to valid session
+        base_host_url = mock_broker_url.rsplit("/", 1)[0]
+        adapter_cb = EasyTraderAdapter(
+            selectors.model_copy(
+                update={
+                    "trade_url": (
+                        f"{base_host_url}/auth-callback?code=ABC"
+                        "&iss=https:%2F%2Flogin.emofid.com"
+                    ),
+                }
+            ),
+            artifacts_dir,
+        )
+        async with browser.page_lease() as page:
+            settled = await adapter_cb.check_session(page)
+            assert settled.authenticated is True
+            assert settled.status == "valid"
+
+        # 7. Stuck OIDC callback past settle timeout reports expired
+        adapter_stuck_cb = EasyTraderAdapter(
+            selectors.model_copy(
+                update={
+                    "trade_url": f"{base_host_url}/stuck-auth-callback?code=ABC",
+                    "navigation_timeout_ms": 1200,
+                }
+            ),
+            artifacts_dir,
+        )
+        async with browser.page_lease() as page:
+            stuck = await adapter_stuck_cb.check_session(page)
+            assert stuck.authenticated is False
+            assert stuck.status == "expired"
+
+        # 8. Login mode redirect/prompt -> expired
         adapter_login = EasyTraderAdapter(
             selectors.model_copy(update={"trade_url": f"{mock_broker_url}?login_mode=1"}),
             artifacts_dir,

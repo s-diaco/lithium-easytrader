@@ -1,8 +1,7 @@
 # Decoupled EasyTrader (https://d.easytrader.ir/) DOM selectors and navigation config.
-# IMPORTANT: All selectors marked [VERIFY_AGAINST_LIVE_SESSION] MUST be verified
-# against your authenticated EasyTrader session using:
-#   lithium-easytrader verify-selectors
-# or via the Dashboard "Verify Selectors" button before disabling dry_run!
+# Core auth, search, and order ticket selectors were verified against live d.easytrader.ir;
+# confirm_button, success_indicators, and error_indicators still carry [VERIFY_AGAINST_LIVE_SESSION]
+# until observed on an actual broker submission.
 
 base_url: "https://d.easytrader.ir/"
 trade_url: "https://d.easytrader.ir/"
@@ -10,64 +9,78 @@ navigation_timeout_ms: 20000
 action_timeout_ms: 8000
 confirm_wait_ms: 5000
 
-# Selectors indicating an active authenticated EasyTrader session [VERIFY_AGAINST_LIVE_SESSION]
+# Selectors indicating an active authenticated EasyTrader session
 authenticated_indicators:
+  - "[data-cy='portfolio-menu-icon']"
+  - "[data-cy='balance-pro-trigger']"
+  - "[data-cy='account-balance-value']"
+  - "[data-cy='order-list-container']"
   - "[data-testid='user-profile']"
-  - ".user-profile"
   - "button:has-text('خروج')"
-  - "a:has-text('پورتفوی')"
-  - "[class*='buying-power']"
 
-# Selectors indicating an unauthenticated / login / SSO redirect [VERIFY_AGAINST_LIVE_SESSION]
+# Selectors indicating an unauthenticated / login / SSO prompt
 login_indicators:
   - "input[type='password']"
   - "form[action*='login']"
-  - "button:has-text('ورود')"
+  - "button[type='submit']:has-text('ورود')"
   - "[id*='captcha' i]"
 
-# Symbol search & selection [VERIFY_AGAINST_LIVE_SESSION]
+# Optional trigger button/icon that opens the symbol search drawer
+symbol_search_trigger:
+  - "[data-cy='search-menu-icon']"
+
+# Symbol search & selection
 symbol_search_input:
+  - "input[data-cy='layout-search-input']"
+  - "input[placeholder*='جستجوی نماد']"
   - "input[placeholder*='نماد']"
-  - "input[placeholder*='جستجو']"
-  - "[data-testid='symbol-search'] input"
   - "input[type='search']"
 
 # Format string; {symbol} is replaced by the order's symbol
 symbol_result_item_template:
+  - "[data-cy='search-panel-item-{symbol}']"
+  - "[data-cy='search-item-name-{symbol}']"
   - "[role='option']:has-text('{symbol}')"
   - ".search-result:has-text('{symbol}')"
   - "li:has-text('{symbol}')"
 
-# Buy / Sell side selector tabs or buttons [VERIFY_AGAINST_LIVE_SESSION]
+# Buy / Sell side selector buttons (opens the order ticket panel on d.easytrader.ir)
 buy_tab:
+  - "[data-cy='order-buy-btn'] button"
+  - "button[aria-label='خرید']"
   - "button:has-text('خرید')"
-  - "[data-testid='buy-tab']"
   - ".order-side-buy"
 
 sell_tab:
+  - "[data-cy='order-sell-btn'] button"
+  - "button[aria-label='فروش']"
   - "button:has-text('فروش')"
-  - "[data-testid='sell-tab']"
   - ".order-side-sell"
 
-# Order ticket numeric inputs [VERIFY_AGAINST_LIVE_SESSION]
+# Order ticket numeric inputs
 quantity_input:
+  - "input[data-cy='order-form-input-quantity']"
+  - "#quantity"
   - "input[name='quantity']"
   - "input[placeholder*='تعداد']"
-  - "[data-testid='order-quantity'] input"
 
 price_input:
+  - "input[data-cy='order-form-input-price']"
+  - "#price"
   - "input[name='price']"
   - "input[placeholder*='قیمت']"
-  - "[data-testid='order-price'] input"
 
-# Order submission & optional confirmation modal button [VERIFY_AGAINST_LIVE_SESSION]
+# Order submission & optional confirmation modal button
 submit_button:
+  - "[data-cy^='oms-order-form-submit-button-'] button"
+  - "button[aria-label='ارسال خرید'], button[aria-label='ارسال فروش']"
+  - "button:has-text('ارسال خرید'), button:has-text('ارسال فروش')"
   - "button[type='submit']:has-text('خرید')"
   - "button[type='submit']:has-text('فروش')"
   - "button:has-text('ارسال سفارش')"
   - "[data-testid='submit-order']"
 
-# Leave empty [] if EasyTrader submits directly on submit_button without a confirmation modal
+# Leave empty [] if EasyTrader submits directly on submit_button without a confirmation modal [VERIFY_AGAINST_LIVE_SESSION]
 confirm_button: []
 
 # Post-submission outcome indicators [VERIFY_AGAINST_LIVE_SESSION]
