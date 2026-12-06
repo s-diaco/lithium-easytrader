@@ -14,7 +14,13 @@ from typing import Any, Literal
 
 from .auth import hash_password, normalize_username
 from .config import OrderInput, OrderSide
-from .timeutil import now_tehran, parse_execute_at, to_epoch_ms
+from .timeutil import (
+    BrokerClockStatus,
+    normalize_symbol_key,
+    now_tehran,
+    parse_execute_at,
+    to_epoch_ms,
+)
 
 OrderStatus = Literal[
     "PENDING",
@@ -64,6 +70,10 @@ class UserRecord:
     telegram_chat_id: str
     created_at: str
     updated_at: str
+    retry_max_attempts: int = 1
+    retry_window_ms: int = 0
+    retry_interval_ms: int = 350
+    submit_attempts: int = 0
 
     @property
     def is_admin(self) -> bool:
@@ -99,6 +109,10 @@ class OrderRecord:
     result_screenshot: str | None
     created_at: str
     updated_at: str
+    retry_max_attempts: int = 1
+    retry_window_ms: int = 0
+    retry_interval_ms: int = 350
+    submit_attempts: int = 0
 
     @property
     def execute_at_dt(self) -> datetime:
@@ -228,6 +242,10 @@ class Ledger:
                         last_error TEXT,
                         prewarm_screenshot TEXT,
                         result_screenshot TEXT,
+                        retry_max_attempts INTEGER NOT NULL DEFAULT 1,
+                        retry_window_ms INTEGER NOT NULL DEFAULT 0,
+                        retry_interval_ms INTEGER NOT NULL DEFAULT 350,
+                        submit_attempts INTEGER NOT NULL DEFAULT 0,
                         created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL,
                         UNIQUE(user_id, order_key)
@@ -240,6 +258,16 @@ class Ledger:
                         ON orders(user_id, execute_at_ms, id);
                     """
                 )
+
+            order_cols = self._table_columns(conn, "orders")
+            for col_name, col_def in (
+                ("retry_max_attempts", "INTEGER NOT NULL DEFAULT 1"),
+                ("retry_window_ms", "INTEGER NOT NULL DEFAULT 0"),
+                ("retry_interval_ms", "INTEGER NOT NULL DEFAULT 350"),
+                ("submit_attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in order_cols:
+                    conn.execute(f"ALTER TABLE orders ADD COLUMN {col_name} {col_def}")
 
             if self._table_exists(conn, "audit_logs"):
                 if "user_id" not in self._table_columns(conn, "audit_logs"):
@@ -422,6 +450,10 @@ class Ledger:
             last_error=row["last_error"],
             prewarm_screenshot=row["prewarm_screenshot"],
             result_screenshot=row["result_screenshot"],
+            retry_max_attempts=int(row["retry_max_attempts"]),
+            retry_window_ms=int(row["retry_window_ms"]),
+            retry_interval_ms=int(row["retry_interval_ms"]),
+            submit_attempts=int(row["submit_attempts"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
@@ -721,6 +753,69 @@ class Ledger:
                 (key, value, now_iso),
             )
 
+    def set_broker_clock_status(self, status: BrokerClockStatus) -> None:
+        """Persist latest global EasyTrader HTTP Date offset measurement in app_state."""
+        now_iso = now_tehran().isoformat()
+        pairs = (
+            (
+                "broker_clock_offset_ms",
+                "" if status.offset_ms is None else f"{status.offset_ms:.2f}",
+            ),
+            (
+                "broker_clock_rtt_ms",
+                "" if status.rtt_ms is None else f"{status.rtt_ms:.2f}",
+            ),
+            ("broker_clock_source", status.source),
+            ("broker_clock_checked_at", status.checked_at),
+            ("broker_clock_warning", status.warning or ""),
+        )
+        with self._connect() as conn:
+            for k, v in pairs:
+                conn.execute(
+                    """
+                    INSERT INTO app_state(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE
+                        SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (k, v, now_iso),
+                )
+
+    def get_broker_clock_status(self) -> BrokerClockStatus:
+        """Read latest stored EasyTrader HTTP Date offset measurement."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT key, value FROM app_state
+                WHERE key IN (
+                    'broker_clock_offset_ms',
+                    'broker_clock_rtt_ms',
+                    'broker_clock_source',
+                    'broker_clock_checked_at',
+                    'broker_clock_warning'
+                )
+                """
+            ).fetchall()
+        data = {str(r["key"]): str(r["value"]) for r in rows}
+        raw_offset = data.get("broker_clock_offset_ms", "").strip()
+        raw_rtt = data.get("broker_clock_rtt_ms", "").strip()
+        raw_src = data.get("broker_clock_source", "unavailable").strip()
+        src: Literal["http-date", "http-date-edge", "unavailable"] = (
+            raw_src
+            if raw_src in ("http-date", "http-date-edge", "unavailable")
+            else "unavailable"
+        )
+        offset_val = float(raw_offset) if raw_offset else None
+        rtt_val = float(raw_rtt) if raw_rtt else None
+        warning = data.get("broker_clock_warning", "").strip() or None
+        return BrokerClockStatus(
+            offset_ms=offset_val,
+            rtt_ms=rtt_val,
+            source=src,
+            checked_at=data.get("broker_clock_checked_at", ""),
+            warning=warning,
+        )
+
     def is_kill_switch_active(self, user_id: int) -> bool:
         with self._connect() as conn:
             row = conn.execute(
@@ -837,8 +932,22 @@ class Ledger:
         *,
         default_max_order_value: int,
         allow_update_editable: bool = True,
+        default_retry_max_attempts: int = 1,
+        default_retry_window_ms: int = 0,
+        default_retry_interval_ms: int = 350,
+        min_symbol_order_interval_ms: int = 350,
+        max_allowed_retry_attempts: int = 30,
+        max_allowed_retry_window_ms: int = 30_000,
     ) -> Literal["inserted", "updated", "skipped_locked"]:
         max_cap = order.resolve_max_total_value(default_max_order_value)
+        retry_attempts, retry_window, retry_interval = order.resolve_retry_policy(
+            default_max_attempts=default_retry_max_attempts,
+            default_window_ms=default_retry_window_ms,
+            default_interval_ms=default_retry_interval_ms,
+            min_symbol_interval_ms=min_symbol_order_interval_ms,
+            max_allowed_attempts=max_allowed_retry_attempts,
+            max_allowed_window_ms=max_allowed_retry_window_ms,
+        )
         exec_iso = order.execute_at.isoformat()
         exec_ms = to_epoch_ms(order.execute_at)
         now_iso = now_tehran().isoformat()
@@ -854,8 +963,9 @@ class Ledger:
                     INSERT INTO orders (
                         user_id, order_key, symbol, side, quantity, price, max_total_value,
                         execute_at, execute_at_ms, enabled, dry_run, status, notes,
+                        retry_max_attempts, retry_window_ms, retry_interval_ms, submit_attempts,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         user_id,
@@ -870,6 +980,9 @@ class Ledger:
                         int(order.enabled),
                         int(order.dry_run),
                         order.notes,
+                        retry_attempts,
+                        retry_window,
+                        retry_interval,
                         now_iso,
                         now_iso,
                     ),
@@ -888,7 +1001,8 @@ class Ledger:
                     status = 'PENDING', notes = ?, last_error = NULL,
                     scheduled_trigger_at = NULL, actual_trigger_at = NULL,
                     completed_at = NULL, trigger_drift_ms = NULL, exec_duration_ms = NULL,
-                    updated_at = ?
+                    retry_max_attempts = ?, retry_window_ms = ?, retry_interval_ms = ?,
+                    submit_attempts = 0, updated_at = ?
                 WHERE user_id = ? AND order_key = ?
                   AND status IN ('PENDING', 'FAILED', 'CANCELLED')
                 """,
@@ -903,6 +1017,9 @@ class Ledger:
                     int(order.enabled),
                     int(order.dry_run),
                     order.notes,
+                    retry_attempts,
+                    retry_window,
+                    retry_interval,
                     now_iso,
                     user_id,
                     order.order_id,
@@ -911,14 +1028,32 @@ class Ledger:
             return "updated"
 
     def import_orders(
-        self, user_id: int, orders: list[OrderInput], *, default_max_order_value: int
+        self,
+        user_id: int,
+        orders: list[OrderInput],
+        *,
+        default_max_order_value: int,
+        default_retry_max_attempts: int = 1,
+        default_retry_window_ms: int = 0,
+        default_retry_interval_ms: int = 350,
+        min_symbol_order_interval_ms: int = 350,
+        max_allowed_retry_attempts: int = 30,
+        max_allowed_retry_window_ms: int = 30_000,
     ) -> ImportSummary:
         inserted: list[str] = []
         updated: list[str] = []
         skipped: list[str] = []
         for item in orders:
             outcome = self.create_or_update_order(
-                user_id, item, default_max_order_value=default_max_order_value
+                user_id,
+                item,
+                default_max_order_value=default_max_order_value,
+                default_retry_max_attempts=default_retry_max_attempts,
+                default_retry_window_ms=default_retry_window_ms,
+                default_retry_interval_ms=default_retry_interval_ms,
+                min_symbol_order_interval_ms=min_symbol_order_interval_ms,
+                max_allowed_retry_attempts=max_allowed_retry_attempts,
+                max_allowed_retry_window_ms=max_allowed_retry_window_ms,
             )
             if outcome == "inserted":
                 inserted.append(item.order_id)
@@ -1004,13 +1139,46 @@ class Ledger:
             self.add_audit_log("order_deleted", user_id=user_id, order_key=order_key)
         return deleted
 
+    def find_nearby_same_symbol_orders(
+        self,
+        user_id: int,
+        symbol: str,
+        execute_at_ms: int,
+        min_interval_ms: int,
+        *,
+        exclude_order_key: str | None = None,
+    ) -> list[OrderRecord]:
+        """Find enabled active orders for same user & symbol within min_interval_ms."""
+        target_norm = normalize_symbol_key(symbol)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT o.*, u.username
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                WHERE o.user_id = ?
+                  AND o.enabled = 1
+                  AND o.status IN ('PENDING', 'PREWARMING', 'PREWARMED')
+                  AND ABS(o.execute_at_ms - ?) < ?
+                ORDER BY o.execute_at_ms ASC, o.id ASC
+                """,
+                (user_id, execute_at_ms, min_interval_ms),
+            ).fetchall()
+        matches = [self._row_to_order(r) for r in rows]
+        return [
+            item
+            for item in matches
+            if item.order_key != exclude_order_key
+            and normalize_symbol_key(item.symbol) == target_norm
+        ]
+
     def reset_failed_or_cancelled(self, user_id: int, order_key: str) -> bool:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE orders
-                SET status = 'PENDING', last_error = NULL, updated_at = ?
+                SET status = 'PENDING', last_error = NULL, submit_attempts = 0, updated_at = ?
                 WHERE user_id = ? AND order_key = ? AND status IN ('FAILED', 'CANCELLED')
                 """,
                 (now_iso, user_id, order_key),
@@ -1114,6 +1282,87 @@ class Ledger:
             )
             return cur.rowcount == 1
 
+    def try_claim_at_trigger(
+        self, user_id: int, order_key: str
+    ) -> tuple[bool, OrderRecord | None, str | None]:
+        """Atomically verify safety flags & claim an order at trigger T in one transaction."""
+        now_iso = now_tehran().isoformat()
+        cancel_reason: str | None = None
+        cancel_code: str | None = None
+
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT o.*, u.username, u.enabled AS user_enabled, u.kill_switch AS user_kill_switch
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                WHERE o.user_id = ? AND o.order_key = ?
+                """,
+                (user_id, order_key),
+            ).fetchone()
+            if row is None:
+                return False, None, "order_disabled"
+
+            if bool(row["user_kill_switch"]):
+                cancel_reason = "Aborted at trigger: kill switch active"
+                cancel_code = "kill_switch"
+            elif not bool(row["user_enabled"]):
+                cancel_reason = "Aborted at trigger: user account disabled"
+                cancel_code = "user_disabled"
+            elif not bool(row["enabled"]):
+                cancel_reason = "Aborted at trigger: order disabled"
+                cancel_code = "order_disabled"
+
+            if cancel_reason is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'CANCELLED', enabled = 0, last_error = ?, updated_at = ?
+                    WHERE user_id = ? AND order_key = ?
+                      AND status IN ('PENDING', 'PREWARMING', 'PREWARMED')
+                    """,
+                    (cancel_reason, now_iso, user_id, order_key),
+                )
+                changed = cur.rowcount == 1
+                updated_row = None
+            else:
+                changed = False
+                if row["status"] not in ("PENDING", "PREWARMED"):
+                    return False, None, "not_claimable"
+                cur = conn.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'SUBMITTING', updated_at = ?
+                    WHERE user_id = ? AND order_key = ?
+                      AND status IN ('PENDING', 'PREWARMED')
+                      AND enabled = 1
+                    """,
+                    (now_iso, user_id, order_key),
+                )
+                if cur.rowcount != 1:
+                    return False, None, "not_claimable"
+                updated_row = conn.execute(
+                    """
+                    SELECT o.*, u.username
+                    FROM orders o
+                    JOIN users u ON u.id = o.user_id
+                    WHERE o.user_id = ? AND o.order_key = ?
+                    """,
+                    (user_id, order_key),
+                ).fetchone()
+
+        if cancel_reason is not None:
+            if changed:
+                self.add_audit_log(
+                    "order_cancelled",
+                    user_id=user_id,
+                    order_key=order_key,
+                    details={"reason": cancel_reason},
+                )
+            return False, None, cancel_code
+
+        return True, (self._row_to_order(updated_row) if updated_row else None), None
+
     def finalize_execution(
         self,
         user_id: int,
@@ -1127,6 +1376,7 @@ class Ledger:
         exec_duration_ms: float | None = None,
         last_error: str | None = None,
         result_screenshot: str | None = None,
+        submit_attempts: int | None = None,
     ) -> None:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
@@ -1141,6 +1391,7 @@ class Ledger:
                     exec_duration_ms = COALESCE(?, exec_duration_ms),
                     last_error = ?,
                     result_screenshot = COALESCE(?, result_screenshot),
+                    submit_attempts = COALESCE(?, submit_attempts),
                     updated_at = ?
                 WHERE user_id = ? AND order_key = ?
                 """,
@@ -1153,6 +1404,7 @@ class Ledger:
                     exec_duration_ms,
                     last_error,
                     result_screenshot,
+                    submit_attempts,
                     now_iso,
                     user_id,
                     order_key,
@@ -1163,14 +1415,17 @@ class Ledger:
             if status in ("SUBMITTED", "DRY_RUN_DONE")
             else ("WARNING" if status == "CANCELLED" else "ERROR")
         )
+        details: dict[str, Any] = {
+            "trigger_drift_ms": trigger_drift_ms,
+            "exec_duration_ms": exec_duration_ms,
+            "error": last_error,
+        }
+        if submit_attempts is not None:
+            details["submit_attempts"] = submit_attempts
         self.add_audit_log(
             f"order_{status.lower()}",
             user_id=user_id,
             level=level,
             order_key=order_key,
-            details={
-                "trigger_drift_ms": trigger_drift_ms,
-                "exec_duration_ms": exec_duration_ms,
-                "error": last_error,
-            },
+            details=details,
         )

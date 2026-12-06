@@ -4,6 +4,7 @@ from pathlib import Path
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput
 from lithium_easytrader.ledger import Ledger
+from lithium_easytrader.timeutil import BrokerClockStatus, to_epoch_ms
 
 
 def _sample_order(order_id: str = "ord-1") -> OrderInput:
@@ -182,3 +183,122 @@ def test_legacy_single_user_db_migration(tmp_path: Path) -> None:
         second.id, [_sample_order("legacy-ord-1")], default_max_order_value=1_000_000
     )
     assert res.inserted == ["legacy-ord-1"]
+
+
+def test_retry_column_migration_atomic_claim_and_nearby_symbol_check(tmp_path: Path) -> None:
+    db_path = tmp_path / "pre_retry_v2.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'user',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            kill_switch INTEGER NOT NULL DEFAULT 0,
+            session_status TEXT NOT NULL DEFAULT 'unknown',
+            session_checked_at TEXT NOT NULL DEFAULT '',
+            session_detail TEXT NOT NULL DEFAULT 'Not checked yet',
+            telegram_chat_id TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            order_key TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            price INTEGER NOT NULL,
+            max_total_value INTEGER NOT NULL,
+            execute_at TEXT NOT NULL,
+            execute_at_ms INTEGER NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            dry_run INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'PENDING',
+            notes TEXT NOT NULL DEFAULT '',
+            scheduled_trigger_at TEXT,
+            actual_trigger_at TEXT,
+            completed_at TEXT,
+            trigger_drift_ms REAL,
+            exec_duration_ms REAL,
+            last_error TEXT,
+            prewarm_screenshot TEXT,
+            result_screenshot TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(user_id, order_key)
+        );
+        CREATE TABLE app_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    ledger = Ledger(db_path)
+    alice = ledger.create_user("alice", hash_password("AlicePass123!"))
+    bob = ledger.create_user("bob", hash_password("BobPass1234!"))
+
+    ord1 = OrderInput(
+        order_id="o1",
+        symbol="فولاد",
+        side="buy",
+        quantity=10,
+        price=5000,
+        execute_at="2026-12-07T08:45:00+03:30",
+        retry_max_attempts=4,
+        retry_window_ms=2000,
+        retry_interval_ms=350,
+        dry_run=False,
+    )
+    ord2 = OrderInput(
+        order_id="o2",
+        symbol="فولاد",
+        side="buy",
+        quantity=20,
+        price=5000,
+        execute_at="2026-12-07T08:45:00.200+03:30",
+        dry_run=False,
+    )
+    ledger.import_orders(alice.id, [ord1, ord2], default_max_order_value=500_000_000)
+    ledger.import_orders(bob.id, [ord1], default_max_order_value=500_000_000)
+
+    nearby = ledger.find_nearby_same_symbol_orders(
+        alice.id, "فولاد", to_epoch_ms(ord2.execute_at), 350, exclude_order_key="o2"
+    )
+    assert [o.order_key for o in nearby] == ["o1"]
+
+    # Atomic trigger claim succeeds once, blocks second claim, and respects kill switch
+    ok, claimed, err_code = ledger.try_claim_at_trigger(alice.id, "o1")
+    assert ok is True and claimed is not None and err_code is None
+    assert claimed.retry_max_attempts == 4
+    assert claimed.retry_interval_ms == 350
+
+    ok2, _, err_code2 = ledger.try_claim_at_trigger(alice.id, "o1")
+    assert ok2 is False and err_code2 == "not_claimable"
+
+    ledger.set_kill_switch(alice.id, True)
+    ok_kill, _, err_kill = ledger.try_claim_at_trigger(alice.id, "o2")
+    assert ok_kill is False and err_kill == "kill_switch"
+    assert ledger.get_order(alice.id, "o2").status == "CANCELLED"  # type: ignore[union-attr]
+
+    # Broker clock status persists globally in app_state
+    ledger.set_broker_clock_status(
+        BrokerClockStatus(
+            offset_ms=-125.5,
+            rtt_ms=42.0,
+            source="http-date-edge",
+            checked_at="2026-12-07T08:35:00+03:30",
+            warning=None,
+        )
+    )
+    loaded = ledger.get_broker_clock_status()
+    assert loaded.offset_ms == -125.5
+    assert loaded.rtt_ms == 42.0
+    assert loaded.source == "http-date-edge"

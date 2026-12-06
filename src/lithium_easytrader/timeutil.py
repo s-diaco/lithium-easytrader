@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import email.utils
+import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
+
+import httpx
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 STA_UNSYNC = 0x0040
@@ -22,6 +29,26 @@ class ClockSyncStatus:
     offset_ms: float | None
     source: str
     warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerClockStatus:
+    """Represents measured clock offset between local host and EasyTrader HTTP server."""
+
+    offset_ms: float | None
+    rtt_ms: float | None
+    source: Literal["http-date", "http-date-edge", "unavailable"]
+    checked_at: str
+    warning: str | None = None
+
+
+_PERSIAN_CHAR_MAP = str.maketrans("يك", "یک")
+
+
+def normalize_symbol_key(symbol: str) -> str:
+    """Normalize ticker string (Arabic/Persian Yeh/Kaf & whitespace) for pacing keys."""
+    collapsed = re.sub(r"\s+", " ", symbol.strip())
+    return collapsed.translate(_PERSIAN_CHAR_MAP)
 
 
 def now_tehran() -> datetime:
@@ -175,3 +202,119 @@ def check_clock_sync(max_drift_ms: int = 500) -> ClockSyncStatus:
         source="unavailable",
         warning="Unable to verify OS NTP sync status",
     )
+
+
+def _parse_http_date_header(date_value: str | None) -> datetime | None:
+    if not date_value or not date_value.strip():
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(date_value.strip())
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+async def _probe_http_date_once(
+    client: httpx.AsyncClient, url: str
+) -> tuple[datetime, float, float, float] | None:
+    """Perform one HTTP Date probe, returning (broker_dt, offset_ms, rtt_ms, local_mid_epoch)."""
+    t0_mono = time.perf_counter()
+    t0_utc = datetime.now(UTC)
+    resp = await client.head(url)
+    if resp.status_code in (405, 501) or not resp.headers.get("date"):
+        t0_mono = time.perf_counter()
+        t0_utc = datetime.now(UTC)
+        resp = await client.get(url)
+    t1_mono = time.perf_counter()
+
+    broker_dt = _parse_http_date_header(resp.headers.get("date"))
+    if broker_dt is None:
+        return None
+
+    rtt_ms = (t1_mono - t0_mono) * 1000.0
+    local_mid_epoch = t0_utc.timestamp() + (rtt_ms / 2000.0)
+    offset_ms = (broker_dt.timestamp() - local_mid_epoch) * 1000.0
+    return broker_dt, offset_ms, rtt_ms, local_mid_epoch
+
+
+async def measure_broker_clock_offset(
+    url: str,
+    *,
+    timeout_s: float = 3.0,
+    sample_second_edge: bool = False,
+) -> BrokerClockStatus:
+    """Measure local vs EasyTrader HTTP Date offset (positive means broker is ahead)."""
+    checked_at = now_tehran().isoformat()
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as client:
+            samples: list[tuple[datetime, float, float, float]] = []
+            for _ in range(3):
+                probe = await _probe_http_date_once(client, url)
+                if probe is not None:
+                    samples.append(probe)
+
+            if not samples:
+                return BrokerClockStatus(
+                    offset_ms=None,
+                    rtt_ms=None,
+                    source="unavailable",
+                    checked_at=checked_at,
+                    warning="Broker HTTP response did not include a valid Date header",
+                )
+
+            # Ignore the cold first sample when selecting lowest RTT if warm samples exist
+            warm = samples[1:] if len(samples) > 1 else samples
+            best_dt, best_offset, best_rtt, best_mid = min(warm, key=lambda item: item[2])
+
+            if not sample_second_edge:
+                return BrokerClockStatus(
+                    offset_ms=round(best_offset, 2),
+                    rtt_ms=round(best_rtt, 2),
+                    source="http-date",
+                    checked_at=checked_at,
+                    warning=None,
+                )
+
+            # Second-edge calibration: watch for a clean 1-second HTTP Date rollover
+            prev_dt, _, prev_rtt, prev_mid = samples[-1]
+            prev_sec = int(prev_dt.timestamp())
+            deadline = time.perf_counter() + 1.35
+            while time.perf_counter() < deadline:
+                await asyncio.sleep(0.03)
+                probe = await _probe_http_date_once(client, url)
+                if probe is None:
+                    continue
+                cur_dt, _, cur_rtt, cur_mid = probe
+                cur_sec = int(cur_dt.timestamp())
+                if cur_sec == prev_sec + 1:
+                    edge_local_epoch = (prev_mid + cur_mid) / 2.0
+                    edge_offset_ms = (float(cur_sec) - edge_local_epoch) * 1000.0
+                    avg_rtt = (prev_rtt + cur_rtt) / 2.0
+                    return BrokerClockStatus(
+                        offset_ms=round(edge_offset_ms, 2),
+                        rtt_ms=round(avg_rtt, 2),
+                        source="http-date-edge",
+                        checked_at=now_tehran().isoformat(),
+                        warning=None,
+                    )
+                prev_sec = cur_sec
+                prev_mid = cur_mid
+                prev_rtt = cur_rtt
+
+            return BrokerClockStatus(
+                offset_ms=round(best_offset, 2),
+                rtt_ms=round(best_rtt, 2),
+                source="http-date",
+                checked_at=checked_at,
+                warning="HTTP Date second boundary did not advance within 1.35s",
+            )
+    except Exception as exc:
+        return BrokerClockStatus(
+            offset_ms=None,
+            rtt_ms=None,
+            source="unavailable",
+            checked_at=checked_at,
+            warning=f"Broker clock probe failed: {exc}",
+        )

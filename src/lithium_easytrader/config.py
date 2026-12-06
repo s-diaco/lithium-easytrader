@@ -34,6 +34,9 @@ class OrderInput(BaseModel):
     max_total_value: int | None = Field(default=None, gt=0)
     enabled: bool = True
     dry_run: bool = True
+    retry_max_attempts: int | None = Field(default=None, ge=1, le=30)
+    retry_window_ms: int | None = Field(default=None, ge=0, le=30_000)
+    retry_interval_ms: int | None = Field(default=None, ge=300, le=5_000)
     notes: str = Field(default="", max_length=500)
 
     @field_validator("order_id")
@@ -83,6 +86,47 @@ class OrderInput(BaseModel):
             )
         return effective_cap
 
+    def resolve_retry_policy(
+        self,
+        *,
+        default_max_attempts: int,
+        default_window_ms: int,
+        default_interval_ms: int,
+        min_symbol_interval_ms: int,
+        max_allowed_attempts: int,
+        max_allowed_window_ms: int,
+    ) -> tuple[int, int, int]:
+        """Resolve and validate per-order retry policy against safety & SEO 300ms bounds."""
+        attempts = (
+            self.retry_max_attempts
+            if self.retry_max_attempts is not None
+            else default_max_attempts
+        )
+        window_ms = (
+            self.retry_window_ms
+            if self.retry_window_ms is not None
+            else default_window_ms
+        )
+        interval_ms = (
+            self.retry_interval_ms
+            if self.retry_interval_ms is not None
+            else max(default_interval_ms, min_symbol_interval_ms)
+        )
+        if attempts > max_allowed_attempts:
+            raise ValueError(
+                f"retry_max_attempts ({attempts}) exceeds cap ({max_allowed_attempts})"
+            )
+        if window_ms > max_allowed_window_ms:
+            raise ValueError(
+                f"retry_window_ms ({window_ms}ms) exceeds cap ({max_allowed_window_ms}ms)"
+            )
+        if interval_ms < min_symbol_interval_ms:
+            raise ValueError(
+                f"retry_interval_ms ({interval_ms}ms) must be >= "
+                f"min_symbol_order_interval_ms ({min_symbol_interval_ms}ms)"
+            )
+        return attempts, window_ms, interval_ms
+
 
 class OrdersFile(BaseModel):
     """Top-level schema for orders.yaml files."""
@@ -107,6 +151,7 @@ class SelectorsConfig(BaseModel):
     navigation_timeout_ms: int = Field(default=20_000, ge=1000, le=120_000)
     action_timeout_ms: int = Field(default=8_000, ge=500, le=60_000)
     confirm_wait_ms: int = Field(default=5_000, ge=500, le=60_000)
+    confirm_poll_ms: int = Field(default=50, ge=20, le=500)
     authenticated_indicators: list[str] = Field(default_factory=list)
     login_indicators: list[str] = Field(default_factory=list)
     symbol_search_trigger: list[str] = Field(default_factory=list)
@@ -120,6 +165,7 @@ class SelectorsConfig(BaseModel):
     confirm_button: list[str] = Field(default_factory=list)
     success_indicators: list[str] = Field(default_factory=list)
     error_indicators: list[str] = Field(default_factory=list)
+    retry_error_keywords: list[str] = Field(default_factory=list)
 
 
 class Settings(BaseSettings):
@@ -151,6 +197,17 @@ class Settings(BaseSettings):
     late_grace_seconds: float = Field(default=2.0, ge=0.0, le=30.0)
     default_max_order_value: int = Field(default=500_000_000, gt=0)
     max_clock_drift_ms: int = Field(default=500, ge=10, le=60_000)
+
+    min_symbol_order_interval_ms: int = Field(default=350, ge=300, le=5_000)
+    default_retry_max_attempts: int = Field(default=1, ge=1, le=30)
+    default_retry_window_ms: int = Field(default=0, ge=0, le=30_000)
+    default_retry_interval_ms: int = Field(default=350, ge=300, le=5_000)
+    max_allowed_retry_attempts: int = Field(default=20, ge=1, le=30)
+    max_allowed_retry_window_ms: int = Field(default=15_000, ge=0, le=30_000)
+
+    broker_clock_sync_enabled: bool = True
+    compensate_broker_clock_offset: bool = False
+    max_broker_clock_compensation_ms: int = Field(default=3_000, ge=0, le=10_000)
 
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""

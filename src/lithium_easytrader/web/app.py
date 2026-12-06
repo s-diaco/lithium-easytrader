@@ -230,6 +230,7 @@ def create_app(
         orders = services.ledger.list_orders(user_id=fresh_user.id)
         logs = services.ledger.list_audit_logs(user_id=fresh_user.id, limit=60)
         clock = check_clock_sync(services.settings.max_clock_drift_ms)
+        broker_clock = services.ledger.get_broker_clock_status()
         now_t = now_tehran()
         now_u = now_utc()
         state_path = services.settings.user_storage_state_path(fresh_user.id)
@@ -284,6 +285,13 @@ def create_app(
                 translate_known_detail(lang, clock.warning) if clock.warning else ""
             ),
             "clock_source_display": translate_known_detail(lang, clock.source),
+            "broker_clock": broker_clock,
+            "broker_clock_source_display": translate_known_detail(lang, broker_clock.source),
+            "broker_clock_warning_display": (
+                translate_known_detail(lang, broker_clock.warning)
+                if broker_clock.warning
+                else ""
+            ),
             "now_tehran_str": format_tehran(now_t),
             "now_utc_str": now_u.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "server_epoch_ms": to_epoch_ms(now_t),
@@ -630,6 +638,9 @@ def create_app(
         price: int = Form(...),
         execute_at: str = Form(...),
         max_total_value: str = Form(""),
+        retry_max_attempts: str = Form(""),
+        retry_window_ms: str = Form(""),
+        retry_interval_ms: str = Form(""),
         dry_run: str | None = Form(None),
         enabled: str | None = Form(None),
         notes: str = Form(""),
@@ -637,6 +648,9 @@ def create_app(
         lang = _request_lang(request)
         try:
             parsed_cap = int(max_total_value) if max_total_value.strip() else None
+            parsed_attempts = int(retry_max_attempts) if retry_max_attempts.strip() else None
+            parsed_window = int(retry_window_ms) if retry_window_ms.strip() else None
+            parsed_interval = int(retry_interval_ms) if retry_interval_ms.strip() else None
             order_in = OrderInput(
                 order_id=order_id,
                 symbol=symbol,
@@ -645,6 +659,9 @@ def create_app(
                 price=price,
                 execute_at=execute_at,
                 max_total_value=parsed_cap,
+                retry_max_attempts=parsed_attempts,
+                retry_window_ms=parsed_window,
+                retry_interval_ms=parsed_interval,
                 dry_run=dry_run is not None,
                 enabled=enabled is not None,
                 notes=notes,
@@ -653,6 +670,12 @@ def create_app(
                 user.id,
                 order_in,
                 default_max_order_value=services.settings.default_max_order_value,
+                default_retry_max_attempts=services.settings.default_retry_max_attempts,
+                default_retry_window_ms=services.settings.default_retry_window_ms,
+                default_retry_interval_ms=services.settings.default_retry_interval_ms,
+                min_symbol_order_interval_ms=services.settings.min_symbol_order_interval_ms,
+                max_allowed_retry_attempts=services.settings.max_allowed_retry_attempts,
+                max_allowed_retry_window_ms=services.settings.max_allowed_retry_window_ms,
             )
         except (ValidationError, ValueError) as exc:
             return _orders_or_redirect(
@@ -683,10 +706,31 @@ def create_app(
         outcome_label = format_text(
             lang, "outcome_inserted" if outcome == "inserted" else "outcome_updated"
         )
-        return _orders_or_redirect(
-            request,
-            user,
-            flash=(
+        nearby = (
+            services.ledger.find_nearby_same_symbol_orders(
+                user.id,
+                order_in.symbol,
+                to_epoch_ms(order_in.execute_at),
+                services.settings.min_symbol_order_interval_ms,
+                exclude_order_key=order_in.order_id,
+            )
+            if order_in.enabled and not order_in.dry_run
+            else []
+        )
+        if nearby:
+            flash = (
+                "warning",
+                format_text(
+                    lang,
+                    "flash_order_same_symbol_pacing",
+                    order_id=order_in.order_id,
+                    outcome=outcome_label,
+                    symbol=order_in.symbol,
+                    min_ms=services.settings.min_symbol_order_interval_ms,
+                ),
+            )
+        else:
+            flash = (
                 "success",
                 format_text(
                     lang,
@@ -694,8 +738,8 @@ def create_app(
                     order_id=order_in.order_id,
                     outcome=outcome_label,
                 ),
-            ),
-        )
+            )
+        return _orders_or_redirect(request, user, flash=flash)
 
     @app.post("/orders/import")
     async def import_orders_upload(
@@ -719,6 +763,12 @@ def create_app(
                 user.id,
                 parsed.orders,
                 default_max_order_value=services.settings.default_max_order_value,
+                default_retry_max_attempts=services.settings.default_retry_max_attempts,
+                default_retry_window_ms=services.settings.default_retry_window_ms,
+                default_retry_interval_ms=services.settings.default_retry_interval_ms,
+                min_symbol_order_interval_ms=services.settings.min_symbol_order_interval_ms,
+                max_allowed_retry_attempts=services.settings.max_allowed_retry_attempts,
+                max_allowed_retry_window_ms=services.settings.max_allowed_retry_window_ms,
             )
         except Exception as exc:
             return _orders_or_redirect(
@@ -731,6 +781,32 @@ def create_app(
         for key in (*summary.inserted, *summary.updated):
             services.scheduler.notify_changed(user_id=user.id, order_key=key)
         services.scheduler.notify_changed()
+
+        conflicts = 0
+        for item in parsed.orders:
+            if item.enabled and not item.dry_run:
+                nearby = services.ledger.find_nearby_same_symbol_orders(
+                    user.id,
+                    item.symbol,
+                    to_epoch_ms(item.execute_at),
+                    services.settings.min_symbol_order_interval_ms,
+                    exclude_order_key=item.order_id,
+                )
+                if nearby:
+                    conflicts += 1
+
+        if conflicts:
+            msg = format_text(
+                lang,
+                "flash_import_pacing_warn",
+                inserted=len(summary.inserted),
+                updated=len(summary.updated),
+                skipped=len(summary.skipped_locked),
+                conflicts=conflicts,
+                min_ms=services.settings.min_symbol_order_interval_ms,
+            )
+            return _orders_or_redirect(request, user, flash=("warning", msg))
+
         msg = format_text(
             lang,
             "flash_import_ok",
@@ -753,6 +829,9 @@ def create_app(
                     "price": o.price,
                     "execute_at": o.execute_at,
                     "max_total_value": o.max_total_value,
+                    "retry_max_attempts": o.retry_max_attempts,
+                    "retry_window_ms": o.retry_window_ms,
+                    "retry_interval_ms": o.retry_interval_ms,
                     "enabled": o.enabled,
                     "dry_run": o.dry_run,
                     "notes": o.notes,
@@ -891,6 +970,41 @@ def create_app(
             services.ledger.set_session_health(user.id, "expired", str(exc))
             flash = ("error", format_text(lang, "flash_session_failed", exc=exc))
 
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/status_bar.html",
+                dashboard_context(request, user, flash=flash),
+            )
+        return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/diagnostics/broker-clock")
+    async def probe_broker_clock_route(
+        request: Request,
+        user: CsrfUser,
+    ) -> Response:
+        lang = _request_lang(request)
+        status = await services.scheduler.probe_broker_clock(precise=True)
+        if status.offset_ms is not None and status.rtt_ms is not None:
+            flash = (
+                "success",
+                format_text(
+                    lang,
+                    "flash_broker_clock_ok",
+                    offset=status.offset_ms,
+                    rtt=status.rtt_ms,
+                    source=translate_known_detail(lang, status.source),
+                ),
+            )
+        else:
+            flash = (
+                "warning",
+                format_text(
+                    lang,
+                    "flash_broker_clock_fail",
+                    warning=translate_known_detail(lang, status.warning or "unavailable"),
+                ),
+            )
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,

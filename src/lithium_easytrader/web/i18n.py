@@ -62,6 +62,11 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "status_ntp_warn": "WARNING",
         "status_ntp_unverified": "UNVERIFIED",
         "status_ntp_source": "Source: {source}",
+        "broker_clock_label": "Broker Clock:",
+        "broker_clock_unset": "Not probed yet",
+        "broker_clock_comp_on": "Comp ON",
+        "broker_clock_comp_off": "Comp OFF",
+        "probe_broker_clock_btn": "Probe Broker Clock",
         "status_session_label": "EasyTrader Session",
         "status_browser_active": "Browser Active",
         "status_browser_idle": "Browser Idle (0 MB)",
@@ -96,7 +101,15 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "price_err": "Enter a positive integer price in Rials.",
         "exec_at_label": "Execute At (Asia/Tehran ISO)",
         "exec_at_hint": "Format:",
+        "exec_at_hint_ms": "(supports .SSS ms)",
         "exec_at_err": "Enter a valid ISO-8601 date/time.",
+        "retry_legend": "Fast-Open Retry Policy (SEO ≥300ms compliant)",
+        "retry_attempts_label": "Max Submit Attempts",
+        "retry_attempts_hint": "1 = single-shot (default)",
+        "retry_window_label": "Retry Window (ms)",
+        "retry_window_hint": "0 = disabled (max {max} ms)",
+        "retry_interval_label": "Click Interval (ms)",
+        "retry_interval_hint": "Min {min} ms (SEO ≥300ms rule)",
         "cap_label": "Max Total Value Cap (Rials)",
         "cap_hint_before": "Defaults to",
         "cap_hint_after": "IRR",
@@ -143,7 +156,9 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "badge_disabled": "DISABLED",
         "badge_buy": "BUY",
         "badge_sell": "SELL",
+        "badge_retry": "RETRY ≤{attempts} / {window}ms @ {interval}ms",
         "drift_label": "drift",
+        "attempts_label": "attempts",
         "btn_prewarm_shot": "Prewarm Shot",
         "title_prewarm_shot": "Pre-warm: {key}",
         "btn_result_shot": "Result Shot",
@@ -192,6 +207,10 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
             "use a new order_id instead."
         ),
         "flash_order_outcome": "Order {order_id!r} {outcome}.",
+        "flash_order_same_symbol_pacing": (
+            "Order {order_id!r} {outcome}. Note: another active order on {symbol} is within "
+            "{min_ms} ms; live clicks will auto-space by ≥{min_ms} ms (SEO 300ms rule)."
+        ),
         "outcome_inserted": "inserted",
         "outcome_updated": "updated",
         "flash_yaml_too_large": "YAML file exceeds 1 MB limit",
@@ -199,6 +218,15 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_import_ok": (
             "Imported: {inserted} inserted, {updated} updated, {skipped} skipped (locked)."
         ),
+        "flash_import_pacing_warn": (
+            "Imported: {inserted} inserted, {updated} updated, {skipped} skipped (locked). "
+            "Note: {conflicts} order(s) overlap within {min_ms} ms on the same symbol and "
+            "will auto-space."
+        ),
+        "flash_broker_clock_ok": (
+            "Broker clock offset: {offset:+.1f} ms (RTT {rtt:.1f} ms, {source})."
+        ),
+        "flash_broker_clock_fail": "Broker clock probe unavailable: {warning}",
         "flash_delete_locked": "Cannot delete locked order {order_key!r}.",
         "flash_state_uploaded": "Uploaded storage_state.json ({cookies} cookies).",
         "flash_state_invalid": "Invalid storage_state.json: {exc}",
@@ -364,6 +392,11 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "status_ntp_warn": "هشدار",
         "status_ntp_unverified": "تأییدنشده",
         "status_ntp_source": "منبع: {source}",
+        "broker_clock_label": "ساعت کارگزاری:",
+        "broker_clock_unset": "هنوز سنجیده نشده",
+        "broker_clock_comp_on": "جبران فعال",
+        "broker_clock_comp_off": "جبران غیرفعال",
+        "probe_broker_clock_btn": "سنجش ساعت کارگزاری",
         "status_session_label": "نشست ایزی‌تریدر",
         "status_browser_active": "مرورگر فعال",
         "status_browser_idle": "مرورگر آماده (0 MB)",
@@ -400,7 +433,15 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "price_err": "یک عدد صحیح مثبت برای قیمت به ریال وارد کنید.",
         "exec_at_label": "زمان اجرا (ISO تهران)",
         "exec_at_hint": "قالب:",
+        "exec_at_hint_ms": "(با پشتیبانی میلی‌ثانیه مثل .150)",
         "exec_at_err": "یک تاریخ و زمان معتبر با قالب ISO-8601 وارد کنید.",
+        "retry_legend": "تنظیمات تلاش مجدد بازگشایی (مطابق قانون ۳۰۰ میلی‌ثانیه)",
+        "retry_attempts_label": "حداکثر دفعات ارسال",
+        "retry_attempts_hint": "۱ = تک‌مرحله‌ای (پیش‌فرض)",
+        "retry_window_label": "بازه زمانی تلاش مجدد (ms)",
+        "retry_window_hint": "۰ = غیرفعال (حداکثر {max} ms)",
+        "retry_interval_label": "فاصله بین کلیک‌ها (ms)",
+        "retry_interval_hint": "حداقل {min} ms (قانون بورس)",
         "cap_label": "سقف ارزش کل سفارش (ریال)",
         "cap_hint_before": "پیش‌فرض:",
         "cap_hint_after": "ریال",
@@ -447,7 +488,9 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "badge_disabled": "غیرفعال",
         "badge_buy": "خرید",
         "badge_sell": "فروش",
+        "badge_retry": "تلاش ≤{attempts} / {window}ms @ {interval}ms",
         "drift_label": "اختلاف زمان",
+        "attempts_label": "تلاش",
         "btn_prewarm_shot": "تصویر آماده‌سازی",
         "title_prewarm_shot": "آماده‌سازی: {key}",
         "btn_result_shot": "تصویر نتیجه",
@@ -496,6 +539,11 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
             "از شناسه سفارش جدید استفاده کنید."
         ),
         "flash_order_outcome": "سفارش «{order_id}» {outcome}.",
+        "flash_order_same_symbol_pacing": (
+            "سفارش «{order_id}» {outcome}. توجه: سفارش فعال دیگری روی «{symbol}» در فاصله "
+            "کمتر از {min_ms} میلی‌ثانیه قرار دارد؛ کلیک‌های واقعی به‌صورت خودکار با فاصله "
+            "حداقل {min_ms} میلی‌ثانیه اجرا می‌شوند."
+        ),
         "outcome_inserted": "ثبت شد",
         "outcome_updated": "به‌روزرسانی شد",
         "flash_yaml_too_large": "حجم فایل YAML بیشتر از حد مجاز ۱ مگابایت است.",
@@ -503,6 +551,15 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_import_ok": (
             "ورود انجام شد: {inserted} ثبت، {updated} به‌روزرسانی، {skipped} ردشده (قفل‌شده)."
         ),
+        "flash_import_pacing_warn": (
+            "ورود انجام شد: {inserted} ثبت، {updated} به‌روزرسانی، {skipped} ردشده (قفل‌شده). "
+            "توجه: {conflicts} سفارش روی یک نماد هم‌پوشانی کمتر از {min_ms} میلی‌ثانیه دارند و "
+            "به‌صورت خودکار فاصله‌گذاری می‌شوند."
+        ),
+        "flash_broker_clock_ok": (
+            "اختلاف ساعت کارگزاری: {offset:+.1f} میلی‌ثانیه (RTT {rtt:.1f} ms، {source})."
+        ),
+        "flash_broker_clock_fail": "سنجش ساعت کارگزاری ناموفق بود: {warning}",
         "flash_delete_locked": "امکان حذف سفارش قفل‌شده «{order_key}» وجود ندارد.",
         "flash_state_uploaded": "فایل storage_state.json با {cookies} کوکی بارگذاری شد.",
         "flash_state_invalid": "فایل storage_state.json نامعتبر است: {exc}",
@@ -647,6 +704,14 @@ _FA_KNOWN_DETAILS: dict[str, str] = {
         "سرویس timedatectl همگام‌سازی NTP را غیرفعال گزارش می‌دهد"
     ),
     "unavailable": "نامشخص",
+    "http-date": "هدر Date HTTP",
+    "http-date-edge": "لبه ثانیه HTTP Date",
+    "Broker HTTP response did not include a valid Date header": (
+        "پاسخ HTTP کارگزاری فاقد هدر معتبر Date بود"
+    ),
+    "HTTP Date second boundary did not advance within 1.35s": (
+        "مرز ثانیه هدر Date در ۱.۳۵ ثانیه تغییر نکرد"
+    ),
 }
 
 _FA_HTTP_DETAILS: dict[str, str] = {

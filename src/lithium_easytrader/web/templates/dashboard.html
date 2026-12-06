@@ -150,7 +150,7 @@
         <div class="field-row">
           <div class="field">
             <label for="order-execute-at">{{ t.exec_at_label }} <span aria-hidden="true">*</span></label>
-            <span id="exec-hint" class="hint">{{ t.exec_at_hint }} <code>YYYY-MM-DDTHH:MM:SS+03:30</code></span>
+            <span id="exec-hint" class="hint">{{ t.exec_at_hint }} <code>YYYY-MM-DDTHH:MM:SS+03:30</code> {{ t.exec_at_hint_ms }}</span>
             <input
               type="text"
               id="order-execute-at"
@@ -198,6 +198,57 @@
             <label for="order-enabled">{{ t.flag_enabled }}</label>
           </div>
         </fieldset>
+
+        <details class="inline-details">
+          <summary class="btn btn-sm btn-secondary">{{ t.retry_legend }}</summary>
+          <div class="details-body field-row">
+            <div class="field">
+              <label for="retry-max-attempts">{{ t.retry_attempts_label }}</label>
+              <span class="hint">{{ t.retry_attempts_hint }}</span>
+              <input
+                type="number"
+                id="retry-max-attempts"
+                name="retry_max_attempts"
+                dir="ltr"
+                min="1"
+                max="{{ settings.max_allowed_retry_attempts }}"
+                step="1"
+                inputmode="numeric"
+                value="{{ settings.default_retry_max_attempts }}"
+              >
+            </div>
+            <div class="field">
+              <label for="retry-window-ms">{{ t.retry_window_label }}</label>
+              <span class="hint">{{ t.retry_window_hint.format(max=settings.max_allowed_retry_window_ms) }}</span>
+              <input
+                type="number"
+                id="retry-window-ms"
+                name="retry_window_ms"
+                dir="ltr"
+                min="0"
+                max="{{ settings.max_allowed_retry_window_ms }}"
+                step="50"
+                inputmode="numeric"
+                value="{{ settings.default_retry_window_ms }}"
+              >
+            </div>
+            <div class="field">
+              <label for="retry-interval-ms">{{ t.retry_interval_label }}</label>
+              <span class="hint">{{ t.retry_interval_hint.format(min=settings.min_symbol_order_interval_ms) }}</span>
+              <input
+                type="number"
+                id="retry-interval-ms"
+                name="retry_interval_ms"
+                dir="ltr"
+                min="{{ settings.min_symbol_order_interval_ms }}"
+                max="5000"
+                step="10"
+                inputmode="numeric"
+                value="{{ settings.default_retry_interval_ms }}"
+              >
+            </div>
+          </div>
+        </details>
 
         <div class="actions-row">
           <button type="submit" class="btn btn-primary">{{ t.save_order }}</button>

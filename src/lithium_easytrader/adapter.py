@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page
 
 from .config import SelectorsConfig
@@ -64,12 +68,27 @@ class SelectorProbe:
 
 
 @dataclass(frozen=True, slots=True)
+class PrewarmResult:
+    """Result of pre-warming an order ticket, carrying the pre-bound submit handle."""
+
+    screenshot_name: str | None
+    submit_selector: str | None
+    submit_locator: Locator | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SubmitOutcome:
     """Result of executing or dry-running an order."""
 
     status: Literal["SUBMITTED", "DRY_RUN_DONE", "FAILED", "UNKNOWN"]
     detail: str
     screenshot_name: str | None
+    attempts: int = 1
+
+
+@asynccontextmanager
+async def _noop_slot():
+    yield
 
 
 class EasyTraderAdapter:
@@ -128,6 +147,56 @@ class EasyTraderAdapter:
             except Exception:
                 continue
         return None
+
+    async def _mark_visible_indicators(
+        self, page: Page, candidates: list[str]
+    ) -> None:
+        """Record currently visible indicator nodes so retries ignore stale toasts."""
+        js_mark = (
+            "(el, t) => { (window.__leSeenIndicators ||= new WeakMap()).set(el, t); }"
+        )
+        for selector in candidates:
+            try:
+                loc = page.locator(selector)
+                cnt = await loc.count()
+                for idx in range(cnt):
+                    item = loc.nth(idx)
+                    if not await item.is_visible():
+                        continue
+                    text = (await item.inner_text()).strip()
+                    await item.evaluate(js_mark, text)
+            except Exception:
+                continue
+
+    async def _find_fresh_visible_indicator(
+        self, page: Page, candidates: list[str]
+    ) -> tuple[str, str] | None:
+        """Return (selector, text) for a visible indicator not previously marked stale."""
+        js_get = (
+            "(el) => (window.__leSeenIndicators ? window.__leSeenIndicators.get(el) : undefined)"
+        )
+        for selector in candidates:
+            try:
+                loc = page.locator(selector)
+                cnt = await loc.count()
+                for idx in range(cnt):
+                    item = loc.nth(idx)
+                    if not await item.is_visible():
+                        continue
+                    text = (await item.inner_text()).strip()
+                    seen_prev = await item.evaluate(js_get)
+                    if seen_prev is None or seen_prev != text:
+                        return selector, text
+            except Exception:
+                continue
+        return None
+
+    def _is_retryable_rejection(self, error_text: str) -> bool:
+        keywords = [kw.strip() for kw in self.selectors.retry_error_keywords if kw.strip()]
+        if not keywords:
+            return True
+        lowered = error_text.lower()
+        return any(kw.lower() in lowered for kw in keywords)
 
     async def _probe_group(
         self,
@@ -326,8 +395,8 @@ class EasyTraderAdapter:
             results.append(await self._probe_group(page, name, candidates))
         return results
 
-    async def prewarm_order(self, page: Page, order: OrderRecord) -> str | None:
-        """Navigate, verify auth, select symbol & side, populate qty/price, and verify readback."""
+    async def prewarm_order(self, page: Page, order: OrderRecord) -> PrewarmResult:
+        """Navigate, verify auth, select symbol & side, populate qty/price, and pre-bind submit."""
         session = await self.check_session(page)
         if not session.authenticated:
             await self._capture_screenshot(page, self._order_shot_prefix(order, "auth_fail"))
@@ -396,13 +465,98 @@ class EasyTraderAdapter:
                 f"Price readback mismatch: expected {order.price}, got {price_actual!r}"
             )
 
-        # Ensure submit button is ready on screen
-        _, submit_loc = await self._find_first(page, self.selectors.submit_button)
+        # Ensure submit button is ready on screen and pre-bind locator for fast click at T
+        submit_sel, submit_loc = await self._find_first(page, self.selectors.submit_button)
         if submit_loc is None:
             await self._capture_screenshot(page, self._order_shot_prefix(order, "submit_missing"))
             raise RuntimeError("Could not locate submit_button during prewarm")
 
-        return await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
+        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
+        return PrewarmResult(
+            screenshot_name=shot,
+            submit_selector=submit_sel,
+            submit_locator=submit_loc,
+        )
+
+    async def _resolve_submit_locator(
+        self,
+        page: Page,
+        prepared: PrewarmResult | None,
+        *,
+        prefer_prebound: bool,
+    ) -> Locator | None:
+        if prefer_prebound and prepared is not None:
+            if prepared.submit_locator is not None:
+                return prepared.submit_locator
+            if prepared.submit_selector:
+                return page.locator(prepared.submit_selector).first
+
+        if prepared is not None and prepared.submit_selector:
+            loc = page.locator(prepared.submit_selector).first
+            try:
+                if await loc.count() > 0 and await loc.is_visible():
+                    return loc
+            except Exception:
+                pass
+
+        _, submit_loc = await self._find_first(
+            page, self.selectors.submit_button, timeout_ms=2000
+        )
+        return submit_loc
+
+    async def _click_submit_attempt(
+        self,
+        page: Page,
+        prepared: PrewarmResult | None,
+        *,
+        prefer_prebound: bool,
+        acquire_slot: Callable[[], AbstractAsyncContextManager[None]],
+    ) -> bool:
+        """Acquire pacing slot and click submit, falling back once if prebound node detached."""
+        submit_loc = await self._resolve_submit_locator(
+            page, prepared, prefer_prebound=prefer_prebound
+        )
+        if submit_loc is None:
+            return False
+
+        try:
+            async with acquire_slot():
+                await submit_loc.click(timeout=self.selectors.action_timeout_ms)
+            return True
+        except PlaywrightError:
+            if not prefer_prebound:
+                raise
+            # Prebound handle may have detached if SPA re-rendered before T; re-locate once
+            _, fallback_loc = await self._find_first(
+                page, self.selectors.submit_button, timeout_ms=2000
+            )
+            if fallback_loc is None:
+                return False
+            async with acquire_slot():
+                await fallback_loc.click(timeout=self.selectors.action_timeout_ms)
+            return True
+
+    async def _poll_submission_outcome(
+        self, page: Page
+    ) -> tuple[Literal["SUBMITTED", "FAILED", "UNKNOWN"], str, str]:
+        """Poll briefly for fresh success or error indicator; return (status, match_sel, text)."""
+        deadline_ms = self.selectors.confirm_wait_ms
+        step_ms = self.selectors.confirm_poll_ms
+        elapsed = 0
+        while elapsed <= deadline_ms:
+            err_hit = await self._find_fresh_visible_indicator(
+                page, self.selectors.error_indicators
+            )
+            if err_hit is not None:
+                return "FAILED", err_hit[0], err_hit[1]
+            ok_hit = await self._find_fresh_visible_indicator(
+                page, self.selectors.success_indicators
+            )
+            if ok_hit is not None:
+                return "SUBMITTED", ok_hit[0], ok_hit[1]
+            await page.wait_for_timeout(step_ms)
+            elapsed += step_ms
+        return "UNKNOWN", "", ""
 
     async def execute_prepared_order(
         self,
@@ -410,76 +564,186 @@ class EasyTraderAdapter:
         order: OrderRecord,
         *,
         effective_dry_run: bool,
+        prepared: PrewarmResult | None = None,
+        retry_max_attempts: int = 1,
+        retry_window_ms: int = 0,
+        retry_interval_ms: int = 350,
+        acquire_submit_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
+        on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
     ) -> SubmitOutcome:
-        """Execute final submit (or stop safely in dry-run) on an already-prewarmed page."""
-        _, submit_loc = await self._find_first(
-            page, self.selectors.submit_button, timeout_ms=2000
-        )
-        if submit_loc is None:
-            shot = await self._capture_screenshot(
-                page, self._order_shot_prefix(order, "submit_missing")
-            )
-            return SubmitOutcome(
-                status="FAILED",
-                detail="Submit button disappeared before trigger",
-                screenshot_name=shot,
-            )
-
+        """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page."""
         if effective_dry_run:
+            _, submit_loc = await self._find_first(
+                page, self.selectors.submit_button, timeout_ms=2000
+            )
+            if submit_loc is None:
+                shot = await self._capture_screenshot(
+                    page, self._order_shot_prefix(order, "submit_missing")
+                )
+                return SubmitOutcome(
+                    status="FAILED",
+                    detail="Submit button disappeared before trigger",
+                    screenshot_name=shot,
+                    attempts=0,
+                )
             shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "dryrun"))
             return SubmitOutcome(
                 status="DRY_RUN_DONE",
                 detail="Dry-run completed; order inputs verified without clicking final submit.",
                 screenshot_name=shot,
+                attempts=0,
             )
 
-        # Live order click
-        await submit_loc.click(timeout=self.selectors.action_timeout_ms)
+        slot_factory = acquire_submit_slot or _noop_slot
+        max_attempts = max(1, retry_max_attempts)
+        loop_start_mono = time.perf_counter()
+        last_click_mono: float | None = None
+        last_err_detail = ""
+        clicks_sent = 0
+        all_indicators = list(self.selectors.error_indicators) + list(
+            self.selectors.success_indicators
+        )
 
-        if self.selectors.confirm_button:
-            _, confirm_loc = await self._find_first(
-                page,
-                self.selectors.confirm_button,
-                timeout_ms=2500,
-            )
-            if confirm_loc is not None:
-                await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                if should_continue is not None and not await should_continue():
+                    shot = await self._capture_screenshot(
+                        page, self._order_shot_prefix(order, "aborted")
+                    )
+                    return SubmitOutcome(
+                        status="FAILED",
+                        detail=f"Retry aborted before attempt {attempt}: {last_err_detail}",
+                        screenshot_name=shot,
+                        attempts=clicks_sent,
+                    )
+                await self._mark_visible_indicators(page, all_indicators)
+                if acquire_submit_slot is None and last_click_mono is not None:
+                    wait_s = (retry_interval_ms / 1000.0) - (
+                        time.perf_counter() - last_click_mono
+                    )
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
 
-        # Poll briefly for explicit success or error indicator
-        deadline_ms = self.selectors.confirm_wait_ms
-        elapsed = 0
-        step = 150
-        while elapsed <= deadline_ms:
-            err_match = await self._any_visible_now(page, self.selectors.error_indicators)
-            if err_match:
-                shot = await self._capture_screenshot(
-                    page, self._order_shot_prefix(order, "rejected")
+            clicked_now = False
+            try:
+                clicked_now = await self._click_submit_attempt(
+                    page,
+                    prepared,
+                    prefer_prebound=(attempt == 1),
+                    acquire_slot=slot_factory,
                 )
-                return SubmitOutcome(
-                    status="FAILED",
-                    detail=f"Broker rejected order (matched error indicator: {err_match})",
-                    screenshot_name=shot,
-                )
-            ok_match = await self._any_visible_now(page, self.selectors.success_indicators)
-            if ok_match:
+                if not clicked_now:
+                    shot = await self._capture_screenshot(
+                        page, self._order_shot_prefix(order, "submit_missing")
+                    )
+                    detail = (
+                        "Submit button disappeared before trigger"
+                        if attempt == 1
+                        else (
+                            f"Submit button disappeared before attempt {attempt} "
+                            f"({last_err_detail})"
+                        )
+                    )
+                    return SubmitOutcome(
+                        status="FAILED",
+                        detail=detail,
+                        screenshot_name=shot,
+                        attempts=clicks_sent,
+                    )
+
+                clicks_sent += 1
+                last_click_mono = time.perf_counter()
+
+                if self.selectors.confirm_button:
+                    _, confirm_loc = await self._find_first(
+                        page,
+                        self.selectors.confirm_button,
+                        timeout_ms=2500,
+                    )
+                    if confirm_loc is not None:
+                        await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
+
+                outcome_status, match_sel, match_text = await self._poll_submission_outcome(page)
+            except Exception as exc:
+                if clicked_now:
+                    # A live click already fired on this attempt; lock as UNKNOWN
+                    shot = await self._capture_screenshot(
+                        page, self._order_shot_prefix(order, "unknown")
+                    )
+                    return SubmitOutcome(
+                        status="UNKNOWN",
+                        detail=(
+                            f"Error after live submit click on attempt {clicks_sent}: {exc}. "
+                            "Check EasyTrader open orders manually."
+                        ),
+                        screenshot_name=shot,
+                        attempts=clicks_sent,
+                    )
+                raise
+
+            if outcome_status == "SUBMITTED":
                 shot = await self._capture_screenshot(
                     page, self._order_shot_prefix(order, "submitted")
                 )
+                suffix = f" on attempt {clicks_sent}" if clicks_sent > 1 else ""
                 return SubmitOutcome(
                     status="SUBMITTED",
-                    detail=f"Order submitted (matched success indicator: {ok_match})",
+                    detail=f"Order submitted{suffix} (matched success indicator: {match_sel})",
                     screenshot_name=shot,
+                    attempts=clicks_sent,
                 )
-            await page.wait_for_timeout(step)
-            elapsed += step
 
-        # Click happened, outcome ambiguous -> UNKNOWN (never auto-retry!)
-        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "unknown"))
+            if outcome_status == "UNKNOWN":
+                # Click happened, outcome ambiguous -> UNKNOWN (never auto-retry!)
+                shot = await self._capture_screenshot(
+                    page, self._order_shot_prefix(order, "unknown")
+                )
+                return SubmitOutcome(
+                    status="UNKNOWN",
+                    detail=(
+                        "Submit clicked, but neither success nor error indicator appeared before "
+                        "timeout. Check EasyTrader open orders manually."
+                    ),
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+
+            # Explicit broker rejection (outcome_status == "FAILED")
+            err_snippet = f" — {match_text[:140]}" if match_text else ""
+            last_err_detail = (
+                f"Broker rejected order on attempt {clicks_sent} "
+                f"(matched error indicator: {match_sel}{err_snippet})"
+            )
+
+            next_earliest_ms = (
+                ((last_click_mono - loop_start_mono) * 1000.0) + retry_interval_ms
+                if last_click_mono is not None
+                else float("inf")
+            )
+            can_retry = (
+                attempt < max_attempts
+                and retry_window_ms > 0
+                and next_earliest_ms <= retry_window_ms
+                and self._is_retryable_rejection(match_text)
+            )
+            if can_retry:
+                if on_retry_rejection is not None:
+                    await on_retry_rejection(clicks_sent, last_err_detail)
+                continue
+
+            shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "rejected"))
+            return SubmitOutcome(
+                status="FAILED",
+                detail=last_err_detail,
+                screenshot_name=shot,
+                attempts=clicks_sent,
+            )
+
+        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "rejected"))
         return SubmitOutcome(
-            status="UNKNOWN",
-            detail=(
-                "Submit clicked, but neither success nor error indicator appeared before timeout. "
-                "Check EasyTrader open orders manually."
-            ),
+            status="FAILED",
+            detail=last_err_detail or "Order submission failed after retries",
             screenshot_name=shot,
+            attempts=clicks_sent,
         )
