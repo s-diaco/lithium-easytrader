@@ -6,9 +6,21 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 import yaml
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+    WebSocket,
+)
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -27,6 +39,7 @@ from ..auth import (
 )
 from ..browser import BrowserManager, save_storage_state_atomic
 from ..config import OrderInput, OrdersFile, Settings, load_selectors
+from ..interactive_login import InteractiveLoginConflictError, InteractiveLoginManager
 from ..ledger import Ledger, UserRecord, UserRole
 from ..notifier import build_notifier
 from ..scheduler import OrderScheduler
@@ -76,6 +89,8 @@ class AppServices:
             headless=self.settings.playwright_headless,
             executable_path=self.settings.playwright_chromium_executable_path,
             idle_close_seconds=self.settings.browser_idle_close_seconds,
+            user_agent=self.settings.playwright_user_agent,
+            proxy=self.settings.playwright_proxy_settings(),
         )
         self.adapter = EasyTraderAdapter(self.selectors, self.settings.artifacts_dir)
         self.notifier = build_notifier(
@@ -89,6 +104,14 @@ class AppServices:
             self.adapter,
             self.notifier,
         )
+        self.interactive_login = InteractiveLoginManager(
+            self.settings,
+            self.ledger,
+            self.browser,
+            self.adapter,
+            self.scheduler,
+        )
+        self.scheduler.set_prewarm_hook(self.interactive_login.yield_for_order)
         self.rate_limiter = LoginRateLimiter()
         self.start_scheduler = start_scheduler
 
@@ -144,6 +167,7 @@ def create_app(
         try:
             yield
         finally:
+            await services.interactive_login.shutdown()
             await services.scheduler.stop()
 
     app = FastAPI(
@@ -165,6 +189,7 @@ def create_app(
             "script-src 'self'; "
             "style-src 'self'; "
             "img-src 'self' data:; "
+            "connect-src 'self' ws: wss:; "
             "form-action 'self'; "
             "frame-ancestors 'none'; "
             "base-uri 'self'"
@@ -319,7 +344,8 @@ def create_app(
     async def auth_redirect_handler(request: Request, exc: HTTPException) -> Response:
         lang = _request_lang(request)
         detail = translate_http_detail(lang, str(exc.detail))
-        if exc.status_code == 401 and not _is_htmx(request):
+        wants_json = "application/json" in request.headers.get("accept", "").lower()
+        if exc.status_code == 401 and not _is_htmx(request) and not wants_json:
             return RedirectResponse(url="/login", status_code=303)
         if _is_htmx(request):
             return HTMLResponse(
@@ -907,6 +933,70 @@ def create_app(
                 status_code=409,
             )
         return _orders_or_redirect(request, user)
+
+    @app.post("/session/interactive/start")
+    async def start_interactive_login(user: CsrfUser, request: Request) -> Response:
+        lang = _request_lang(request)
+        try:
+            ticket = await services.interactive_login.reserve_session(user)
+        except InteractiveLoginConflictError as exc:
+            err_key = f"interactive_err_{exc.code}"
+            msg = (
+                format_text(lang, err_key)
+                if err_key in get_translations(lang)
+                else exc.message
+            )
+            return JSONResponse({"detail": msg, "code": exc.code}, status_code=409)
+
+        return JSONResponse(
+            {
+                "session_id": ticket.session_id,
+                "ws_path": (
+                    f"/ws/session/interactive/{ticket.session_id}?ticket={ticket.ticket}"
+                ),
+                "timeout_seconds": ticket.timeout_seconds,
+                "idle_seconds": ticket.idle_seconds,
+            }
+        )
+
+    @app.post("/session/interactive/cancel")
+    async def cancel_interactive_login(user: CsrfUser) -> dict[str, bool]:
+        cancelled = await services.interactive_login.cancel_user_session(user.id)
+        return {"cancelled": cancelled}
+
+    @app.websocket("/ws/session/interactive/{session_id}")
+    async def interactive_login_ws(
+        websocket: WebSocket,
+        session_id: str,
+        ticket: str = Query(""),
+    ) -> None:
+        origin = websocket.headers.get("origin")
+        if origin:
+            origin_host = (urlparse(origin).netloc or "").lower()
+            allowed_hosts = {
+                (websocket.headers.get("host") or "").lower(),
+                (websocket.headers.get("x-forwarded-host") or "").lower(),
+            } - {""}
+            if not origin_host or origin_host not in allowed_hosts:
+                await websocket.close(code=4403)
+                return
+
+        token = websocket.cookies.get(SESSION_COOKIE_NAME)
+        username = verify_session_token(token, services.secret)
+        user = services.ledger.get_user_by_username(username) if username else None
+        if user is None or not user.enabled:
+            await websocket.close(code=4401)
+            return
+
+        session = await services.interactive_login.claim_ws_session(
+            session_id, ticket, user.id
+        )
+        if session is None:
+            await websocket.close(code=4403)
+            return
+
+        await websocket.accept()
+        await services.interactive_login.run_websocket_session(websocket, session)
 
     @app.post("/session/upload")
     async def upload_storage_state(

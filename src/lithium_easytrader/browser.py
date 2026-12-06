@@ -86,16 +86,21 @@ class BrowserManager:
         headless: bool = True,
         executable_path: str = "",
         idle_close_seconds: int = 20,
+        user_agent: str = "",
+        proxy: dict[str, str] | None = None,
     ) -> None:
         self.default_storage_state_path = storage_state_path
         self.headless = headless
         self.executable_path = executable_path.strip()
         self.idle_close_seconds = idle_close_seconds
+        self.user_agent = user_agent.strip()
+        self.proxy = dict(proxy) if proxy else None
 
         self._lock = asyncio.Lock()
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._contexts: dict[Path, _ContextSlot] = {}
+        self._ephemeral_contexts: set[BrowserContext] = set()
         self._idle_task: asyncio.Task[None] | None = None
 
     @property
@@ -113,7 +118,26 @@ class BrowserManager:
         return target.exists() and target.stat().st_size > 2
 
     def _total_leases_locked(self) -> int:
-        return sum(slot.leases for slot in self._contexts.values())
+        return sum(slot.leases for slot in self._contexts.values()) + len(
+            self._ephemeral_contexts
+        )
+
+    def _build_context_kwargs(
+        self,
+        *,
+        viewport: dict[str, int] | None = None,
+        storage_state: str | None = None,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "viewport": viewport or {"width": 1366, "height": 840},
+            "locale": "fa-IR",
+            "timezone_id": "Asia/Tehran",
+        }
+        if self.user_agent:
+            kwargs["user_agent"] = self.user_agent
+        if storage_state is not None:
+            kwargs["storage_state"] = storage_state
+        return kwargs
 
     async def _ensure_browser_locked(self) -> Browser:
         if self._idle_task is not None and not self._idle_task.done():
@@ -134,6 +158,8 @@ class BrowserManager:
         }
         if self.executable_path:
             launch_kwargs["executable_path"] = self.executable_path
+        if self.proxy:
+            launch_kwargs["proxy"] = dict(self.proxy)
         self._browser = await self._playwright.chromium.launch(**launch_kwargs)
         return self._browser
 
@@ -143,14 +169,12 @@ class BrowserManager:
         if existing is not None:
             return existing
 
-        context_kwargs: dict[str, Any] = {
-            "viewport": {"width": 1366, "height": 840},
-            "locale": "fa-IR",
-            "timezone_id": "Asia/Tehran",
-        }
-        if state_path.exists() and state_path.stat().st_size > 2:
-            context_kwargs["storage_state"] = str(state_path)
-        ctx = await browser.new_context(**context_kwargs)
+        storage_arg = (
+            str(state_path)
+            if state_path.exists() and state_path.stat().st_size > 2
+            else None
+        )
+        ctx = await browser.new_context(**self._build_context_kwargs(storage_state=storage_arg))
         slot = _ContextSlot(context=ctx)
         self._contexts[state_path] = slot
         return slot
@@ -169,6 +193,11 @@ class BrowserManager:
         for state_path in list(self._contexts):
             await self._close_context_locked(state_path)
 
+        for ctx in list(self._ephemeral_contexts):
+            with suppress(Exception):
+                await ctx.close()
+        self._ephemeral_contexts.clear()
+
         if self._browser is not None:
             with suppress(Exception):
                 await self._browser.close()
@@ -178,6 +207,7 @@ class BrowserManager:
             with suppress(Exception):
                 await self._playwright.stop()
             self._playwright = None
+            await asyncio.sleep(0)
 
         logger.info("Closed on-demand Chromium instance to free RAM.")
 
@@ -252,6 +282,37 @@ class BrowserManager:
                     if cur_slot.leases == 0 and (close_immediately or cur_slot.stale):
                         await self._close_context_locked(state_path)
 
+                if self._total_leases_locked() == 0:
+                    if close_immediately:
+                        await self._close_locked()
+                    else:
+                        if self._idle_task is not None and not self._idle_task.done():
+                            self._idle_task.cancel()
+                        self._idle_task = asyncio.create_task(self._idle_close_worker())
+
+    @asynccontextmanager
+    async def ephemeral_page_lease(
+        self,
+        *,
+        viewport: dict[str, int] | None = None,
+        close_immediately: bool = False,
+    ) -> AsyncIterator[tuple[BrowserContext, Page]]:
+        """Acquire a clean isolated BrowserContext and Page (no pre-loaded storage_state)."""
+        async with self._lock:
+            browser = await self._ensure_browser_locked()
+            ctx = await browser.new_context(**self._build_context_kwargs(viewport=viewport))
+            self._ephemeral_contexts.add(ctx)
+            page = await ctx.new_page()
+
+        try:
+            yield ctx, page
+        finally:
+            with suppress(Exception):
+                await page.close()
+            with suppress(Exception):
+                await ctx.close()
+            async with self._lock:
+                self._ephemeral_contexts.discard(ctx)
                 if self._total_leases_locked() == 0:
                     if close_immediately:
                         await self._close_locked()
