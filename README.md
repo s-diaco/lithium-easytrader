@@ -9,7 +9,7 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
   - `.env` (`DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD_HASH`) bootstraps the initial `admin` account on startup.
   - Admins can add, enable/disable, promote/demote, reset passwords for, or remove users via the Dashboard (**Admin: Multi-Tenant User Management**) or CLI (`create-user`, `list-users`, `set-password`, `set-user-status`).
   - Each user gets an isolated order ledger, `0600`-protected `data/sessions/user_<id>.json`, scoped execution screenshots, per-user **Kill Switch**, and optional personal **Telegram Chat ID** (while global `FORCE_DRY_RUN` still applies).
-- **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Each user logs in interactively on their local workstation (`lithium-easytrader login`), then uploads their own `storage_state.json` via the authenticated Web Dashboard.
+- **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Each user signs in directly from the **EasyTrader Session** card inside the Web Dashboard (**Log in to EasyTrader**, streaming an isolated per-user Chromium window over WebSocket where they enter credentials, CAPTCHA, and OTP), or can optionally run `lithium-easytrader login` locally and upload `storage_state.json` under **Advanced**.
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
@@ -125,7 +125,7 @@ docker compose logs -f
 
 Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
 
-1. **Upload `storage_state.json`** via the Dashboard (captured locally via `lithium-easytrader login`) and click **Verify Session Now** (`VALID`).
+1. **Connect EasyTrader Session** via the Dashboard (**Log in to EasyTrader** button, or **Advanced: Upload `storage_state.json` manually** captured locally via `lithium-easytrader login`) and click **Verify Session Now** (`VALID`).
 2. **Verify EasyTrader DOM Selectors**: Run **Verify Selectors** in the Dashboard (or `lithium-easytrader verify-selectors --symbol فولاد`) and update any `[VERIFY_AGAINST_LIVE_SESSION]` selectors in `selectors.yaml` to match the current EasyTrader UI.
 3. **Run a Dry-Run Order**: Schedule a test order 2–3 minutes ahead with `dry_run: true`, confirm the pre-warm screenshot shows the exact right symbol, side, quantity, and price, and confirm `DRY_RUN_DONE` completes cleanly near `0 ms` drift.
 4. **Confirm NTP Sync**: Verify the Dashboard **NTP Clock Sync** card reports `SYNCHRONIZED`.
@@ -143,5 +143,5 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
    lithium-easytrader set-password --username alice
    lithium-easytrader set-user-status --username alice --disable
    ```
-3. **Per-user EasyTrader session:** Each user runs `lithium-easytrader login` locally (or `lithium-easytrader login --user alice` on the same machine), signs into their own EasyTrader account, and uploads their `storage_state.json` inside their own Dashboard.
+3. **Per-user EasyTrader session:** Each user signs into their own Dashboard account and clicks **Log in to EasyTrader** (no local Python or CLI install needed). If the VPS IP cannot reach `login.emofid.com` directly, configure `PLAYWRIGHT_PROXY_SERVER` in `.env` or fall back to uploading a locally captured `storage_state.json` via **Advanced**.
 4. **Alerts & passwords:** Each user can set or clear their own **Personal Telegram Chat ID** and update their password from **Account & Telegram Alerts** (`TELEGRAM_BOT_TOKEN` must still be set in `.env` for Telegram delivery).

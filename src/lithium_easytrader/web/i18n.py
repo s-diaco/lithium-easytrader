@@ -122,9 +122,61 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "export_yaml": "Export YAML",
         # Session, YAML import, Diagnostics
         "session_heading": "EasyTrader Session",
-        "session_desc_1": "Authenticate locally via",
+        "session_interactive_desc": (
+            "Sign in to d.easytrader.ir directly in a secure temporary browser window "
+            "(solve CAPTCHA/OTP here — no local install or file upload required)."
+        ),
+        "interactive_login_btn": "Log in to EasyTrader",
+        "interactive_advanced_summary": "Advanced: Upload storage_state.json manually",
+        "session_desc_1": "Or authenticate locally via",
         "session_desc_2": "(solving any CAPTCHA/OTP yourself), then upload the generated",
         "session_desc_3": "here.",
+        "interactive_dialog_title": "EasyTrader Interactive Login",
+        "interactive_close_btn": "Close",
+        "interactive_connecting": "Starting isolated browser…",
+        "interactive_state_loading": "Loading EasyTrader…",
+        "interactive_state_login_page": "Waiting for EasyTrader login…",
+        "interactive_state_auth_callback": "Completing SSO login…",
+        "interactive_state_authenticated": "Login detected! Finalizing…",
+        "interactive_state_saving": "Saving session securely…",
+        "interactive_timer_label": "Time left:",
+        "interactive_canvas_aria": "Interactive EasyTrader remote browser viewport",
+        "interactive_hint": (
+            "Click fields directly on the screen to focus them. On mobile or for OTP/passwords, "
+            "use the text bar below."
+        ),
+        "interactive_input_label": "Type or paste text (mobile / OTP / password)",
+        "interactive_input_placeholder": "Type username, password, CAPTCHA, or SMS OTP…",
+        "interactive_mask_btn": "Mask",
+        "interactive_unmask_btn": "Unmask",
+        "interactive_send_btn": "Send Text",
+        "interactive_key_enter": "Enter",
+        "interactive_key_backspace": "Backspace",
+        "interactive_key_tab": "Tab",
+        "interactive_reload_btn": "Reload",
+        "interactive_save_now_btn": "I'm Logged In — Save Session",
+        "interactive_warn_still_login": (
+            "EasyTrader login does not appear complete yet. Finish logging in first."
+        ),
+        "interactive_saved_banner": (
+            "EasyTrader session saved automatically ({cookies} cookies)."
+        ),
+        "interactive_closed_timeout": "Interactive login timed out before completion.",
+        "interactive_closed_idle": "Interactive login closed due to inactivity.",
+        "interactive_closed_preempted": (
+            "Interactive login closed automatically because a scheduled order entered pre-warm."
+        ),
+        "interactive_closed_replaced": (
+            "Interactive login moved to another tab or session."
+        ),
+        "interactive_closed_disconnected": "Connection lost. Please try opening login again.",
+        "interactive_err_scheduler_busy": (
+            "A scheduled order is active or entering pre-warm. Try again shortly."
+        ),
+        "interactive_err_already_active_other": (
+            "Another user is currently logging into EasyTrader. Please try again in a minute."
+        ),
+        "interactive_err_start_failed": "Could not start interactive login session.",
         "upload_state_label": "Upload",
         "upload_session_btn": "Upload Session",
         "verify_session_btn": "Verify Session Now",
@@ -454,9 +506,59 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "export_yaml": "خروجی YAML",
         # Session, YAML import, Diagnostics
         "session_heading": "نشست ایزی‌تریدر",
-        "session_desc_1": "ابتدا به‌صورت محلی با دستور",
+        "session_interactive_desc": (
+            "مستقیماً در یک پنجره مرورگر موقت و امن وارد d.easytrader.ir شوید "
+            "(کپچا و کد یک‌بارمصرف را همین‌جا وارد کنید — بدون نیاز به نصب محلی یا بارگذاری فایل)."
+        ),
+        "interactive_login_btn": "ورود به ایزی‌تریدر",
+        "interactive_advanced_summary": "پیشرفته: بارگذاری دستی فایل storage_state.json",
+        "session_desc_1": "یا به‌صورت محلی با دستور",
         "session_desc_2": "وارد شوید (و هرگونه کپچا یا کد یک‌بارمصرف را خودتان حل کنید)، سپس فایل",
         "session_desc_3": "ساخته‌شده را اینجا بارگذاری کنید.",
+        "interactive_dialog_title": "ورود تعاملی به ایزی‌تریدر",
+        "interactive_close_btn": "بستن",
+        "interactive_connecting": "در حال راه‌اندازی مرورگر ایزوله…",
+        "interactive_state_loading": "در حال بارگذاری ایزی‌تریدر…",
+        "interactive_state_login_page": "در انتظار ورود شما به ایزی‌تریدر…",
+        "interactive_state_auth_callback": "در حال تکمیل ورود SSO…",
+        "interactive_state_authenticated": "ورود شناسایی شد! در حال نهایی‌سازی…",
+        "interactive_state_saving": "در حال ذخیره امن نشست…",
+        "interactive_timer_label": "زمان باقی‌مانده:",
+        "interactive_canvas_aria": "نمای تعاملی مرورگر ایزی‌تریدر",
+        "interactive_hint": (
+            "برای فوکوس روی فیلدها مستقیماً روی صفحه کلیک کنید. در موبایل یا برای کد OTP/رمز "
+            "می‌توانید از نوار متنی زیر استفاده کنید."
+        ),
+        "interactive_input_label": "تایپ یا چسباندن متن (موبایل / کد پیامکی / رمز)",
+        "interactive_input_placeholder": "نام کاربری، رمز عبور، کپچا یا کد پیامکی را وارد کنید…",
+        "interactive_mask_btn": "مخفی",
+        "interactive_unmask_btn": "نمایش",
+        "interactive_send_btn": "ارسال متن",
+        "interactive_key_enter": "Enter",
+        "interactive_key_backspace": "پاک کردن",
+        "interactive_key_tab": "Tab",
+        "interactive_reload_btn": "بارگذاری مجدد",
+        "interactive_save_now_btn": "وارد شدم — ذخیره نشست",
+        "interactive_warn_still_login": (
+            "فرآیند ورود به ایزی‌تریدر هنوز کامل نشده است. لطفاً ابتدا وارد حساب شوید."
+        ),
+        "interactive_saved_banner": (
+            "نشست ایزی‌تریدر به‌صورت خودکار ذخیره شد ({cookies} کوکی)."
+        ),
+        "interactive_closed_timeout": "زمان مجاز ورود تعاملی به پایان رسید.",
+        "interactive_closed_idle": "نشست ورود به دلیل عدم فعالیت بسته شد.",
+        "interactive_closed_preempted": (
+            "پنجره ورود برای آماده‌سازی سفارش زمان‌بندی‌شده به‌صورت خودکار بسته شد."
+        ),
+        "interactive_closed_replaced": "نشست ورود در تب یا درخواست جدیدی جایگزین شد.",
+        "interactive_closed_disconnected": "ارتباط قطع شد. لطفاً دوباره امتحان کنید.",
+        "interactive_err_scheduler_busy": (
+            "یک سفارش زمان‌بندی‌شده در حال آماده‌سازی یا اجراست؛ لطفاً چند لحظه دیگر تلاش کنید."
+        ),
+        "interactive_err_already_active_other": (
+            "کاربر دیگری هم‌اکنون در حال ورود به ایزی‌تریدر است؛ لطفاً لحظاتی بعد تلاش کنید."
+        ),
+        "interactive_err_start_failed": "امکان شروع نشست ورود تعاملی وجود نداشت.",
         "upload_state_label": "بارگذاری فایل",
         "upload_session_btn": "بارگذاری نشست",
         "verify_session_btn": "بررسی وضعیت نشست",
@@ -762,7 +864,21 @@ def translate_session_status(lang: LangCode, status: str) -> str:
 def translate_known_detail(lang: LangCode, detail: str) -> str:
     """Translate standard backend status/diagnostic strings when Persian is active."""
     if lang == "fa":
-        return _FA_KNOWN_DETAILS.get(detail, detail)
+        if detail in _FA_KNOWN_DETAILS:
+            return _FA_KNOWN_DETAILS[detail]
+        if detail.startswith("Authenticated via interactive browser login ("):
+            return detail.replace(
+                "Authenticated via interactive browser login",
+                "احراز هویت از طریق ورود تعاملی مرورگر انجام شد",
+            ).replace("cookies", "کوکی")
+        if detail.startswith("Saved via interactive login ("):
+            return (
+                detail.replace(
+                    "Saved via interactive login",
+                    "از طریق ورود تعاملی ذخیره شد",
+                )
+                .replace("cookies); click Verify.", "کوکی)؛ روی بررسی وضعیت نشست کلیک کنید.")
+            )
     return detail
 
 

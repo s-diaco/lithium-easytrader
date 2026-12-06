@@ -69,12 +69,15 @@ class OrderScheduler:
         browser: BrowserManager,
         adapter: EasyTraderAdapter,
         notifier: Notifier,
+        *,
+        on_prewarm_starting: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.settings = settings
         self.ledger = ledger
         self.browser = browser
         self.adapter = adapter
         self.notifier = notifier
+        self._on_prewarm_starting = on_prewarm_starting
 
         self._wake_event = asyncio.Event()
         self._stop_event = asyncio.Event()
@@ -84,6 +87,32 @@ class OrderScheduler:
         self._last_broker_clock_mono: float = 0.0
         self._active_jobs: dict[JobKey, asyncio.Task[None]] = {}
         self._symbol_pacer = SymbolOrderPacer()
+
+    def set_prewarm_hook(self, hook: Callable[[], Awaitable[None]] | None) -> None:
+        """Register an async hook invoked just before an order enters pre-warm."""
+        self._on_prewarm_starting = hook
+
+    def has_imminent_or_active_order(self, lead_seconds: float = 15.0) -> bool:
+        """Return True if scheduler is running and an order is active or near pre-warm."""
+        if self._task is None or self._task.done():
+            return False
+        if self._active_jobs:
+            return True
+        now = now_tehran()
+        for order in self.ledger.list_pending_enabled_orders():
+            target = order.execute_at_dt
+            effective_target, _ = self._resolve_effective_target(target)
+            prewarm_at = effective_target - timedelta(
+                seconds=self.settings.prewarm_seconds + lead_seconds
+            )
+            late_cutoff = effective_target + timedelta(
+                seconds=self.settings.late_grace_seconds
+            )
+            if prewarm_at <= now <= late_cutoff and not self.ledger.is_kill_switch_active(
+                order.user_id
+            ):
+                return True
+        return False
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -575,6 +604,11 @@ class OrderScheduler:
                     if kill_by_user[uid]:
                         continue
 
+                    prewarm_yield_at = prewarm_at - timedelta(seconds=10)
+                    if now >= prewarm_yield_at and self._on_prewarm_starting is not None:
+                        with contextlib.suppress(Exception):
+                            await self._on_prewarm_starting()
+
                     if now >= prewarm_at:
                         task = asyncio.create_task(
                             self._execute_order_lifecycle(order),
@@ -587,11 +621,12 @@ class OrderScheduler:
                         await self._run_precheck_if_needed(order)
 
                     # Compute next earliest milestone
-                    milestone = (
-                        precheck_at
-                        if (now < precheck_at and job_key not in self._checked_keys)
-                        else prewarm_at
-                    )
+                    if now < precheck_at and job_key not in self._checked_keys:
+                        milestone = precheck_at
+                    elif now < prewarm_yield_at:
+                        milestone = prewarm_yield_at
+                    else:
+                        milestone = prewarm_at
                     wait_s = max(0.05, (milestone - now).total_seconds())
                     if next_wake_seconds is None or wait_s < next_wake_seconds:
                         next_wake_seconds = wait_s

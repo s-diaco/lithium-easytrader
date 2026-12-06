@@ -212,6 +212,16 @@ class Settings(BaseSettings):
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""
     browser_idle_close_seconds: int = Field(default=20, ge=5, le=600)
+    playwright_user_agent: str = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    playwright_proxy_server: str = ""
+    playwright_proxy_username: str = ""
+    playwright_proxy_password: str = ""
+    interactive_login_timeout_seconds: int = Field(default=300, ge=30, le=900)
+    interactive_login_idle_seconds: int = Field(default=120, ge=15, le=600)
+    interactive_login_jpeg_quality: int = Field(default=70, ge=30, le=95)
 
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
@@ -256,6 +266,19 @@ class Settings(BaseSettings):
     def has_dashboard_credentials(self) -> bool:
         """Return True if a password hash or fallback password is configured."""
         return bool(self.dashboard_password_hash.strip() or self.dashboard_password)
+
+    def playwright_proxy_settings(self) -> dict[str, str] | None:
+        """Build Playwright proxy dictionary when PLAYWRIGHT_PROXY_SERVER is configured."""
+        server = self.playwright_proxy_server.strip()
+        if not server:
+            return None
+        proxy: dict[str, str] = {"server": server}
+        username = self.playwright_proxy_username.strip()
+        if username:
+            proxy["username"] = username
+            if self.playwright_proxy_password:
+                proxy["password"] = self.playwright_proxy_password
+        return proxy
 
 
 def load_orders_yaml(path: Path) -> OrdersFile:

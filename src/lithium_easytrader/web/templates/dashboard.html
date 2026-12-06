@@ -1,5 +1,83 @@
 {% extends "base.html" %}
-{% block title %}{{ t.dashboard_page_title }}{% endblock %}
+{% block title %}{{ t.dashboard_page_title }}<dialog
+  id="easytrader-login-dialog"
+  aria-labelledby="easytrader-login-dialog-title"
+  data-connecting="{{ t.interactive_connecting }}"
+  data-state-loading="{{ t.interactive_state_loading }}"
+  data-state-login-page="{{ t.interactive_state_login_page }}"
+  data-state-auth-callback="{{ t.interactive_state_auth_callback }}"
+  data-state-authenticated="{{ t.interactive_state_authenticated }}"
+  data-state-saving="{{ t.interactive_state_saving }}"
+  data-timer-label="{{ t.interactive_timer_label }}"
+  data-warn-still-login="{{ t.interactive_warn_still_login }}"
+  data-saved-banner="{{ t.interactive_saved_banner }}"
+  data-closed-timeout="{{ t.interactive_closed_timeout }}"
+  data-closed-idle="{{ t.interactive_closed_idle }}"
+  data-closed-preempted="{{ t.interactive_closed_preempted }}"
+  data-closed-replaced="{{ t.interactive_closed_replaced }}"
+  data-closed-disconnected="{{ t.interactive_closed_disconnected }}"
+  data-err-start="{{ t.interactive_err_start_failed }}"
+>
+  <div class="dialog-header interactive-dialog-header">
+    <div class="interactive-title-group">
+      <h1 id="easytrader-login-dialog-title">{{ t.interactive_dialog_title }}</h1>
+      <span id="interactive-login-status" class="badge badge-info">{{ t.interactive_connecting }}</span>
+      <span id="interactive-login-timer" class="muted mono ltr-isolate"></span>
+    </div>
+    <form method="dialog">
+      <button type="submit" value="close" class="btn btn-secondary">{{ t.interactive_close_btn }}</button>
+    </form>
+  </div>
+
+  <div id="interactive-login-alert" class="banner" role="alert" hidden></div>
+  <p class="hint">{{ t.interactive_hint }}</p>
+
+  <div class="interactive-viewport-wrap" dir="ltr">
+    <canvas
+      id="easytrader-login-canvas"
+      width="1280"
+      height="800"
+      tabindex="0"
+      aria-label="{{ t.interactive_canvas_aria }}"
+    ></canvas>
+  </div>
+
+  <div class="interactive-toolbar stack">
+    <form id="interactive-text-form" class="interactive-text-row">
+      <label for="interactive-text-input" class="visually-hidden">{{ t.interactive_input_label }}</label>
+      <input
+        type="text"
+        id="interactive-text-input"
+        dir="auto"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        placeholder="{{ t.interactive_input_placeholder }}"
+      >
+      <button
+        type="button"
+        id="interactive-mask-btn"
+        class="btn btn-secondary"
+        aria-pressed="false"
+        data-label-mask="{{ t.interactive_mask_btn }}"
+        data-label-unmask="{{ t.interactive_unmask_btn }}"
+      >
+        {{ t.interactive_mask_btn }}
+      </button>
+      <button type="submit" class="btn btn-primary">{{ t.interactive_send_btn }}</button>
+    </form>
+
+    <div class="actions-row interactive-quick-keys">
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Enter">{{ t.interactive_key_enter }}</button>
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Backspace">{{ t.interactive_key_backspace }}</button>
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Tab">{{ t.interactive_key_tab }}</button>
+      <button type="button" id="interactive-reload-btn" class="btn btn-sm btn-secondary">{{ t.interactive_reload_btn }}</button>
+      <button type="button" id="interactive-save-now-btn" class="btn btn-sm btn-primary">{{ t.interactive_save_now_btn }}</button>
+    </div>
+  </div>
+</dialog>
+{% endblock %}
 
 {% block body %}
 <header class="topbar">
@@ -259,41 +337,55 @@
 
     <div class="stack">
       <article class="card">
-        <h2 id="session-heading">{{ t.session_heading }} (<code>storage_state.json</code>)</h2>
-        <p class="muted">
-          {{ t.session_desc_1 }} <code>lithium-easytrader login</code> {{ t.session_desc_2 }} <code>storage_state.json</code> {{ t.session_desc_3 }}
-        </p>
+        <h2 id="session-heading">{{ t.session_heading }}</h2>
+        <p class="muted">{{ t.session_interactive_desc }}</p>
 
-        <form
-          action="/session/upload"
-          method="POST"
-          enctype="multipart/form-data"
-          hx-post="/session/upload"
-          hx-encoding="multipart/form-data"
-          hx-target="#status-bar-region"
-          hx-swap="innerHTML"
-          aria-labelledby="session-heading"
-          class="stack"
-        >
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <div class="field">
-            <label for="state-file">{{ t.upload_state_label }} <code>storage_state.json</code></label>
-            <input type="file" id="state-file" name="state_file" accept=".json,application/json" required>
-          </div>
-          <div class="actions-row">
-            <button type="submit" class="btn btn-primary">{{ t.upload_session_btn }}</button>
-            <button
-              type="button"
-              class="btn btn-secondary"
-              hx-post="/session/check"
+        <div class="actions-row">
+          <button type="button" id="open-interactive-login-btn" class="btn btn-primary">
+            {{ t.interactive_login_btn }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            hx-post="/session/check"
+            hx-target="#status-bar-region"
+            hx-swap="innerHTML"
+            hx-vals='{"csrf_token": "{{ csrf_token }}"}'
+          >
+            {{ t.verify_session_btn }}
+          </button>
+        </div>
+
+        <div id="interactive-login-feedback" aria-live="polite"></div>
+
+        <details class="inline-details session-advanced-details">
+          <summary class="btn btn-sm btn-secondary">{{ t.interactive_advanced_summary }}</summary>
+          <div class="details-body stack">
+            <p class="muted">
+              {{ t.session_desc_1 }} <code>lithium-easytrader login</code> {{ t.session_desc_2 }} <code>storage_state.json</code> {{ t.session_desc_3 }}
+            </p>
+            <form
+              action="/session/upload"
+              method="POST"
+              enctype="multipart/form-data"
+              hx-post="/session/upload"
+              hx-encoding="multipart/form-data"
               hx-target="#status-bar-region"
               hx-swap="innerHTML"
-              hx-vals='{"csrf_token": "{{ csrf_token }}"}'
+              aria-labelledby="session-heading"
+              class="stack"
             >
-              {{ t.verify_session_btn }}
-            </button>
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <div class="field">
+                <label for="state-file">{{ t.upload_state_label }} <code>storage_state.json</code></label>
+                <input type="file" id="state-file" name="state_file" accept=".json,application/json" required>
+              </div>
+              <div class="actions-row">
+                <button type="submit" class="btn btn-secondary">{{ t.upload_session_btn }}</button>
+              </div>
+            </form>
           </div>
-        </form>
+        </details>
       </article>
 
       <article class="card">
@@ -531,5 +623,83 @@
     <img id="screenshot-dialog-img" src="" alt="{{ t.shot_img_alt }}" width="1366" height="840">
     <figcaption id="screenshot-dialog-caption" dir="ltr"></figcaption>
   </figure>
+</dialog>
+<dialog
+  id="easytrader-login-dialog"
+  aria-labelledby="easytrader-login-dialog-title"
+  data-connecting="{{ t.interactive_connecting }}"
+  data-state-loading="{{ t.interactive_state_loading }}"
+  data-state-login-page="{{ t.interactive_state_login_page }}"
+  data-state-auth-callback="{{ t.interactive_state_auth_callback }}"
+  data-state-authenticated="{{ t.interactive_state_authenticated }}"
+  data-state-saving="{{ t.interactive_state_saving }}"
+  data-timer-label="{{ t.interactive_timer_label }}"
+  data-warn-still-login="{{ t.interactive_warn_still_login }}"
+  data-saved-banner="{{ t.interactive_saved_banner }}"
+  data-closed-timeout="{{ t.interactive_closed_timeout }}"
+  data-closed-idle="{{ t.interactive_closed_idle }}"
+  data-closed-preempted="{{ t.interactive_closed_preempted }}"
+  data-closed-replaced="{{ t.interactive_closed_replaced }}"
+  data-closed-disconnected="{{ t.interactive_closed_disconnected }}"
+  data-err-start="{{ t.interactive_err_start_failed }}"
+>
+  <div class="dialog-header interactive-dialog-header">
+    <div class="interactive-title-group">
+      <h1 id="easytrader-login-dialog-title">{{ t.interactive_dialog_title }}</h1>
+      <span id="interactive-login-status" class="badge badge-info">{{ t.interactive_connecting }}</span>
+      <span id="interactive-login-timer" class="muted mono ltr-isolate"></span>
+    </div>
+    <form method="dialog">
+      <button type="submit" value="close" class="btn btn-secondary">{{ t.interactive_close_btn }}</button>
+    </form>
+  </div>
+
+  <div id="interactive-login-alert" class="banner" role="alert" hidden></div>
+  <p class="hint">{{ t.interactive_hint }}</p>
+
+  <div class="interactive-viewport-wrap" dir="ltr">
+    <canvas
+      id="easytrader-login-canvas"
+      width="1280"
+      height="800"
+      tabindex="0"
+      aria-label="{{ t.interactive_canvas_aria }}"
+    ></canvas>
+  </div>
+
+  <div class="interactive-toolbar stack">
+    <form id="interactive-text-form" class="interactive-text-row">
+      <label for="interactive-text-input" class="visually-hidden">{{ t.interactive_input_label }}</label>
+      <input
+        type="text"
+        id="interactive-text-input"
+        dir="auto"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        placeholder="{{ t.interactive_input_placeholder }}"
+      >
+      <button
+        type="button"
+        id="interactive-mask-btn"
+        class="btn btn-secondary"
+        aria-pressed="false"
+        data-label-mask="{{ t.interactive_mask_btn }}"
+        data-label-unmask="{{ t.interactive_unmask_btn }}"
+      >
+        {{ t.interactive_mask_btn }}
+      </button>
+      <button type="submit" class="btn btn-primary">{{ t.interactive_send_btn }}</button>
+    </form>
+
+    <div class="actions-row interactive-quick-keys">
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Enter">{{ t.interactive_key_enter }}</button>
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Backspace">{{ t.interactive_key_backspace }}</button>
+      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Tab">{{ t.interactive_key_tab }}</button>
+      <button type="button" id="interactive-reload-btn" class="btn btn-sm btn-secondary">{{ t.interactive_reload_btn }}</button>
+      <button type="button" id="interactive-save-now-btn" class="btn btn-sm btn-primary">{{ t.interactive_save_now_btn }}</button>
+    </div>
+  </div>
 </dialog>
 {% endblock %}
