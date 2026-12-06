@@ -1,0 +1,15 @@
+# Sample order schedule file for lithium-easytrader
+# Import via: lithium-easytrader import-orders --file orders.example.yaml
+# All prices are integer Rials (IRR). Keep dry_run: true until verified on live session!
+
+orders:
+  - order_id: "sample-buy-foolad-open"
+    symbol: "فولاد"
+    side: "buy"
+    quantity: 100
+    price: 5200
+    execute_at: "2026-12-07T08:45:00+03:30"
+    max_total_value: 1000000
+    enabled: false
+    dry_run: true
+    notes: "Sample pre-market test order (disabled by default)"

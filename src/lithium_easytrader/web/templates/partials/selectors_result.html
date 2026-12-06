@@ -1,0 +1,29 @@
+{% if flash %}
+<div class="banner banner-{{ flash[0] }}" role="alert">
+  {{ flash[1] }}
+</div>
+{% endif %}
+
+{% if probe_results %}
+<div tabindex="0" role="region" aria-label="Selector diagnostic results" class="table-wrapper">
+  <table class="logs-table">
+    <caption class="visually-hidden">EasyTrader selector diagnostic results</caption>
+    <thead>
+      <tr>
+        <th scope="col">Selector Group</th>
+        <th scope="col">Matched Selector</th>
+        <th scope="col">Elements</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in probe_results %}
+      <tr>
+        <th scope="row" class="mono">{{ p.group }}</th>
+        <td class="mono">{{ p.matched_selector or "NO MATCH" }}</td>
+        <td class="mono">{{ p.count }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

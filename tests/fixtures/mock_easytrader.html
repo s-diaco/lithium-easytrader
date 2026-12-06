@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <title>Mock EasyTrader</title>
+  <style>
+    body { font-family: sans-serif; padding: 1.5rem; }
+    .hidden { display: none; }
+    .active-tab { background: #0b57d0; color: white; }
+  </style>
+</head>
+<body>
+  <div id="login-view" class="hidden">
+    <form action="/login">
+      <input type="text" name="username" placeholder="نام کاربری">
+      <input type="password" name="password" placeholder="رمز عبور">
+      <button type="submit">ورود</button>
+    </form>
+  </div>
+
+  <div id="app-view">
+    <header>
+      <div data-testid="user-profile">کاربر آزمایشی</div>
+      <button type="button">خروج</button>
+    </header>
+
+    <main>
+      <div>
+        <input id="symbol-search" type="search" placeholder="جستجوی نماد">
+        <ul id="search-results">
+          <li role="option" data-symbol="فولاد">فولاد - فولاد مبارکه</li>
+          <li role="option" data-symbol="شستا">شستا - سرمایه گذاری تامین اجتماعی</li>
+        </ul>
+      </div>
+
+      <p id="selected-symbol">نماد انتخابی: -</p>
+
+      <div>
+        <button type="button" id="buy-tab" class="active-tab">خرید</button>
+        <button type="button" id="sell-tab">فروش</button>
+      </div>
+
+      <form id="order-form">
+        <input type="text" name="quantity" placeholder="تعداد" value="">
+        <input type="text" name="price" placeholder="قیمت" value="">
+        <button type="submit" id="submit-btn">ارسال سفارش</button>
+      </form>
+
+      <div id="toast-area"></div>
+    </main>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("login_mode") === "1") {
+      document.getElementById("app-view").classList.add("hidden");
+      document.getElementById("login-view").classList.remove("hidden");
+    }
+
+    let currentSide = "buy";
+    window.__submittedOrders = [];
+
+    document.querySelectorAll("#search-results li").forEach((li) => {
+      li.addEventListener("click", () => {
+        document.getElementById("selected-symbol").textContent = "نماد انتخابی: " + li.dataset.symbol;
+      });
+    });
+
+    const buyTab = document.getElementById("buy-tab");
+    const sellTab = document.getElementById("sell-tab");
+    buyTab.addEventListener("click", () => {
+      currentSide = "buy";
+      buyTab.classList.add("active-tab");
+      sellTab.classList.remove("active-tab");
+      document.getElementById("submit-btn").textContent = "خرید";
+    });
+    sellTab.addEventListener("click", () => {
+      currentSide = "sell";
+      sellTab.classList.add("active-tab");
+      buyTab.classList.remove("active-tab");
+      document.getElementById("submit-btn").textContent = "فروش";
+    });
+
+    document.getElementById("order-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      const qty = document.querySelector("input[name='quantity']").value;
+      const price = document.querySelector("input[name='price']").value;
+      window.__submittedOrders.push({ side: currentSide, qty, price });
+
+      const toastArea = document.getElementById("toast-area");
+      toastArea.innerHTML = "";
+      if (qty === "999999") {
+        const div = document.createElement("div");
+        div.className = "toast-error";
+        div.textContent = "خطا در ارسال سفارش: حجم نامعتبر";
+        toastArea.appendChild(div);
+      } else if (price === "77777") {
+        // Deliberately emit no toast to test UNKNOWN timeout state
+      } else {
+        const div = document.createElement("div");
+        div.setAttribute("role", "alert");
+        div.textContent = "سفارش با موفقیت ثبت شد";
+        toastArea.appendChild(div);
+      }
+    });
+  </script>
+</body>
+</html>

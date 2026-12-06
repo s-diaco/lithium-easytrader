@@ -1,0 +1,39 @@
+---
+services:
+  lithium-easytrader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lithium-easytrader
+    restart: unless-stopped
+    shm_size: "512m"
+    mem_limit: 768m
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - TZ=${TZ:-Asia/Tehran}
+      - DATA_DIR=/app/data
+      - ARTIFACTS_DIR=/app/artifacts
+      - SELECTORS_FILE=/app/selectors.yaml
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+      - ./selectors.yaml:/app/selectors.yaml:ro
+    networks:
+      - selfhost-traefik
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${SELFHOST_TRAEFIK_NETWORK:-selfhost_default}"
+      - "traefik.http.routers.lithium-easytrader.entrypoints=https"
+      - "traefik.http.routers.lithium-easytrader.rule=Host(`${EASYTRADER_DOMAIN:-trader.opencloud.test}`)"
+      - "traefik.http.routers.lithium-easytrader.${TRAEFIK_SERVICES_TLS_CONFIG:-tls.certresolver=letsencrypt}"
+      - "traefik.http.routers.lithium-easytrader.service=lithium-easytrader"
+      - "traefik.http.services.lithium-easytrader.loadbalancer.server.port=8000"
+    logging:
+      driver: ${LOG_DRIVER:-local}
+
+networks:
+  selfhost-traefik:
+    external: true
+    name: ${SELFHOST_TRAEFIK_NETWORK:-selfhost_default}

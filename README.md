@@ -1,0 +1,124 @@
+# lithium-easytrader
+
+Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control dashboard for **`https://d.easytrader.ir/`**, built to integrate cleanly with a Traefik v3 `selfhost` Docker Compose stack on Ubuntu VPS while keeping its own GitHub repository.
+
+## Key Features
+
+- **Low Memory Footprint (~50–80 MB idle)**: Single Python container (`uvicorn --workers 1`) running FastAPI, HTMX, Jinja2, SQLite (WAL), and one precision `asyncio` scheduler. Playwright Chromium launches **only on demand** around check/pre-warm windows and shuts down immediately afterward.
+- **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Log in interactively on your local workstation (`lithium-easytrader login`), then upload the `0600`-protected `storage_state.json` via the authenticated Web Dashboard.
+- **Multi-Stage `Asia/Tehran` Precision Execution**:
+  - `T - 10m`: Session health verification + alert if expired.
+  - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
+  - `T`: Monotonic-clock precision wait and trigger, logging millisecond drift and capturing result screenshot.
+- **Financial Safety & Idempotency**:
+  - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
+  - `max_total_value` order value sanity cap.
+  - Atomic SQLite claim (`SUBMITTING`) and `UNKNOWN` lock state so ambiguous outcomes never auto-retry blindly.
+  - Emergency **Kill Switch** in the dashboard.
+- **Protected Behind Public Traefik**: Scrypt password hashing, signed `HttpOnly` cookies, CSRF protection, login rate limiting, and strict CSP headers.
+
+---
+
+## Quick Start (Local Development & Session Capture)
+
+```bash
+# Recommended (with uv):
+uv venv --python 3.12 --seed .venv
+source .venv/bin/activate
+uv pip install -e ".[dev]"
+playwright install chromium
+
+# Or using standard Python venv (use --clear if replacing an existing .venv):
+python3 -m venv --clear .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+playwright install chromium
+```
+
+Generate a dashboard password hash and session secret (run one command at a time since `hash-password` prompts interactively):
+
+```bash
+cp .env.example .env
+lithium-easytrader hash-password
+```
+
+Then generate `SESSION_SECRET_KEY`:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Put `DASHBOARD_PASSWORD_HASH` and `SESSION_SECRET_KEY` in `.env` — **wrap `DASHBOARD_PASSWORD_HASH` in single quotes** so Docker Compose does not expand `$` signs (e.g., `DASHBOARD_PASSWORD_HASH='$scrypt$n=16384,r=8,p=1$...'`). For local plain HTTP testing, also set `SESSION_COOKIE_SECURE=false`.
+
+Run tests:
+
+```bash
+pytest
+```
+
+Log in manually on your local machine to capture `data/storage_state.json`:
+
+```bash
+lithium-easytrader login
+```
+
+---
+
+## Production Deployment with `selfhost` Traefik Stack (Ubuntu VPS)
+
+### 1. Ensure Host Clock NTP Sync
+
+```bash
+timedatectl status
+# Recommended: enable chrony on Ubuntu
+sudo apt-get update && sudo apt-get install -y chrony
+chronyc tracking
+```
+
+### 2. Clone Alongside `selfhost_stack`
+
+Keep this repo independent of `selfhost-cloud-compose-stack`:
+
+```bash
+git clone <your-github-repo-url> lithium-easytrader
+cd lithium-easytrader
+cp .env.example .env
+mkdir -p data artifacts
+# Container runs as non-root uid/gid 1000 (appuser)
+chown -R 1000:1000 data artifacts
+```
+
+Edit `.env`:
+- Set `EASYTRADER_DOMAIN` (e.g., `trader.yourdomain.com`, matching DNS pointing to your VPS).
+- Set `TRAEFIK_SERVICES_TLS_CONFIG=tls.certresolver=letsencrypt` (matching your `selfhost` stack's `.env`).
+- Set `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD_HASH`, and `SESSION_SECRET_KEY`.
+- Keep `SESSION_COOKIE_SECURE=true` and `FORCE_DRY_RUN=true` initially.
+
+Verify which Docker network `traefik` is attached to on the VPS:
+
+```bash
+docker inspect traefik --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+```
+
+If it outputs `selfhost_default`, no network change is needed; otherwise set `SELFHOST_TRAEFIK_NETWORK=<network_name>` in `.env`.
+
+### 3. Build & Start
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+*(Alternatively, if you prefer managing it inside `selfhost_stack`'s `COMPOSE_FILE`, see `deploy/selfhost-overlay.yml`.)*
+
+---
+
+## Mandatory Pre-Live Verification Checklist
+
+Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
+
+1. **Upload `storage_state.json`** via the Dashboard (captured locally via `lithium-easytrader login`) and click **Verify Session Now** (`VALID`).
+2. **Verify EasyTrader DOM Selectors**: Run **Verify Selectors** in the Dashboard (or `lithium-easytrader verify-selectors --symbol فولاد`) and update any `[VERIFY_AGAINST_LIVE_SESSION]` selectors in `selectors.yaml` to match the current EasyTrader UI.
+3. **Run a Dry-Run Order**: Schedule a test order 2–3 minutes ahead with `dry_run: true`, confirm the pre-warm screenshot shows the exact right symbol, side, quantity, and price, and confirm `DRY_RUN_DONE` completes cleanly near `0 ms` drift.
+4. **Confirm NTP Sync**: Verify the Dashboard **NTP Clock Sync** card reports `SYNCHRONIZED`.
+5. Only then set `FORCE_DRY_RUN=false` in `.env` and restart (`docker compose up -d`), keeping `max_total_value` tight on every live order.

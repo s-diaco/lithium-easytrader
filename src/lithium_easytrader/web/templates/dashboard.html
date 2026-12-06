@@ -1,0 +1,340 @@
+{% extends "base.html" %}
+{% block title %}Dashboard | lithium-easytrader{% endblock %}
+
+{% block body %}
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <h1>lithium-easytrader</h1>
+      <span class="badge badge-neutral">d.easytrader.ir</span>
+      {% if settings.force_dry_run %}
+      <span class="badge badge-warning">GLOBAL FORCE_DRY_RUN=ON</span>
+      {% else %}
+      <span class="badge badge-danger">LIVE SUBMISSION ALLOWED</span>
+      {% endif %}
+    </div>
+    <nav aria-label="Account controls" class="topbar-actions">
+      <span class="muted">Signed in as <strong>{{ user }}</strong></span>
+      <form action="/logout" method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-secondary">Log out</button>
+      </form>
+    </nav>
+  </div>
+</header>
+
+<main class="container main-stack">
+  <div id="status-bar-region"
+       hx-get="/partials/status"
+       hx-trigger="every 5s"
+       hx-swap="innerHTML">
+    {% include "partials/status_bar.html" %}
+  </div>
+
+  <section class="grid-two" aria-label="Order creation and session tools">
+    <article class="card">
+      <h2 id="create-order-heading">Schedule New Order</h2>
+      <form
+        id="create-order-form"
+        action="/orders"
+        method="POST"
+        hx-post="/orders"
+        hx-target="#orders-table-region"
+        hx-swap="innerHTML"
+        aria-labelledby="create-order-heading"
+        class="stack"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <div class="field-row">
+          <div class="field">
+            <label for="order-id">Order ID <span aria-hidden="true">*</span></label>
+            <span id="order-id-hint" class="hint">Unique key: letters, digits, <code>_</code>, <code>.</code>, <code>-</code></span>
+            <input
+              type="text"
+              id="order-id"
+              name="order_id"
+              required
+              pattern="[A-Za-z0-9_.-]{1,64}"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="order-id-hint"
+              data-error="order-id-err"
+              placeholder="foolad-open-01"
+            >
+            <div id="order-id-err" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Use 1–64 letters, digits, underscores, dots, or hyphens.
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="order-symbol">Symbol <span aria-hidden="true">*</span></label>
+            <span id="order-symbol-hint" class="hint">Exact EasyTrader ticker (e.g. فولاد)</span>
+            <input
+              type="text"
+              id="order-symbol"
+              name="symbol"
+              required
+              maxlength="32"
+              aria-describedby="order-symbol-hint"
+              data-error="order-symbol-err"
+              placeholder="فولاد"
+            >
+            <div id="order-symbol-err" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Symbol is required.
+            </div>
+          </div>
+        </div>
+
+        <fieldset class="radio-fieldset">
+          <legend>Side <span aria-hidden="true">*</span></legend>
+          <div class="radio-group">
+            <div class="radio-option">
+              <input type="radio" id="side-buy" name="side" value="buy" checked required>
+              <label for="side-buy">Buy</label>
+            </div>
+            <div class="radio-option">
+              <input type="radio" id="side-sell" name="side" value="sell">
+              <label for="side-sell">Sell</label>
+            </div>
+          </div>
+        </fieldset>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="order-qty">Quantity <span aria-hidden="true">*</span></label>
+            <input
+              type="number"
+              id="order-qty"
+              name="quantity"
+              min="1"
+              step="1"
+              inputmode="numeric"
+              required
+              data-error="order-qty-err"
+            >
+            <div id="order-qty-err" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a positive whole share quantity.
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="order-price">Price (Rials) <span aria-hidden="true">*</span></label>
+            <input
+              type="number"
+              id="order-price"
+              name="price"
+              min="1"
+              step="1"
+              inputmode="numeric"
+              required
+              data-error="order-price-err"
+            >
+            <div id="order-price-err" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a positive integer price in Rials.
+            </div>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="order-execute-at">Execute At (Asia/Tehran ISO) <span aria-hidden="true">*</span></label>
+            <span id="exec-hint" class="hint">Format: <code>YYYY-MM-DDTHH:MM:SS+03:30</code></span>
+            <input
+              type="text"
+              id="order-execute-at"
+              name="execute_at"
+              value="{{ default_execute_at }}"
+              required
+              aria-describedby="exec-hint"
+              data-error="order-exec-err"
+            >
+            <div id="order-exec-err" class="error-msg">
+              <span role="img" aria-label="Error">!</span> Enter a valid ISO-8601 date/time.
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="order-cap">Max Total Value Cap (Rials)</label>
+            <span id="cap-hint" class="hint">Defaults to {{ "{:,}".format(settings.default_max_order_value) }} IRR</span>
+            <input
+              type="number"
+              id="order-cap"
+              name="max_total_value"
+              min="1"
+              step="1"
+              inputmode="numeric"
+              aria-describedby="cap-hint"
+            >
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="order-notes">Notes</label>
+          <input type="text" id="order-notes" name="notes" maxlength="500" placeholder="Optional rationale">
+        </div>
+
+        <fieldset class="checkbox-fieldset">
+          <legend>Execution Flags</legend>
+          <div class="checkbox-row">
+            <input type="checkbox" id="order-dry-run" name="dry_run" value="true" checked>
+            <label for="order-dry-run">Dry-run only (recommended until verified)</label>
+          </div>
+          <div class="checkbox-row">
+            <input type="checkbox" id="order-enabled" name="enabled" value="true" checked>
+            <label for="order-enabled">Enabled in scheduler</label>
+          </div>
+        </fieldset>
+
+        <div class="actions-row">
+          <button type="submit" class="btn btn-primary">Save Order</button>
+          <a href="/orders/export" class="btn btn-secondary">Export YAML</a>
+        </div>
+      </form>
+    </article>
+
+    <div class="stack">
+      <article class="card">
+        <h2 id="session-heading">EasyTrader Session (<code>storage_state.json</code>)</h2>
+        <p class="muted">
+          Authenticate locally via <code>lithium-easytrader login</code> (solving any CAPTCHA/OTP yourself),
+          then upload the generated <code>storage_state.json</code> here.
+        </p>
+
+        <form
+          action="/session/upload"
+          method="POST"
+          enctype="multipart/form-data"
+          hx-post="/session/upload"
+          hx-encoding="multipart/form-data"
+          hx-target="#status-bar-region"
+          hx-swap="innerHTML"
+          aria-labelledby="session-heading"
+          class="stack"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field">
+            <label for="state-file">Upload <code>storage_state.json</code></label>
+            <input type="file" id="state-file" name="state_file" accept=".json,application/json" required>
+          </div>
+          <div class="actions-row">
+            <button type="submit" class="btn btn-primary">Upload Session</button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              hx-post="/session/check"
+              hx-target="#status-bar-region"
+              hx-swap="innerHTML"
+              hx-vals='{"csrf_token": "{{ csrf_token }}"}'
+            >
+              Verify Session Now
+            </button>
+          </div>
+        </form>
+      </article>
+
+      <article class="card">
+        <h2 id="import-heading">Import <code>orders.yaml</code></h2>
+        <form
+          action="/orders/import"
+          method="POST"
+          enctype="multipart/form-data"
+          hx-post="/orders/import"
+          hx-encoding="multipart/form-data"
+          hx-target="#orders-table-region"
+          hx-swap="innerHTML"
+          aria-labelledby="import-heading"
+          class="stack"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field">
+            <label for="orders-yaml-file">Select YAML file</label>
+            <input type="file" id="orders-yaml-file" name="orders_file" accept=".yaml,.yml" required>
+          </div>
+          <button type="submit" class="btn btn-secondary">Import Orders</button>
+        </form>
+      </article>
+
+      <article class="card">
+        <h2 id="diag-heading">Selector Diagnostics (Read-Only)</h2>
+        <form
+          action="/diagnostics/selectors"
+          method="POST"
+          hx-post="/diagnostics/selectors"
+          hx-target="#selectors-result-region"
+          hx-swap="innerHTML"
+          aria-labelledby="diag-heading"
+          class="stack"
+        >
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="field">
+            <label for="diag-symbol">Optional symbol template check</label>
+            <input type="text" id="diag-symbol" name="symbol" placeholder="فولاد">
+          </div>
+          <button type="submit" class="btn btn-secondary">Verify Selectors</button>
+        </form>
+        <div id="selectors-result-region">
+          {% include "partials/selectors_result.html" %}
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="card" aria-label="Scheduled orders">
+    <div id="orders-table-region"
+         hx-get="/partials/orders"
+         hx-trigger="every 5s"
+         hx-swap="innerHTML">
+      {% include "partials/orders_table.html" %}
+    </div>
+  </section>
+
+  <section class="card" aria-label="Audit log">
+    <div class="section-header">
+      <h2>Recent Audit Events</h2>
+      <button
+        type="button"
+        class="btn btn-secondary"
+        hx-get="/partials/logs"
+        hx-target="#logs-table-region"
+        hx-swap="innerHTML"
+      >
+        Refresh Logs
+      </button>
+    </div>
+    <div id="logs-table-region"
+         hx-get="/partials/logs"
+         hx-trigger="every 10s"
+         hx-swap="innerHTML">
+      {% include "partials/logs_table.html" %}
+    </div>
+  </section>
+</main>
+
+<footer class="container footer muted">
+  <p>lithium-easytrader — Single-scheduler SQLite control plane. Keep <code>dry_run</code> enabled until verified.</p>
+</footer>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+  <h1 id="confirm-dialog-title">Confirm Action</h1>
+  <p id="confirm-dialog-message"></p>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-proceed">Confirm</button>
+  </form>
+</dialog>
+
+<dialog id="screenshot-dialog" closedby="any" aria-labelledby="screenshot-dialog-title">
+  <div class="dialog-header">
+    <h1 id="screenshot-dialog-title">Execution Artifact</h1>
+    <form method="dialog">
+      <button type="submit" value="close" class="btn btn-secondary" aria-label="Close preview">Close</button>
+    </form>
+  </div>
+  <figure class="screenshot-figure">
+    <img id="screenshot-dialog-img" src="" alt="EasyTrader execution screenshot" width="1366" height="840">
+    <figcaption id="screenshot-dialog-caption"></figcaption>
+  </figure>
+</dialog>
+{% endblock %}

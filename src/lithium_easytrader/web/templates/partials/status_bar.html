@@ -1,0 +1,109 @@
+{% if flash %}
+<div class="banner banner-{{ flash[0] }}" role="alert">
+  {{ flash[1] }}
+</div>
+{% endif %}
+
+<section class="status-grid" aria-label="System and broker telemetry">
+  <article class="stat-card">
+    <div class="stat-label">Server Clock (Asia/Tehran)</div>
+    <div
+      class="stat-value mono"
+      id="live-tehran-clock"
+      data-server-epoch-ms="{{ server_epoch_ms }}"
+    >
+      {{ now_tehran_str }}
+    </div>
+    <div class="stat-sub muted">{{ now_utc_str }}</div>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-label">NTP Clock Sync</div>
+    {% if clock.synchronized is true and not clock.warning %}
+      <div class="stat-value"><span class="badge badge-success">SYNCHRONIZED</span></div>
+    {% elif clock.warning %}
+      <div class="stat-value"><span class="badge badge-warning">WARNING</span></div>
+    {% else %}
+      <div class="stat-value"><span class="badge badge-neutral">UNVERIFIED</span></div>
+    {% endif %}
+    <div class="stat-sub muted">
+      {% if clock.warning %}{{ clock.warning }}{% else %}Source: {{ clock.source }}{% endif %}
+    </div>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-label">EasyTrader Session</div>
+    <div class="stat-value">
+      {% if session_health.status == "valid" %}
+        <span class="badge badge-success">VALID</span>
+      {% elif session_health.status == "expired" %}
+        <span class="badge badge-danger">EXPIRED</span>
+      {% elif session_health.status == "missing" %}
+        <span class="badge badge-warning">MISSING</span>
+      {% else %}
+        <span class="badge badge-neutral">{{ session_health.status | upper }}</span>
+      {% endif %}
+      {% if browser_running %}
+        <span class="badge badge-info">Browser Active</span>
+      {% else %}
+        <span class="badge badge-neutral">Browser Idle (0 MB)</span>
+      {% endif %}
+    </div>
+    <div class="stat-sub muted">{{ session_health.detail }}</div>
+  </article>
+
+  <article class="stat-card">
+    <div class="stat-label">Next Scheduled Order</div>
+    {% if next_order %}
+      <div class="stat-value mono">
+        {{ next_order.order_key }} ({{ next_order.symbol }})
+      </div>
+      <div
+        class="stat-sub"
+        id="next-order-countdown"
+        data-target-epoch-ms="{{ next_order_ms }}"
+      >
+        {{ next_order.execute_at }}
+      </div>
+    {% else %}
+      <div class="stat-value muted">None queued</div>
+      <div class="stat-sub muted">Add or enable an order below</div>
+    {% endif %}
+  </article>
+
+  <article class="stat-card {% if kill_switch %}stat-card-danger{% endif %}">
+    <div class="stat-label">Emergency Kill Switch</div>
+    <div class="stat-value">
+      {% if kill_switch %}
+        <span class="badge badge-danger">ACTIVE — PAUSED</span>
+      {% else %}
+        <span class="badge badge-success">DISARMED</span>
+      {% endif %}
+    </div>
+    <form
+      action="/kill-switch"
+      method="POST"
+      hx-post="/kill-switch"
+      hx-target="#status-bar-region"
+      hx-swap="innerHTML"
+      class="stat-actions"
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if kill_switch %}
+        <input type="hidden" name="action" value="release">
+        <button
+          type="submit"
+          class="btn btn-secondary"
+          data-confirm="Release the Kill Switch so enabled orders can execute?"
+        >
+          Release Kill Switch
+        </button>
+      {% else %}
+        <input type="hidden" name="action" value="activate">
+        <button type="submit" class="btn btn-danger">
+          Activate Kill Switch
+        </button>
+      {% endif %}
+    </form>
+  </article>
+</section>

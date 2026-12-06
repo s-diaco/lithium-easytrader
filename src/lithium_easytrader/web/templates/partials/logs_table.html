@@ -1,0 +1,33 @@
+{% if not logs %}
+<p class="muted">No audit events recorded yet.</p>
+{% else %}
+<div tabindex="0" role="region" aria-label="Audit logs" class="table-wrapper logs-wrapper">
+  <table class="logs-table">
+    <caption class="visually-hidden">Recent system and order audit log entries</caption>
+    <thead>
+      <tr>
+        <th scope="col">Time</th>
+        <th scope="col">Level</th>
+        <th scope="col">Order</th>
+        <th scope="col">Event</th>
+        <th scope="col">Details</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for entry in logs %}
+      <tr>
+        <th scope="row" class="mono">{{ entry.created_at }}</th>
+        <td>
+          <span class="badge {% if entry.level == 'ERROR' %}badge-danger{% elif entry.level == 'WARNING' %}badge-warning{% else %}badge-neutral{% endif %}">
+            {{ entry.level }}
+          </span>
+        </td>
+        <td class="mono">{{ entry.order_key or "-" }}</td>
+        <td class="mono">{{ entry.event }}</td>
+        <td class="mono">{{ entry.details_json or "" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

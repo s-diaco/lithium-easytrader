@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environment & runtime data
+.env
+.env.*
+!.env.example
+data/
+artifacts/
+logs/
+*.db
+*.db-shm
+*.db-wal
+storage_state.json
+orders.yaml
+!.orders.example.yaml
+!orders.example.yaml
+
+# OS / Editors
+.DS_Store
+.vscode/
+.idea/

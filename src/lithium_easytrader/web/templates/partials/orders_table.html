@@ -1,0 +1,181 @@
+{% if flash %}
+<div class="banner banner-{{ flash[0] }}" role="alert">
+  {{ flash[1] }}
+</div>
+{% endif %}
+
+<div class="section-header">
+  <h2 id="orders-table-caption">Scheduled &amp; Executed Orders</h2>
+  <span class="muted">{{ orders | length }} total</span>
+</div>
+
+{% if not orders %}
+<p class="muted">No orders in ledger yet. Create one above or import an <code>orders.yaml</code> file.</p>
+{% else %}
+<div tabindex="0" role="region" aria-labelledby="orders-table-caption" class="table-wrapper">
+  <table class="orders-table">
+    <caption class="visually-hidden">Scheduled and executed EasyTrader orders</caption>
+    <thead>
+      <tr>
+        <th scope="col">Order ID</th>
+        <th scope="col">Symbol</th>
+        <th scope="col">Side</th>
+        <th scope="col">Qty &times; Price</th>
+        <th scope="col">Execute At</th>
+        <th scope="col">Mode / Enabled</th>
+        <th scope="col">Status &amp; Drift</th>
+        <th scope="col">Artifacts &amp; Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for o in orders %}
+      <tr>
+        <th scope="row" class="mono">
+          {{ o.order_key }}
+          {% if o.notes %}
+          <div class="cell-sub muted">{{ o.notes }}</div>
+          {% endif %}
+        </th>
+        <td>{{ o.symbol }}</td>
+        <td>
+          <span class="badge {% if o.side == 'buy' %}badge-info{% else %}badge-warning{% endif %}">
+            {{ o.side | upper }}
+          </span>
+        </td>
+        <td class="mono">
+          {{ "{:,}".format(o.quantity) }} &times; {{ "{:,}".format(o.price) }}
+          <div class="cell-sub muted">= {{ "{:,}".format(o.total_value) }} IRR</div>
+        </td>
+        <td class="mono">{{ o.execute_at }}</td>
+        <td>
+          {% if settings.force_dry_run or o.dry_run %}
+            <span class="badge badge-warning">DRY RUN</span>
+          {% else %}
+            <span class="badge badge-danger">LIVE</span>
+          {% endif %}
+          {% if o.enabled %}
+            <span class="badge badge-success">ENABLED</span>
+          {% else %}
+            <span class="badge badge-neutral">DISABLED</span>
+          {% endif %}
+        </td>
+        <td>
+          <span class="badge status-{{ o.status | lower }}">{{ o.status }}</span>
+          {% if o.trigger_drift_ms is not none %}
+          <div class="cell-sub mono">drift {{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</div>
+          {% endif %}
+          {% if o.last_error %}
+          <div class="cell-sub text-danger">{{ o.last_error }}</div>
+          {% endif %}
+        </td>
+        <td>
+          <div class="row-actions">
+            {% if o.prewarm_screenshot %}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              data-screenshot="/artifacts/{{ o.prewarm_screenshot }}"
+              data-screenshot-title="Pre-warm: {{ o.order_key }}"
+            >
+              Prewarm Shot
+            </button>
+            {% endif %}
+            {% if o.result_screenshot %}
+            <button
+              type="button"
+              class="btn btn-sm btn-secondary"
+              data-screenshot="/artifacts/{{ o.result_screenshot }}"
+              data-screenshot-title="Result ({{ o.status }}): {{ o.order_key }}"
+            >
+              Result Shot
+            </button>
+            {% endif %}
+
+            {% if o.status in ("PENDING", "PREWARMED", "FAILED", "CANCELLED") %}
+            <form
+              action="/orders/{{ o.order_key }}/toggle-enabled"
+              method="POST"
+              hx-post="/orders/{{ o.order_key }}/toggle-enabled"
+              hx-target="#orders-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-secondary">
+                {{ "Disable" if o.enabled else "Enable" }}
+              </button>
+            </form>
+            {% endif %}
+
+            {% if o.status in ("PENDING", "FAILED", "CANCELLED") %}
+            <form
+              action="/orders/{{ o.order_key }}/toggle-dry-run"
+              method="POST"
+              hx-post="/orders/{{ o.order_key }}/toggle-dry-run"
+              hx-target="#orders-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button
+                type="submit"
+                class="btn btn-sm btn-secondary"
+                {% if o.dry_run %}
+                data-confirm="Switch order {{ o.order_key }} to LIVE submission mode?"
+                {% endif %}
+              >
+                {{ "Go Live" if o.dry_run else "Set Dry-Run" }}
+              </button>
+            </form>
+            {% endif %}
+
+            {% if o.status in ("PENDING", "PREWARMING", "PREWARMED") %}
+            <form
+              action="/orders/{{ o.order_key }}/cancel"
+              method="POST"
+              hx-post="/orders/{{ o.order_key }}/cancel"
+              hx-target="#orders-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-warning">Cancel</button>
+            </form>
+            {% endif %}
+
+            {% if o.status in ("FAILED", "CANCELLED") %}
+            <form
+              action="/orders/{{ o.order_key }}/reset"
+              method="POST"
+              hx-post="/orders/{{ o.order_key }}/reset"
+              hx-target="#orders-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-secondary">Re-arm Pending</button>
+            </form>
+            {% endif %}
+
+            {% if o.status not in ("SUBMITTING", "SUBMITTED", "UNKNOWN") %}
+            <form
+              action="/orders/{{ o.order_key }}/delete"
+              method="POST"
+              hx-post="/orders/{{ o.order_key }}/delete"
+              hx-target="#orders-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button
+                type="submit"
+                class="btn btn-sm btn-danger"
+                data-confirm="Delete order {{ o.order_key }} permanently from the ledger?"
+              >
+                Delete
+              </button>
+            </form>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

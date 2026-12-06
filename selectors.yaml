@@ -1,0 +1,84 @@
+# Decoupled EasyTrader (https://d.easytrader.ir/) DOM selectors and navigation config.
+# IMPORTANT: All selectors marked [VERIFY_AGAINST_LIVE_SESSION] MUST be verified
+# against your authenticated EasyTrader session using:
+#   lithium-easytrader verify-selectors
+# or via the Dashboard "Verify Selectors" button before disabling dry_run!
+
+base_url: "https://d.easytrader.ir/"
+trade_url: "https://d.easytrader.ir/"
+navigation_timeout_ms: 20000
+action_timeout_ms: 8000
+confirm_wait_ms: 5000
+
+# Selectors indicating an active authenticated EasyTrader session [VERIFY_AGAINST_LIVE_SESSION]
+authenticated_indicators:
+  - "[data-testid='user-profile']"
+  - ".user-profile"
+  - "button:has-text('خروج')"
+  - "a:has-text('پورتفوی')"
+  - "[class*='buying-power']"
+
+# Selectors indicating an unauthenticated / login / SSO redirect [VERIFY_AGAINST_LIVE_SESSION]
+login_indicators:
+  - "input[type='password']"
+  - "form[action*='login']"
+  - "button:has-text('ورود')"
+  - "[id*='captcha' i]"
+
+# Symbol search & selection [VERIFY_AGAINST_LIVE_SESSION]
+symbol_search_input:
+  - "input[placeholder*='نماد']"
+  - "input[placeholder*='جستجو']"
+  - "[data-testid='symbol-search'] input"
+  - "input[type='search']"
+
+# Format string; {symbol} is replaced by the order's symbol
+symbol_result_item_template:
+  - "[role='option']:has-text('{symbol}')"
+  - ".search-result:has-text('{symbol}')"
+  - "li:has-text('{symbol}')"
+
+# Buy / Sell side selector tabs or buttons [VERIFY_AGAINST_LIVE_SESSION]
+buy_tab:
+  - "button:has-text('خرید')"
+  - "[data-testid='buy-tab']"
+  - ".order-side-buy"
+
+sell_tab:
+  - "button:has-text('فروش')"
+  - "[data-testid='sell-tab']"
+  - ".order-side-sell"
+
+# Order ticket numeric inputs [VERIFY_AGAINST_LIVE_SESSION]
+quantity_input:
+  - "input[name='quantity']"
+  - "input[placeholder*='تعداد']"
+  - "[data-testid='order-quantity'] input"
+
+price_input:
+  - "input[name='price']"
+  - "input[placeholder*='قیمت']"
+  - "[data-testid='order-price'] input"
+
+# Order submission & optional confirmation modal button [VERIFY_AGAINST_LIVE_SESSION]
+submit_button:
+  - "button[type='submit']:has-text('خرید')"
+  - "button[type='submit']:has-text('فروش')"
+  - "button:has-text('ارسال سفارش')"
+  - "[data-testid='submit-order']"
+
+# Leave empty [] if EasyTrader submits directly on submit_button without a confirmation modal
+confirm_button: []
+
+# Post-submission outcome indicators [VERIFY_AGAINST_LIVE_SESSION]
+success_indicators:
+  - "[role='alert']:has-text('ثبت شد')"
+  - ".toast-success"
+  - "[data-testid='order-success']"
+  - ":text('سفارش با موفقیت')"
+
+error_indicators:
+  - ".toast-error"
+  - "[role='alert'].error"
+  - "[data-testid='order-error']"
+  - ":text('خطا')"

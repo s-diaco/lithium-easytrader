@@ -1,0 +1,44 @@
+---
+# Optional overlay if you prefer managing lithium-easytrader via selfhost-cloud-compose-stack's COMPOSE_FILE.
+# Example usage inside selfhost_stack:
+#   COMPOSE_FILE=docker-compose.yml:...:../lithium-easytrader/deploy/selfhost-overlay.yml
+# Adjust the build context / volume paths below to match where you cloned lithium-easytrader.
+
+services:
+  lithium-easytrader:
+    build:
+      context: ../lithium-easytrader
+      dockerfile: Dockerfile
+    container_name: lithium-easytrader
+    restart: unless-stopped
+    shm_size: "512m"
+    mem_limit: 768m
+    env_file:
+      - path: ../lithium-easytrader/.env
+        required: false
+    environment:
+      - TZ=${TZ:-Asia/Tehran}
+      - DATA_DIR=/app/data
+      - ARTIFACTS_DIR=/app/artifacts
+      - SELECTORS_FILE=/app/selectors.yaml
+      - DASHBOARD_USERNAME=${DASHBOARD_USERNAME:-admin}
+      - DASHBOARD_PASSWORD_HASH=${DASHBOARD_PASSWORD_HASH:-}
+      - SESSION_SECRET_KEY=${SESSION_SECRET_KEY:-}
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-true}
+      - FORCE_DRY_RUN=${FORCE_DRY_RUN:-true}
+      - DEFAULT_MAX_ORDER_VALUE=${DEFAULT_MAX_ORDER_VALUE:-500000000}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ../lithium-easytrader/data:/app/data
+      - ../lithium-easytrader/artifacts:/app/artifacts
+      - ../lithium-easytrader/selectors.yaml:/app/selectors.yaml:ro
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.lithium-easytrader.entrypoints=https"
+      - "traefik.http.routers.lithium-easytrader.rule=Host(`${EASYTRADER_DOMAIN:-trader.opencloud.test}`)"
+      - "traefik.http.routers.lithium-easytrader.${TRAEFIK_SERVICES_TLS_CONFIG:-tls.certresolver=letsencrypt}"
+      - "traefik.http.routers.lithium-easytrader.service=lithium-easytrader"
+      - "traefik.http.services.lithium-easytrader.loadbalancer.server.port=8000"
+    logging:
+      driver: ${LOG_DRIVER:-local}

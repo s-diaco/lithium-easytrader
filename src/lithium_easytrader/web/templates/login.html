@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block title %}Sign in | lithium-easytrader{% endblock %}
+
+{% block body %}
+<main class="auth-shell">
+  <section class="card auth-card" aria-labelledby="login-heading">
+    <h1 id="login-heading">lithium-easytrader</h1>
+    <p class="muted">Scheduled Order Control Plane for <code>d.easytrader.ir</code></p>
+
+    {% if not credentials_configured %}
+    <div class="banner banner-warning" role="alert">
+      <strong>Setup required:</strong> Configure <code>DASHBOARD_PASSWORD_HASH</code> in
+      <code>.env</code> (generate with <code>lithium-easytrader hash-password</code>).
+    </div>
+    {% endif %}
+
+    {% if error %}
+    <div class="banner banner-error" role="alert">
+      <span role="img" aria-label="Error">!</span> {{ error }}
+    </div>
+    {% endif %}
+
+    <form action="/login" method="POST" class="stack">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <div class="field">
+        <label for="login-username">Username <span aria-hidden="true">*</span></label>
+        <input
+          type="text"
+          id="login-username"
+          name="username"
+          autocomplete="username"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="next"
+          required
+          data-error="login-username-err"
+        >
+        <div id="login-username-err" class="error-msg">
+          <span role="img" aria-label="Error">!</span> Enter your dashboard username.
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="login-password">Password <span aria-hidden="true">*</span></label>
+        <div class="password-row">
+          <input
+            type="password"
+            id="login-password"
+            name="password"
+            autocomplete="current-password"
+            enterkeyhint="done"
+            required
+            data-error="login-password-err"
+          >
+          <button
+            type="button"
+            class="btn btn-secondary"
+            id="toggle-login-password"
+            aria-pressed="false"
+            aria-label="Show password"
+            data-toggle-password="login-password"
+          >
+            Show
+          </button>
+        </div>
+        <div id="login-password-err" class="error-msg">
+          <span role="img" aria-label="Error">!</span> Enter your dashboard password.
+        </div>
+      </div>
+
+      <button type="submit" class="btn btn-primary" {% if not credentials_configured %}disabled{% endif %}>
+        Sign in
+      </button>
+    </form>
+  </section>
+</main>
+{% endblock %}
