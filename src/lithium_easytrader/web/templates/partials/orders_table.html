@@ -58,11 +58,14 @@
           {% else %}
             <span class="badge badge-neutral">{{ t.badge_disabled }}</span>
           {% endif %}
+          {% if o.retry_max_attempts > 1 and o.retry_window_ms > 0 %}
+            <span class="badge badge-info" dir="ltr">{{ t.badge_retry.format(attempts=o.retry_max_attempts, window=o.retry_window_ms, interval=o.retry_interval_ms) }}</span>
+          {% endif %}
         </td>
         <td>
           <span class="badge status-{{ o.status | lower }}">{{ t_order_status(o.status) }}</span>
           {% if o.trigger_drift_ms is not none %}
-          <div class="cell-sub mono">{{ t.drift_label }} <span class="ltr-isolate">{{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</span></div>
+          <div class="cell-sub mono">{{ t.drift_label }} <span class="ltr-isolate">{{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</span>{% if o.submit_attempts > 0 %} · <span class="ltr-isolate">{{ o.submit_attempts }}</span> {{ t.attempts_label }}{% endif %}</div>
           {% endif %}
           {% if o.last_error %}
           <div class="cell-sub text-danger">{{ o.last_error }}</div>

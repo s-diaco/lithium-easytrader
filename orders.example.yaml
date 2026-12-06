@@ -8,8 +8,11 @@ orders:
     side: "buy"
     quantity: 100
     price: 5200
-    execute_at: "2026-12-07T08:45:00+03:30"
+    execute_at: "2026-12-07T08:45:00.100+03:30"
     max_total_value: 1000000
+    retry_max_attempts: 1
+    retry_window_ms: 0
+    retry_interval_ms: 350
     enabled: false
     dry_run: true
-    notes: "Sample pre-market test order (disabled by default)"
+    notes: "Sample pre-market test order (disabled by default; set retry_max_attempts > 1 & retry_window_ms > 0 with >=350ms interval for open retries)"

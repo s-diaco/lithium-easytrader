@@ -13,7 +13,11 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
-  - `T`: Monotonic-clock precision wait and trigger, logging millisecond drift and capturing result screenshot.
+  - `T`: Monotonic-clock precision wait and pre-bound submit click, logging millisecond drift and capturing result screenshot.
+- **SEO 300 ms Rule & Fast-Open Execution**:
+  - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
+  - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) only on explicit `error_indicators` matches—never after `UNKNOWN`.
+  - Probes `d.easytrader.ir` HTTP `Date` headers (fast and second-edge modes) with optional clamped clock-offset compensation (`COMPENSATE_BROKER_CLOCK_OFFSET`).
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.

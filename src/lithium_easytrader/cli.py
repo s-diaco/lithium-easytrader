@@ -15,7 +15,7 @@ from .auth import hash_password
 from .browser import BrowserManager, interactive_login_and_save
 from .config import Settings, load_orders_yaml, load_selectors
 from .ledger import Ledger, UserRecord, UserRole
-from .timeutil import check_clock_sync
+from .timeutil import check_clock_sync, measure_broker_clock_offset
 from .web.app import create_app
 
 app = typer.Typer(
@@ -363,6 +363,30 @@ def cmd_verify_selectors(
             await browser.shutdown()
 
     asyncio.run(_run())
+
+
+@app.command("check-clock")
+def cmd_check_clock(
+    precise: bool = typer.Option(
+        True,
+        "--precise/--fast",
+        help="Wait for an HTTP Date second transition for sub-second calibration.",
+    ),
+) -> None:
+    """Measure host NTP sync and d.easytrader.ir HTTP Date clock offset."""
+    settings = Settings()
+    ntp = check_clock_sync(settings.max_clock_drift_ms)
+    typer.echo(
+        f"Host NTP:     sync={ntp.synchronized} source={ntp.source} "
+        f"offset_ms={ntp.offset_ms} warn={ntp.warning}"
+    )
+    broker = asyncio.run(
+        measure_broker_clock_offset(settings.broker_base_url, sample_second_edge=precise)
+    )
+    typer.echo(
+        f"Broker Clock: source={broker.source} offset_ms={broker.offset_ms} "
+        f"rtt_ms={broker.rtt_ms} warn={broker.warning}"
+    )
 
 
 @app.command("serve")

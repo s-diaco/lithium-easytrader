@@ -29,6 +29,27 @@
     <div class="stat-sub muted">
       {% if clock_warning_display %}{{ clock_warning_display }}{% else %}{{ t.status_ntp_source.format(source=clock_source_display) }}{% endif %}
     </div>
+    <div class="stat-sub muted">
+      {{ t.broker_clock_label }}
+      {% if broker_clock.offset_ms is not none %}
+        <span class="ltr-isolate mono">{{ "%+.1f"|format(broker_clock.offset_ms) }}ms</span>
+        (<span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
+      {% else %}
+        {{ t.broker_clock_unset }}
+      {% endif %}
+      · <span class="badge {% if settings.compensate_broker_clock_offset %}badge-info{% else %}badge-neutral{% endif %}">{{ t.broker_clock_comp_on if settings.compensate_broker_clock_offset else t.broker_clock_comp_off }}</span>
+    </div>
+    <form
+      action="/diagnostics/broker-clock"
+      method="POST"
+      hx-post="/diagnostics/broker-clock"
+      hx-target="#status-bar-region"
+      hx-swap="innerHTML"
+      class="stat-actions"
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-sm btn-secondary">{{ t.probe_broker_clock_btn }}</button>
+    </form>
   </article>
 
   <article class="stat-card">

@@ -58,6 +58,7 @@
     }
 
     let currentSide = "buy";
+    let attemptCounter = 0;
     window.__submittedOrders = [];
 
     document.querySelectorAll("#search-results li").forEach((li) => {
@@ -83,16 +84,44 @@
 
     document.getElementById("order-form").addEventListener("submit", (e) => {
       e.preventDefault();
+      attemptCounter += 1;
       const qty = document.querySelector("input[name='quantity']").value;
       const price = document.querySelector("input[name='price']").value;
-      window.__submittedOrders.push({ side: currentSide, qty, price });
+      window.__submittedOrders.push({
+        side: currentSide,
+        qty,
+        price,
+        ts: performance.now(),
+        attempt: attemptCounter,
+      });
 
       const toastArea = document.getElementById("toast-area");
+      if (qty === "888889") {
+        // Persistent stale toast test: do NOT clear old error toast on subsequent submit
+        if (attemptCounter === 1) {
+          const errDiv = document.createElement("div");
+          errDiv.className = "toast-error";
+          errDiv.textContent = "خطا: عدم رعایت فاصله زمانی مجاز برای ثبت سفارش روی یک نماد";
+          toastArea.appendChild(errDiv);
+        } else {
+          const okDiv = document.createElement("div");
+          okDiv.setAttribute("role", "alert");
+          okDiv.textContent = "سفارش با موفقیت ثبت شد";
+          toastArea.appendChild(okDiv);
+        }
+        return;
+      }
+
       toastArea.innerHTML = "";
       if (qty === "999999") {
         const div = document.createElement("div");
         div.className = "toast-error";
         div.textContent = "خطا در ارسال سفارش: حجم نامعتبر";
+        toastArea.appendChild(div);
+      } else if (qty === "888888" && attemptCounter <= 2) {
+        const div = document.createElement("div");
+        div.className = "toast-error";
+        div.textContent = "خطا: ساعت مجاز ثبت سفارش نیست";
         toastArea.appendChild(div);
       } else if (price === "77777") {
         // Deliberately emit no toast to test UNKNOWN timeout state

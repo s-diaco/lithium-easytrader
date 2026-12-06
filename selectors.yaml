@@ -8,6 +8,7 @@ trade_url: "https://d.easytrader.ir/"
 navigation_timeout_ms: 20000
 action_timeout_ms: 8000
 confirm_wait_ms: 5000
+confirm_poll_ms: 50
 
 # Selectors indicating an active authenticated EasyTrader session
 authenticated_indicators:
@@ -95,3 +96,7 @@ error_indicators:
   - "[role='alert'].error"
   - "[data-testid='order-error']"
   - ":text('خطا')"
+
+# Optional substrings in matched error_indicators text that allow bounded retries.
+# Leave empty [] to retry any explicit error_indicators match (never retries on UNKNOWN).
+retry_error_keywords: []

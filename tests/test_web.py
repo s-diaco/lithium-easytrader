@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import email.utils
+import http.server
 import os
 import re
+import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -486,3 +490,122 @@ def test_multi_tenant_user_management_and_isolation(tmp_path: Path) -> None:
             )
             assert del_resp.status_code == 200
             assert not settings.user_storage_state_path(2).exists()
+
+
+def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Path) -> None:
+    class _ClockHandler(http.server.BaseHTTPRequestHandler):
+        def _send(self, body: bytes = b"") -> None:
+            self.send_response_only(200)
+            self.send_header("Date", email.utils.format_datetime(datetime.now(UTC), usegmt=True))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._send()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._send(b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            _ = format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ClockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = Settings(
+            data_dir=tmp_path / "data",
+            artifacts_dir=tmp_path / "artifacts",
+            selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
+            broker_base_url=f"http://127.0.0.1:{port}/",
+            dashboard_username="admin",
+            dashboard_password_hash=hash_password("TestPass1234!"),
+            session_secret_key="test-session-secret-key-at-least-32-chars",
+            session_cookie_secure=False,
+            force_dry_run=False,
+        )
+        client = TestClient(create_app(settings, start_scheduler=False))
+        with client:
+            csrf = _login_client(client, "admin", "TestPass1234!")
+
+            # Retry interval < 300ms rejected (422)
+            bad_retry = client.post(
+                "/orders",
+                data={
+                    "csrf_token": csrf,
+                    "order_id": "bad-retry",
+                    "symbol": "فولاد",
+                    "side": "buy",
+                    "quantity": "10",
+                    "price": "5000",
+                    "execute_at": "2026-12-07T08:45:00+03:30",
+                    "retry_max_attempts": "4",
+                    "retry_window_ms": "2000",
+                    "retry_interval_ms": "200",
+                    "enabled": "true",
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert bad_retry.status_code == 422
+
+            # Valid live order with retry policy
+            ok1 = client.post(
+                "/orders",
+                data={
+                    "csrf_token": csrf,
+                    "order_id": "fast-1",
+                    "symbol": "فولاد",
+                    "side": "buy",
+                    "quantity": "10",
+                    "price": "5000",
+                    "execute_at": "2026-12-07T08:45:00.100+03:30",
+                    "retry_max_attempts": "5",
+                    "retry_window_ms": "2000",
+                    "retry_interval_ms": "350",
+                    "enabled": "true",
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert ok1.status_code == 200
+            assert "RETRY" in ok1.text
+
+            # Second live order on same symbol within 350ms shows pacing warning banner
+            ok2 = client.post(
+                "/orders",
+                data={
+                    "csrf_token": csrf,
+                    "order_id": "fast-2",
+                    "symbol": "فولاد",
+                    "side": "buy",
+                    "quantity": "15",
+                    "price": "5000",
+                    "execute_at": "2026-12-07T08:45:00.250+03:30",
+                    "enabled": "true",
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert ok2.status_code == 200
+            assert "banner-warning" in ok2.text
+            assert "350 ms" in ok2.text
+
+            # Export YAML includes retry fields
+            exported = client.get("/orders/export").text
+            assert "retry_max_attempts: 5" in exported
+            assert "retry_window_ms: 2000" in exported
+            assert "retry_interval_ms: 350" in exported
+
+            # Broker clock probe endpoint returns status_bar with offset telemetry
+            probe_resp = client.post(
+                "/diagnostics/broker-clock",
+                data={"csrf_token": csrf},
+                headers={"HX-Request": "true"},
+            )
+            assert probe_resp.status_code == 200
+            assert "Broker clock offset:" in probe_resp.text
+            assert "http-date" in probe_resp.text
+    finally:
+        server.shutdown()
+        server.server_close()

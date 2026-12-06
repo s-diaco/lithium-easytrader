@@ -11,6 +11,7 @@ import pytest
 
 from lithium_easytrader.adapter import (
     EasyTraderAdapter,
+    PrewarmResult,
     is_auth_callback_url,
     is_login_redirect_url,
     normalize_numeric_text,
@@ -159,6 +160,32 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
                 execute_at="2026-12-07T08:45:00+03:30",
                 dry_run=False,
             ),
+            OrderInput(
+                order_id="mock-retry-ok",
+                symbol="فولاد",
+                side="buy",
+                quantity=888888,
+                price=100,
+                execute_at="2026-12-07T08:45:00+03:30",
+                max_total_value=200_000_000,
+                retry_max_attempts=5,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
+                dry_run=False,
+            ),
+            OrderInput(
+                order_id="mock-stale-toast",
+                symbol="فولاد",
+                side="buy",
+                quantity=888889,
+                price=100,
+                execute_at="2026-12-07T08:45:00+03:30",
+                max_total_value=200_000_000,
+                retry_max_attempts=4,
+                retry_window_ms=2500,
+                retry_interval_ms=350,
+                dry_run=False,
+            ),
         ],
         default_max_order_value=500_000_000,
     )
@@ -176,50 +203,140 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert probe_map["quantity_input"] > 0
             assert probe_map["submit_button"] > 0
 
-        # 2. Dry-run must NOT click submit
+        # 2. Dry-run must NOT click submit and returns PrewarmResult
         dry_rec = ledger.get_order(user.id, "mock-dry")
         assert dry_rec is not None
         async with browser.page_lease() as page:
-            prewarm_shot = await adapter.prewarm_order(page, dry_rec)
-            assert prewarm_shot is not None
-            assert prewarm_shot.startswith(f"u{user.id}__")
-            assert (artifacts_dir / prewarm_shot).exists()
+            prewarm_res = await adapter.prewarm_order(page, dry_rec)
+            assert isinstance(prewarm_res, PrewarmResult)
+            assert prewarm_res.screenshot_name is not None
+            assert prewarm_res.screenshot_name.startswith(f"u{user.id}__")
+            assert prewarm_res.submit_selector is not None
+            assert (artifacts_dir / prewarm_res.screenshot_name).exists()
             outcome = await adapter.execute_prepared_order(
-                page, dry_rec, effective_dry_run=True
+                page, dry_rec, effective_dry_run=True, prepared=prewarm_res
             )
             assert outcome.status == "DRY_RUN_DONE"
+            assert outcome.attempts == 0
             submitted = await page.evaluate("window.__submittedOrders")
             assert submitted == []
 
-        # 3. Live submit success -> SUBMITTED
+        # 3. Live submit success using pre-bound submit handle -> SUBMITTED
         live_ok = ledger.get_order(user.id, "mock-live-ok")
         assert live_ok is not None
         async with browser.page_lease() as page:
-            await adapter.prewarm_order(page, live_ok)
+            prepared_ok = await adapter.prewarm_order(page, live_ok)
             outcome = await adapter.execute_prepared_order(
-                page, live_ok, effective_dry_run=False
+                page, live_ok, effective_dry_run=False, prepared=prepared_ok
             )
             assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 1
+
+        # 3b. Detached pre-bound button falls back cleanly and submits
+        async with browser.page_lease() as page:
+            prepared_det = await adapter.prewarm_order(page, live_ok)
+            await page.evaluate(
+                """
+                () => {
+                  const oldBtn = document.getElementById('submit-btn');
+                  const replacement = document.createElement('button');
+                  replacement.type = 'submit';
+                  replacement.textContent = 'ارسال سفارش';
+                  oldBtn.replaceWith(replacement);
+                }
+                """
+            )
+            outcome_det = await adapter.execute_prepared_order(
+                page, live_ok, effective_dry_run=False, prepared=prepared_det
+            )
+            assert outcome_det.status == "SUBMITTED"
 
         # 4. Explicit broker rejection -> FAILED
         live_rej = ledger.get_order(user.id, "mock-live-reject")
         assert live_rej is not None
         async with browser.page_lease() as page:
-            await adapter.prewarm_order(page, live_rej)
+            prepared_rej = await adapter.prewarm_order(page, live_rej)
             outcome = await adapter.execute_prepared_order(
-                page, live_rej, effective_dry_run=False
+                page, live_rej, effective_dry_run=False, prepared=prepared_rej
             )
             assert outcome.status == "FAILED"
+            assert outcome.attempts == 1
+
+        # 4b. Bounded retry on early rejection obeys SEO >=300ms spacing (350ms) and succeeds
+        retry_ok = ledger.get_order(user.id, "mock-retry-ok")
+        assert retry_ok is not None
+        async with browser.page_lease() as page:
+            prepared_retry = await adapter.prewarm_order(page, retry_ok)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                retry_ok,
+                effective_dry_run=False,
+                prepared=prepared_retry,
+                retry_max_attempts=retry_ok.retry_max_attempts,
+                retry_window_ms=retry_ok.retry_window_ms,
+                retry_interval_ms=retry_ok.retry_interval_ms,
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 3
+            submitted_retries = await page.evaluate("window.__submittedOrders")
+            assert len(submitted_retries) == 3
+            assert submitted_retries[1]["ts"] - submitted_retries[0]["ts"] >= 320.0
+            assert submitted_retries[2]["ts"] - submitted_retries[1]["ts"] >= 320.0
+
+        # 4c. Persistent stale error toast does not fool attempt #2
+        stale_rec = ledger.get_order(user.id, "mock-stale-toast")
+        assert stale_rec is not None
+        async with browser.page_lease() as page:
+            prepared_stale = await adapter.prewarm_order(page, stale_rec)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                stale_rec,
+                effective_dry_run=False,
+                prepared=prepared_stale,
+                retry_max_attempts=stale_rec.retry_max_attempts,
+                retry_window_ms=stale_rec.retry_window_ms,
+                retry_interval_ms=stale_rec.retry_interval_ms,
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+
+        # 4d. Non-matching retry_error_keywords fails fast on attempt 1
+        kw_adapter = EasyTraderAdapter(
+            selectors.model_copy(update={"retry_error_keywords": ["خارج از ساعت"]}),
+            artifacts_dir,
+        )
+        async with browser.page_lease() as page:
+            prepared_kw = await kw_adapter.prewarm_order(page, retry_ok)
+            kw_outcome = await kw_adapter.execute_prepared_order(
+                page,
+                retry_ok,
+                effective_dry_run=False,
+                prepared=prepared_kw,
+                retry_max_attempts=5,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
+            )
+            assert kw_outcome.status == "FAILED"
+            assert kw_outcome.attempts == 1
 
         # 5. Ambiguous no-toast timeout -> UNKNOWN (never auto-retry!)
         live_unk = ledger.get_order(user.id, "mock-live-unknown")
         assert live_unk is not None
         async with browser.page_lease() as page:
-            await adapter.prewarm_order(page, live_unk)
+            prepared_unk = await adapter.prewarm_order(page, live_unk)
             outcome = await adapter.execute_prepared_order(
-                page, live_unk, effective_dry_run=False
+                page,
+                live_unk,
+                effective_dry_run=False,
+                prepared=prepared_unk,
+                retry_max_attempts=5,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
             )
             assert outcome.status == "UNKNOWN"
+            assert outcome.attempts == 1
+            submitted_unk = await page.evaluate("window.__submittedOrders")
+            assert len(submitted_unk) == 1
 
         # 6. OIDC /auth-callback settling >800ms resolves cleanly to valid session
         base_host_url = mock_broker_url.rsplit("/", 1)[0]
