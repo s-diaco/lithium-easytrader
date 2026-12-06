@@ -22,6 +22,8 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY selectors.yaml ./selectors.yaml
 
+ARG PLAYWRIGHT_DOWNLOAD_HOST=""
+
 RUN pip install --no-cache-dir . \
     && playwright install-deps chromium \
     && playwright install chromium \
