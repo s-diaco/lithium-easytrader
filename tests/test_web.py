@@ -612,3 +612,28 @@ def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Pa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_app_logo_served_and_rendered(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    with client:
+        logo_resp = client.get("/static/lithium.png")
+        assert logo_resp.status_code == 200
+        assert logo_resp.headers["content-type"] == "image/png"
+        assert len(logo_resp.content) > 0
+
+        login_resp = client.get("/login")
+        assert login_resp.status_code == 200
+        assert 'href="/static/lithium.png"' in login_resp.text
+        assert 'src="/static/lithium.png"' in login_resp.text
+
+        login_csrf = _extract_csrf(login_resp.text)
+        client.post(
+            "/login",
+            data={"username": "admin", "password": "TestPass1234!", "csrf_token": login_csrf},
+            follow_redirects=False,
+        )
+        dash_resp = client.get("/")
+        assert dash_resp.status_code == 200
+        assert 'href="/static/lithium.png"' in dash_resp.text
+        assert 'src="/static/lithium.png"' in dash_resp.text

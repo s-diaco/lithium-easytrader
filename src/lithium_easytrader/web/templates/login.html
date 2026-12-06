@@ -5,7 +5,10 @@
 <main class="auth-shell">
   <section class="card auth-card" aria-labelledby="login-heading">
     <div class="auth-header">
-      <h1 id="login-heading" dir="ltr">{{ t.app_name }}</h1>
+      <div class="brand">
+        <img src="/static/lithium.png" alt="" class="app-logo app-logo-lg" width="36" height="36">
+        <h1 id="login-heading" dir="ltr">{{ t.app_name }}</h1>
+      </div>
       {% include "partials/language_select.html" %}
     </div>
     <p class="muted">{{ t.login_subtitle_before }} <code>d.easytrader.ir</code>{{ t.login_subtitle_after }}</p>
