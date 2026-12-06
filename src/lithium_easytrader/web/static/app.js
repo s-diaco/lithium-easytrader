@@ -12,6 +12,19 @@
     }
   });
 
+  // 1b. Auto-submit language selector on change
+  document.addEventListener("change", (event) => {
+    const select = event.target;
+    if (!select || !select.matches?.(".lang-select")) return;
+    if (select.form) {
+      if (typeof select.form.requestSubmit === "function") {
+        select.form.requestSubmit();
+      } else {
+        select.form.submit();
+      }
+    }
+  });
+
   // 2. Password show/hide toggle
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-toggle-password]");

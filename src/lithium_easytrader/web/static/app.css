@@ -237,18 +237,11 @@
     gap: 0.4rem;
   }
 
-  .lang-label {
-    font-size: 0.85rem;
-    color: var(--text-muted);
-    font-weight: 600;
-  }
-
   .lang-select {
     inline-size: auto;
-    min-inline-size: 7.25rem;
     min-block-size: 44px;
     padding-block: 0.4rem;
-    padding-inline: 0.65rem;
+    padding-inline: 0.55rem;
     font-size: 0.92rem;
     font-weight: 600;
     background-color: var(--bg-subtle);
@@ -256,6 +249,16 @@
     border: 1px solid var(--border-color);
     border-radius: 0.45rem;
     cursor: pointer;
+  }
+
+  .lang-flag {
+    display: block;
+    inline-size: 1.5rem;
+    block-size: 1rem;
+    border-radius: 2px;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px var(--border-color);
+    flex-shrink: 0;
   }
 
   @supports (appearance: base-select) {
@@ -268,7 +271,7 @@
       display: inline-flex;
       align-items: center;
       justify-content: space-between;
-      gap: 0.5rem;
+      gap: 0.4rem;
     }
 
     .lang-select::picker-icon {
@@ -296,7 +299,11 @@
     }
 
     .lang-select option {
-      padding: 0.45rem 0.65rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.45rem;
+      padding: 0.45rem 0.55rem;
       border-radius: 0.35rem;
       color: var(--text-primary);
       cursor: pointer;
@@ -305,6 +312,11 @@
     .lang-select option:hover,
     .lang-select option:focus-visible {
       background-color: var(--bg-subtle);
+    }
+
+    .lang-select option:checked {
+      background-color: var(--bg-subtle);
+      outline: 1px solid var(--accent);
     }
 
     .lang-select option::checkmark {

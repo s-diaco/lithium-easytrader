@@ -174,11 +174,14 @@ def test_i18n_translation_keys_match() -> None:
 def test_language_select_switching_persists_across_login_and_partials(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path)
     with client:
-        # Default is English LTR with language select present on /login
+        # Default is English LTR with flag-based language select present on /login (no visible Apply button)
         login_en = client.get("/login")
         assert login_en.status_code == 200
         assert '<html lang="en" dir="ltr">' in login_en.text
         assert 'id="lang-select"' in login_en.text
+        assert "<selectedcontent></selectedcontent>" in login_en.text
+        assert 'class="lang-flag"' in login_en.text
+        assert '<noscript>\n    <button type="submit" class="btn btn-secondary">Apply</button>\n  </noscript>' in login_en.text
         assert '<option value="en" lang="en" selected>' in login_en.text
         assert '<option value="fa" lang="fa" >' in login_en.text
         login_csrf = _extract_csrf(login_en.text)
