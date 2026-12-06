@@ -1,4 +1,4 @@
-"""Single-process precision asyncio multi-stage order scheduler."""
+"""Single-process precision asyncio multi-stage multi-tenant order scheduler."""
 
 from __future__ import annotations
 
@@ -17,9 +17,11 @@ from .timeutil import format_tehran, now_tehran
 
 logger = logging.getLogger(__name__)
 
+JobKey = tuple[int, str]
+
 
 class OrderScheduler:
-    """Runs multi-stage (T-10m session check, T-60s prewarm, T precision click) in one loop."""
+    """Runs multi-stage (T-10m session check, T-60s prewarm, T precision click) across users."""
 
     def __init__(
         self,
@@ -38,9 +40,9 @@ class OrderScheduler:
         self._wake_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._checked_keys: set[str] = set()
-        self._last_session_ok_mono: float = 0.0
-        self._active_jobs: dict[str, asyncio.Task[None]] = {}
+        self._checked_keys: set[JobKey] = set()
+        self._last_session_ok_mono: dict[int, float] = {}
+        self._active_jobs: dict[JobKey, asyncio.Task[None]] = {}
 
     def start(self) -> None:
         if self._task is not None and not self._task.done():
@@ -66,14 +68,57 @@ class OrderScheduler:
         await self.browser.shutdown()
         logger.info("Order scheduler stopped.")
 
-    def notify_changed(self) -> None:
-        """Wake scheduler immediately when orders or kill switch change."""
+    def notify_changed(
+        self, *, user_id: int | None = None, order_key: str | None = None
+    ) -> None:
+        """Wake scheduler immediately when orders, sessions, or kill switches change."""
+        if user_id is not None and order_key is not None:
+            self._checked_keys.discard((user_id, order_key))
         self._wake_event.set()
 
-    async def check_session_now(self) -> SessionCheckResult:
-        """Run an immediate on-demand session check and update ledger health."""
-        if not self.browser.has_storage_state():
-            self.ledger.set_session_health("missing", "storage_state.json not uploaded yet")
+    def invalidate_user_session_cache(self, user_id: int) -> None:
+        """Force fresh EasyTrader session verification on next precheck for this user."""
+        self._last_session_ok_mono.pop(user_id, None)
+        for key in list(self._checked_keys):
+            if key[0] == user_id:
+                self._checked_keys.discard(key)
+
+    async def _notify_user(
+        self,
+        user_id: int,
+        title: str,
+        message: str,
+        *,
+        level: str = "INFO",
+    ) -> None:
+        user = self.ledger.get_user_by_id(user_id)
+        prefix = f"[{user.username}] " if user else f"[user:{user_id}] "
+        full_title = f"{prefix}{title}"
+        chat_id = user.telegram_chat_id if user else ""
+
+        notify_user_fn = getattr(self.notifier, "notify_user", None)
+        if callable(notify_user_fn):
+            await notify_user_fn(full_title, message, level=level, chat_id=chat_id)
+        else:
+            await self.notifier.notify(full_title, message, level=level)
+
+    async def check_session_now(self, user_id: int) -> SessionCheckResult:
+        """Run an immediate on-demand session check for one user and update ledger health."""
+        user = self.ledger.get_user_by_id(user_id)
+        if user is None:
+            return SessionCheckResult(
+                authenticated=False,
+                status="unknown",
+                detail="User not found",
+                url=self.settings.broker_base_url,
+            )
+
+        state_path = self.settings.user_storage_state_path(user.id)
+        if not self.browser.has_storage_state(state_path):
+            self.ledger.set_session_health(
+                user.id, "missing", "storage_state.json not uploaded yet"
+            )
+            self._last_session_ok_mono.pop(user.id, None)
             return SessionCheckResult(
                 authenticated=False,
                 status="unknown",
@@ -81,53 +126,67 @@ class OrderScheduler:
                 url=self.settings.broker_base_url,
             )
 
-        async with self.browser.page_lease(close_immediately=True) as page:
+        async with self.browser.page_lease(
+            storage_state_path=state_path, close_immediately=True
+        ) as page:
             result = await self.adapter.check_session(page)
 
-        self.ledger.set_session_health(result.status, result.detail)
+        self.ledger.set_session_health(user.id, result.status, result.detail)
         if result.authenticated:
-            self._last_session_ok_mono = time.monotonic()
+            self._last_session_ok_mono[user.id] = time.monotonic()
+        else:
+            self._last_session_ok_mono.pop(user.id, None)
         return result
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
-        if order.order_key in self._checked_keys:
-            return
-        # Reuse recent valid session check within 3 minutes to avoid redundant browser launches
-        if (time.monotonic() - self._last_session_ok_mono) < 180:
-            self._checked_keys.add(order.order_key)
+        uid = order.user_id
+        okey = order.order_key
+        job_key: JobKey = (uid, okey)
+        if job_key in self._checked_keys:
             return
 
-        self._checked_keys.add(order.order_key)
+        # Reuse recent valid session check within 3 minutes for the SAME user
+        last_ok = self._last_session_ok_mono.get(uid, 0.0)
+        if last_ok > 0.0 and (time.monotonic() - last_ok) < 180:
+            self._checked_keys.add(job_key)
+            return
+
+        self._checked_keys.add(job_key)
         try:
-            res = await self.check_session_now()
+            res = await self.check_session_now(uid)
             if res.authenticated:
                 self.ledger.add_audit_log(
                     "precheck_session_ok",
-                    order_key=order.order_key,
+                    user_id=uid,
+                    order_key=okey,
                     details={"detail": res.detail},
                 )
             else:
                 self.ledger.add_audit_log(
                     "precheck_session_invalid",
+                    user_id=uid,
                     level="WARNING",
-                    order_key=order.order_key,
+                    order_key=okey,
                     details={"detail": res.detail},
                 )
-                await self.notifier.notify(
-                    f"EasyTrader Session Invalid ({order.order_key})",
+                await self._notify_user(
+                    uid,
+                    f"EasyTrader Session Invalid ({okey})",
                     f"Scheduled for {order.execute_at}. {res.detail}",
                     level="WARNING",
                 )
         except Exception as exc:
-            self.ledger.set_session_health("expired", f"Session check failed: {exc}")
+            self.ledger.set_session_health(uid, "expired", f"Session check failed: {exc}")
             self.ledger.add_audit_log(
                 "precheck_error",
+                user_id=uid,
                 level="ERROR",
-                order_key=order.order_key,
+                order_key=okey,
                 details={"error": str(exc)},
             )
-            await self.notifier.notify(
-                f"Session Precheck Failed ({order.order_key})",
+            await self._notify_user(
+                uid,
+                f"Session Precheck Failed ({okey})",
                 str(exc),
                 level="ERROR",
             )
@@ -151,7 +210,10 @@ class OrderScheduler:
 
     async def _execute_order_lifecycle(self, order: OrderRecord) -> None:
         """Prewarm at T-prewarm_seconds, hold page, and trigger right at execute_at."""
+        uid = order.user_id
         okey = order.order_key
+        job_key: JobKey = (uid, okey)
+        state_path = self.settings.user_storage_state_path(uid)
         effective_dry_run = self.settings.force_dry_run or order.dry_run
         target_dt = order.execute_at_dt
 
@@ -160,6 +222,7 @@ class OrderScheduler:
             late_by = (now_tehran() - target_dt).total_seconds()
             if late_by > self.settings.late_grace_seconds:
                 self.ledger.finalize_execution(
+                    uid,
                     okey,
                     status="FAILED",
                     scheduled_trigger_at=format_tehran(target_dt),
@@ -168,45 +231,75 @@ class OrderScheduler:
                         f"(exceeds late_grace_seconds={self.settings.late_grace_seconds}s)"
                     ),
                 )
-                await self.notifier.notify(
+                await self._notify_user(
+                    uid,
                     f"Order Missed Window ({okey})",
                     f"Missed {order.execute_at} by {late_by:.2f}s; not submitted.",
                     level="ERROR",
                 )
                 return
 
-            if self.ledger.is_kill_switch_active():
-                self.ledger.cancel_order(okey, reason="Aborted: kill switch active before prewarm")
+            if self.ledger.is_kill_switch_active(uid):
+                self.ledger.cancel_order(
+                    uid, okey, reason="Aborted: kill switch active before prewarm"
+                )
                 return
 
-            if not self.ledger.claim_for_prewarm(okey):
-                logger.info("Order %s no longer claimable for prewarm; skipping.", okey)
+            if not self.browser.has_storage_state(state_path):
+                self.ledger.set_session_health(
+                    uid, "missing", "storage_state.json not uploaded yet"
+                )
+                self.ledger.finalize_execution(
+                    uid,
+                    okey,
+                    status="FAILED",
+                    scheduled_trigger_at=format_tehran(target_dt),
+                    last_error="EasyTrader storage_state.json missing for user",
+                )
+                await self._notify_user(
+                    uid,
+                    f"Order Failed ({okey})",
+                    "EasyTrader storage_state.json missing; upload session state in Dashboard.",
+                    level="ERROR",
+                )
                 return
 
-            async with self.browser.page_lease(close_immediately=True) as page:
+            if not self.ledger.claim_for_prewarm(uid, okey):
+                logger.info(
+                    "Order (%s, %s) no longer claimable for prewarm; skipping.", uid, okey
+                )
+                return
+
+            async with self.browser.page_lease(
+                storage_state_path=state_path, close_immediately=True
+            ) as page:
                 try:
                     prewarm_shot = await self.adapter.prewarm_order(page, order)
                 except Exception as exc:
                     self.ledger.finalize_execution(
+                        uid,
                         okey,
                         status="FAILED",
                         scheduled_trigger_at=format_tehran(target_dt),
                         last_error=f"Prewarm failed: {exc}",
                     )
-                    await self.notifier.notify(
+                    await self._notify_user(
+                        uid,
                         f"Prewarm Failed ({okey})",
                         str(exc),
                         level="ERROR",
                     )
                     return
 
-                self.ledger.mark_prewarmed(okey, prewarm_shot)
+                self.ledger.mark_prewarmed(uid, okey, prewarm_shot)
                 self.ledger.add_audit_log(
                     "order_prewarmed",
+                    user_id=uid,
                     order_key=okey,
                     details={"dry_run": effective_dry_run, "screenshot": prewarm_shot},
                 )
-                await self.notifier.notify(
+                await self._notify_user(
+                    uid,
                     f"Order Pre-warmed ({okey})",
                     f"{order.side.upper()} {order.quantity:,} {order.symbol} @ {order.price:,} "
                     f"(dry_run={effective_dry_run}) ready for {order.execute_at}",
@@ -218,22 +311,32 @@ class OrderScheduler:
                     return
 
                 # Final safety checks right at T
-                if self.ledger.is_kill_switch_active():
-                    self.ledger.cancel_order(okey, reason="Aborted at trigger: kill switch active")
-                    await self.notifier.notify(
+                if self.ledger.is_kill_switch_active(uid):
+                    self.ledger.cancel_order(
+                        uid, okey, reason="Aborted at trigger: kill switch active"
+                    )
+                    await self._notify_user(
+                        uid,
                         f"Order Aborted by Kill Switch ({okey})",
                         "Kill switch was active at execution timestamp.",
                         level="WARNING",
                     )
                     return
 
-                latest = self.ledger.get_order(okey)
-                if latest is None or not latest.enabled:
-                    self.ledger.cancel_order(okey, reason="Aborted at trigger: order disabled")
+                owner = self.ledger.get_user_by_id(uid)
+                if owner is None or not owner.enabled:
+                    self.ledger.cancel_order(
+                        uid, okey, reason="Aborted at trigger: user account disabled"
+                    )
                     return
 
-                if not self.ledger.claim_for_submission(okey):
-                    logger.warning("Failed to atomically claim %s for submission", okey)
+                latest = self.ledger.get_order(uid, okey)
+                if latest is None or not latest.enabled:
+                    self.ledger.cancel_order(uid, okey, reason="Aborted at trigger: order disabled")
+                    return
+
+                if not self.ledger.claim_for_submission(uid, okey):
+                    logger.warning("Failed to atomically claim (%s, %s) for submission", uid, okey)
                     return
 
                 trigger_dt = now_tehran()
@@ -250,6 +353,7 @@ class OrderScheduler:
 
                 is_ok = outcome.status in ("SUBMITTED", "DRY_RUN_DONE")
                 self.ledger.finalize_execution(
+                    uid,
                     okey,
                     status=outcome.status,
                     scheduled_trigger_at=format_tehran(target_dt),
@@ -261,7 +365,8 @@ class OrderScheduler:
                     result_screenshot=outcome.screenshot_name,
                 )
                 level = "INFO" if outcome.status in ("SUBMITTED", "DRY_RUN_DONE") else "ERROR"
-                await self.notifier.notify(
+                await self._notify_user(
+                    uid,
                     f"Order {outcome.status} ({okey})",
                     f"{outcome.detail} | drift={drift_ms:+.2f}ms | duration={duration_ms:.1f}ms",
                     level=level,
@@ -269,15 +374,16 @@ class OrderScheduler:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.exception("Unhandled error during order lifecycle %s", okey)
+            logger.exception("Unhandled error during order lifecycle (%s, %s)", uid, okey)
             self.ledger.finalize_execution(
+                uid,
                 okey,
                 status="FAILED",
                 scheduled_trigger_at=format_tehran(target_dt),
                 last_error=str(exc),
             )
         finally:
-            self._active_jobs.pop(okey, None)
+            self._active_jobs.pop(job_key, None)
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -286,11 +392,13 @@ class OrderScheduler:
                 orders = self.ledger.list_pending_enabled_orders()
                 now = now_tehran()
                 next_wake_seconds: float | None = 30.0
-                kill_active = self.ledger.is_kill_switch_active()
+                kill_by_user: dict[int, bool] = {}
 
                 for order in orders:
+                    uid = order.user_id
                     okey = order.order_key
-                    if okey in self._active_jobs:
+                    job_key: JobKey = (uid, okey)
+                    if job_key in self._active_jobs:
                         continue
 
                     target = order.execute_at_dt
@@ -301,6 +409,7 @@ class OrderScheduler:
                     if now > late_cutoff:
                         late_by = (now - target).total_seconds()
                         self.ledger.finalize_execution(
+                            uid,
                             okey,
                             status="FAILED",
                             scheduled_trigger_at=format_tehran(target),
@@ -308,24 +417,26 @@ class OrderScheduler:
                         )
                         continue
 
-                    if kill_active:
+                    if uid not in kill_by_user:
+                        kill_by_user[uid] = self.ledger.is_kill_switch_active(uid)
+                    if kill_by_user[uid]:
                         continue
 
                     if now >= prewarm_at:
                         task = asyncio.create_task(
                             self._execute_order_lifecycle(order),
-                            name=f"order-{okey}",
+                            name=f"order-u{uid}-{okey}",
                         )
-                        self._active_jobs[okey] = task
+                        self._active_jobs[job_key] = task
                         continue
 
-                    if now >= precheck_at and okey not in self._checked_keys:
+                    if now >= precheck_at and job_key not in self._checked_keys:
                         await self._run_precheck_if_needed(order)
 
                     # Compute next earliest milestone
                     milestone = (
                         precheck_at
-                        if (now < precheck_at and okey not in self._checked_keys)
+                        if (now < precheck_at and job_key not in self._checked_keys)
                         else prewarm_at
                     )
                     wait_s = max(0.05, (milestone - now).total_seconds())

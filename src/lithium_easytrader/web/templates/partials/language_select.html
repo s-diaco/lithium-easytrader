@@ -1,0 +1,9 @@
+<form action="/language" method="POST" class="lang-form" aria-label="{{ t.lang_switcher_label }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label for="lang-select" class="lang-label">{{ t.lang_label }}</label>
+  <select id="lang-select" name="lang" class="lang-select">
+    <option value="en" lang="en" {% if lang == "en" %}selected{% endif %}>English</option>
+    <option value="fa" lang="fa" {% if lang == "fa" %}selected{% endif %}>فارسی</option>
+  </select>
+  <button type="submit" class="btn btn-secondary">{{ t.lang_apply }}</button>
+</form>

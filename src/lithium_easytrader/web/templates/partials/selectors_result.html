@@ -5,22 +5,28 @@
 {% endif %}
 
 {% if probe_results %}
-<div tabindex="0" role="region" aria-label="Selector diagnostic results" class="table-wrapper">
+<div tabindex="0" role="region" aria-label="{{ t.diag_region_label }}" class="table-wrapper">
   <table class="logs-table">
-    <caption class="visually-hidden">EasyTrader selector diagnostic results</caption>
+    <caption class="visually-hidden">{{ t.diag_caption }}</caption>
     <thead>
       <tr>
-        <th scope="col">Selector Group</th>
-        <th scope="col">Matched Selector</th>
-        <th scope="col">Elements</th>
+        <th scope="col">{{ t.col_sel_group }}</th>
+        <th scope="col">{{ t.col_sel_matched }}</th>
+        <th scope="col">{{ t.col_sel_count }}</th>
       </tr>
     </thead>
     <tbody>
       {% for p in probe_results %}
       <tr>
-        <th scope="row" class="mono">{{ p.group }}</th>
-        <td class="mono">{{ p.matched_selector or "NO MATCH" }}</td>
-        <td class="mono">{{ p.count }}</td>
+        <th scope="row" class="mono"><span class="ltr-isolate">{{ p.group }}</span></th>
+        <td class="mono">
+          {% if p.matched_selector %}
+          <span class="ltr-isolate">{{ p.matched_selector }}</span>
+          {% else %}
+          {{ t.sel_no_match }}
+          {% endif %}
+        </td>
+        <td class="mono"><span class="ltr-isolate">{{ p.count }}</span></td>
       </tr>
       {% endfor %}
     </tbody>

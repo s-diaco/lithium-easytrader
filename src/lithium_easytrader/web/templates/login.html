@@ -1,34 +1,38 @@
 {% extends "base.html" %}
-{% block title %}Sign in | lithium-easytrader{% endblock %}
+{% block title %}{{ t.login_page_title }}{% endblock %}
 
 {% block body %}
 <main class="auth-shell">
   <section class="card auth-card" aria-labelledby="login-heading">
-    <h1 id="login-heading">lithium-easytrader</h1>
-    <p class="muted">Scheduled Order Control Plane for <code>d.easytrader.ir</code></p>
+    <div class="auth-header">
+      <h1 id="login-heading" dir="ltr">{{ t.app_name }}</h1>
+      {% include "partials/language_select.html" %}
+    </div>
+    <p class="muted">{{ t.login_subtitle_before }} <code>d.easytrader.ir</code>{{ t.login_subtitle_after }}</p>
 
     {% if not credentials_configured %}
     <div class="banner banner-warning" role="alert">
-      <strong>Setup required:</strong> Configure <code>DASHBOARD_PASSWORD_HASH</code> in
-      <code>.env</code> (generate with <code>lithium-easytrader hash-password</code>).
+      <strong>{{ t.login_setup_title }}</strong> {{ t.login_setup_before_var }} <code>DASHBOARD_PASSWORD_HASH</code> {{ t.login_setup_before_env }}
+      <code>.env</code> {{ t.login_setup_before_cmd }} <code>lithium-easytrader hash-password</code>{{ t.login_setup_after_cmd }}
     </div>
     {% endif %}
 
     {% if error %}
     <div class="banner banner-error" role="alert">
-      <span role="img" aria-label="Error">!</span> {{ error }}
+      <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ error }}
     </div>
     {% endif %}
 
-    <form action="/login" method="POST" class="stack">
+    <form action="/login" method="POST" class="stack" aria-labelledby="login-heading">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
       <div class="field">
-        <label for="login-username">Username <span aria-hidden="true">*</span></label>
+        <label for="login-username">{{ t.login_username }} <span aria-hidden="true">*</span></label>
         <input
           type="text"
           id="login-username"
           name="username"
+          dir="ltr"
           autocomplete="username"
           autocorrect="off"
           autocapitalize="none"
@@ -38,17 +42,18 @@
           data-error="login-username-err"
         >
         <div id="login-username-err" class="error-msg">
-          <span role="img" aria-label="Error">!</span> Enter your dashboard username.
+          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.login_username_err }}
         </div>
       </div>
 
       <div class="field">
-        <label for="login-password">Password <span aria-hidden="true">*</span></label>
+        <label for="login-password">{{ t.login_password }} <span aria-hidden="true">*</span></label>
         <div class="password-row">
           <input
             type="password"
             id="login-password"
             name="password"
+            dir="ltr"
             autocomplete="current-password"
             enterkeyhint="done"
             required
@@ -59,19 +64,23 @@
             class="btn btn-secondary"
             id="toggle-login-password"
             aria-pressed="false"
-            aria-label="Show password"
+            aria-label="{{ t.login_show_aria }}"
             data-toggle-password="login-password"
+            data-label-show="{{ t.login_show }}"
+            data-label-hide="{{ t.login_hide }}"
+            data-aria-show="{{ t.login_show_aria }}"
+            data-aria-hide="{{ t.login_hide_aria }}"
           >
-            Show
+            {{ t.login_show }}
           </button>
         </div>
         <div id="login-password-err" class="error-msg">
-          <span role="img" aria-label="Error">!</span> Enter your dashboard password.
+          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.login_password_err }}
         </div>
       </div>
 
       <button type="submit" class="btn btn-primary" {% if not credentials_configured %}disabled{% endif %}>
-        Sign in
+        {{ t.login_submit }}
       </button>
     </form>
   </section>

@@ -5,33 +5,33 @@
 {% endif %}
 
 <div class="section-header">
-  <h2 id="orders-table-caption">Scheduled &amp; Executed Orders</h2>
-  <span class="muted">{{ orders | length }} total</span>
+  <h2 id="orders-table-caption">{{ t.orders_heading }}</h2>
+  <span class="muted">{{ t.orders_total.format(count=orders | length) }}</span>
 </div>
 
 {% if not orders %}
-<p class="muted">No orders in ledger yet. Create one above or import an <code>orders.yaml</code> file.</p>
+<p class="muted">{{ t.orders_empty_1 }} <code>orders.yaml</code> {{ t.orders_empty_2 }}</p>
 {% else %}
 <div tabindex="0" role="region" aria-labelledby="orders-table-caption" class="table-wrapper">
   <table class="orders-table">
-    <caption class="visually-hidden">Scheduled and executed EasyTrader orders</caption>
+    <caption class="visually-hidden">{{ t.orders_table_caption }}</caption>
     <thead>
       <tr>
-        <th scope="col">Order ID</th>
-        <th scope="col">Symbol</th>
-        <th scope="col">Side</th>
-        <th scope="col">Qty &times; Price</th>
-        <th scope="col">Execute At</th>
-        <th scope="col">Mode / Enabled</th>
-        <th scope="col">Status &amp; Drift</th>
-        <th scope="col">Artifacts &amp; Actions</th>
+        <th scope="col">{{ t.col_order_id }}</th>
+        <th scope="col">{{ t.col_symbol }}</th>
+        <th scope="col">{{ t.col_side }}</th>
+        <th scope="col">{{ t.col_qty_price }}</th>
+        <th scope="col">{{ t.col_execute_at }}</th>
+        <th scope="col">{{ t.col_mode_enabled }}</th>
+        <th scope="col">{{ t.col_status_drift }}</th>
+        <th scope="col">{{ t.col_actions }}</th>
       </tr>
     </thead>
     <tbody>
       {% for o in orders %}
       <tr>
         <th scope="row" class="mono">
-          {{ o.order_key }}
+          <span class="ltr-isolate">{{ o.order_key }}</span>
           {% if o.notes %}
           <div class="cell-sub muted">{{ o.notes }}</div>
           {% endif %}
@@ -39,30 +39,30 @@
         <td>{{ o.symbol }}</td>
         <td>
           <span class="badge {% if o.side == 'buy' %}badge-info{% else %}badge-warning{% endif %}">
-            {{ o.side | upper }}
+            {{ t.badge_buy if o.side == 'buy' else t.badge_sell }}
           </span>
         </td>
         <td class="mono">
-          {{ "{:,}".format(o.quantity) }} &times; {{ "{:,}".format(o.price) }}
-          <div class="cell-sub muted">= {{ "{:,}".format(o.total_value) }} IRR</div>
+          <span class="ltr-isolate">{{ "{:,}".format(o.quantity) }} &times; {{ "{:,}".format(o.price) }}</span>
+          <div class="cell-sub muted"><span class="ltr-isolate">= {{ "{:,}".format(o.total_value) }}</span> {{ t.currency_irr }}</div>
         </td>
-        <td class="mono">{{ o.execute_at }}</td>
+        <td class="mono"><span class="ltr-isolate">{{ o.execute_at }}</span></td>
         <td>
           {% if settings.force_dry_run or o.dry_run %}
-            <span class="badge badge-warning">DRY RUN</span>
+            <span class="badge badge-warning">{{ t.badge_dry_run }}</span>
           {% else %}
-            <span class="badge badge-danger">LIVE</span>
+            <span class="badge badge-danger">{{ t.badge_live }}</span>
           {% endif %}
           {% if o.enabled %}
-            <span class="badge badge-success">ENABLED</span>
+            <span class="badge badge-success">{{ t.badge_enabled }}</span>
           {% else %}
-            <span class="badge badge-neutral">DISABLED</span>
+            <span class="badge badge-neutral">{{ t.badge_disabled }}</span>
           {% endif %}
         </td>
         <td>
-          <span class="badge status-{{ o.status | lower }}">{{ o.status }}</span>
+          <span class="badge status-{{ o.status | lower }}">{{ t_order_status(o.status) }}</span>
           {% if o.trigger_drift_ms is not none %}
-          <div class="cell-sub mono">drift {{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</div>
+          <div class="cell-sub mono">{{ t.drift_label }} <span class="ltr-isolate">{{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</span></div>
           {% endif %}
           {% if o.last_error %}
           <div class="cell-sub text-danger">{{ o.last_error }}</div>
@@ -75,9 +75,9 @@
               type="button"
               class="btn btn-sm btn-secondary"
               data-screenshot="/artifacts/{{ o.prewarm_screenshot }}"
-              data-screenshot-title="Pre-warm: {{ o.order_key }}"
+              data-screenshot-title="{{ t.title_prewarm_shot.format(key=o.order_key) }}"
             >
-              Prewarm Shot
+              {{ t.btn_prewarm_shot }}
             </button>
             {% endif %}
             {% if o.result_screenshot %}
@@ -85,9 +85,9 @@
               type="button"
               class="btn btn-sm btn-secondary"
               data-screenshot="/artifacts/{{ o.result_screenshot }}"
-              data-screenshot-title="Result ({{ o.status }}): {{ o.order_key }}"
+              data-screenshot-title="{{ t.title_result_shot.format(status=t_order_status(o.status), key=o.order_key) }}"
             >
-              Result Shot
+              {{ t.btn_result_shot }}
             </button>
             {% endif %}
 
@@ -101,7 +101,7 @@
             >
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="btn btn-sm btn-secondary">
-                {{ "Disable" if o.enabled else "Enable" }}
+                {{ t.btn_disable if o.enabled else t.btn_enable }}
               </button>
             </form>
             {% endif %}
@@ -119,10 +119,10 @@
                 type="submit"
                 class="btn btn-sm btn-secondary"
                 {% if o.dry_run %}
-                data-confirm="Switch order {{ o.order_key }} to LIVE submission mode?"
+                data-confirm="{{ t.confirm_go_live.format(key=o.order_key) }}"
                 {% endif %}
               >
-                {{ "Go Live" if o.dry_run else "Set Dry-Run" }}
+                {{ t.btn_go_live if o.dry_run else t.btn_set_dry_run }}
               </button>
             </form>
             {% endif %}
@@ -136,7 +136,7 @@
               hx-swap="innerHTML"
             >
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-sm btn-warning">Cancel</button>
+              <button type="submit" class="btn btn-sm btn-warning">{{ t.btn_cancel }}</button>
             </form>
             {% endif %}
 
@@ -149,7 +149,7 @@
               hx-swap="innerHTML"
             >
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-sm btn-secondary">Re-arm Pending</button>
+              <button type="submit" class="btn btn-sm btn-secondary">{{ t.btn_rearm }}</button>
             </form>
             {% endif %}
 
@@ -165,9 +165,9 @@
               <button
                 type="submit"
                 class="btn btn-sm btn-danger"
-                data-confirm="Delete order {{ o.order_key }} permanently from the ledger?"
+                data-confirm="{{ t.confirm_delete.format(key=o.order_key) }}"
               >
-                Delete
+                {{ t.btn_delete }}
               </button>
             </form>
             {% endif %}

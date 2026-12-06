@@ -4,80 +4,81 @@
 </div>
 {% endif %}
 
-<section class="status-grid" aria-label="System and broker telemetry">
+<section class="status-grid" aria-label="{{ t.status_section_label }}">
   <article class="stat-card">
-    <div class="stat-label">Server Clock (Asia/Tehran)</div>
-    <div
-      class="stat-value mono"
-      id="live-tehran-clock"
-      data-server-epoch-ms="{{ server_epoch_ms }}"
-    >
-      {{ now_tehran_str }}
+    <div class="stat-label">{{ t.status_clock_label }}</div>
+    <div class="stat-value mono">
+      <span
+        id="live-tehran-clock"
+        class="ltr-isolate"
+        data-server-epoch-ms="{{ server_epoch_ms }}"
+      >{{ now_tehran_str }}</span>
     </div>
-    <div class="stat-sub muted">{{ now_utc_str }}</div>
+    <div class="stat-sub muted"><span class="ltr-isolate">{{ now_utc_str }}</span></div>
   </article>
 
   <article class="stat-card">
-    <div class="stat-label">NTP Clock Sync</div>
+    <div class="stat-label">{{ t.status_ntp_label }}</div>
     {% if clock.synchronized is true and not clock.warning %}
-      <div class="stat-value"><span class="badge badge-success">SYNCHRONIZED</span></div>
+      <div class="stat-value"><span class="badge badge-success">{{ t.status_ntp_sync }}</span></div>
     {% elif clock.warning %}
-      <div class="stat-value"><span class="badge badge-warning">WARNING</span></div>
+      <div class="stat-value"><span class="badge badge-warning">{{ t.status_ntp_warn }}</span></div>
     {% else %}
-      <div class="stat-value"><span class="badge badge-neutral">UNVERIFIED</span></div>
+      <div class="stat-value"><span class="badge badge-neutral">{{ t.status_ntp_unverified }}</span></div>
     {% endif %}
     <div class="stat-sub muted">
-      {% if clock.warning %}{{ clock.warning }}{% else %}Source: {{ clock.source }}{% endif %}
+      {% if clock_warning_display %}{{ clock_warning_display }}{% else %}{{ t.status_ntp_source.format(source=clock_source_display) }}{% endif %}
     </div>
   </article>
 
   <article class="stat-card">
-    <div class="stat-label">EasyTrader Session</div>
+    <div class="stat-label">{{ t.status_session_label }}</div>
     <div class="stat-value">
       {% if session_health.status == "valid" %}
-        <span class="badge badge-success">VALID</span>
+        <span class="badge badge-success">{{ session_health.status_display }}</span>
       {% elif session_health.status == "expired" %}
-        <span class="badge badge-danger">EXPIRED</span>
+        <span class="badge badge-danger">{{ session_health.status_display }}</span>
       {% elif session_health.status == "missing" %}
-        <span class="badge badge-warning">MISSING</span>
+        <span class="badge badge-warning">{{ session_health.status_display }}</span>
       {% else %}
-        <span class="badge badge-neutral">{{ session_health.status | upper }}</span>
+        <span class="badge badge-neutral">{{ session_health.status_display }}</span>
       {% endif %}
       {% if browser_running %}
-        <span class="badge badge-info">Browser Active</span>
+        <span class="badge badge-info">{{ t.status_browser_active }}</span>
       {% else %}
-        <span class="badge badge-neutral">Browser Idle (0 MB)</span>
+        <span class="badge badge-neutral">{{ t.status_browser_idle }}</span>
       {% endif %}
     </div>
-    <div class="stat-sub muted">{{ session_health.detail }}</div>
+    <div class="stat-sub muted">{{ session_health.detail_display }}</div>
   </article>
 
   <article class="stat-card">
-    <div class="stat-label">Next Scheduled Order</div>
+    <div class="stat-label">{{ t.status_next_order_label }}</div>
     {% if next_order %}
       <div class="stat-value mono">
-        {{ next_order.order_key }} ({{ next_order.symbol }})
+        <span class="ltr-isolate">{{ next_order.order_key }}</span> ({{ next_order.symbol }})
       </div>
       <div
         class="stat-sub"
         id="next-order-countdown"
         data-target-epoch-ms="{{ next_order_ms }}"
+        data-active-text="{{ t.countdown_active }}"
       >
-        {{ next_order.execute_at }}
+        <span class="ltr-isolate">{{ next_order.execute_at }}</span>
       </div>
     {% else %}
-      <div class="stat-value muted">None queued</div>
-      <div class="stat-sub muted">Add or enable an order below</div>
+      <div class="stat-value muted">{{ t.status_none_queued }}</div>
+      <div class="stat-sub muted">{{ t.status_add_or_enable }}</div>
     {% endif %}
   </article>
 
   <article class="stat-card {% if kill_switch %}stat-card-danger{% endif %}">
-    <div class="stat-label">Emergency Kill Switch</div>
+    <div class="stat-label">{{ t.status_kill_switch_label }}</div>
     <div class="stat-value">
       {% if kill_switch %}
-        <span class="badge badge-danger">ACTIVE — PAUSED</span>
+        <span class="badge badge-danger">{{ t.status_kill_active }}</span>
       {% else %}
-        <span class="badge badge-success">DISARMED</span>
+        <span class="badge badge-success">{{ t.status_kill_disarmed }}</span>
       {% endif %}
     </div>
     <form
@@ -94,14 +95,14 @@
         <button
           type="submit"
           class="btn btn-secondary"
-          data-confirm="Release the Kill Switch so enabled orders can execute?"
+          data-confirm="{{ t.status_kill_release_confirm }}"
         >
-          Release Kill Switch
+          {{ t.status_kill_release_btn }}
         </button>
       {% else %}
         <input type="hidden" name="action" value="activate">
         <button type="submit" class="btn btn-danger">
-          Activate Kill Switch
+          {{ t.status_kill_activate_btn }}
         </button>
       {% endif %}
     </form>

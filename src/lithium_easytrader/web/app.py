@@ -1,11 +1,9 @@
-"""FastAPI application factory, security middleware, and HTMX dashboard routes."""
-
-from __future__ import annotations
+"""FastAPI application factory, multi-tenant security middleware, and HTMX dashboard routes."""
 
 import logging
 import re
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -22,16 +20,29 @@ from ..auth import (
     LoginRateLimiter,
     create_csrf_token,
     create_session_token,
-    verify_credentials,
+    hash_password,
     verify_csrf_token,
     verify_session_token,
+    verify_user_password,
 )
 from ..browser import BrowserManager, save_storage_state_atomic
 from ..config import OrderInput, OrdersFile, Settings, load_selectors
-from ..ledger import Ledger
+from ..ledger import Ledger, UserRecord, UserRole
 from ..notifier import build_notifier
 from ..scheduler import OrderScheduler
 from ..timeutil import check_clock_sync, format_tehran, now_tehran, now_utc, to_epoch_ms
+from .i18n import (
+    SUPPORTED_LANGS,
+    LangCode,
+    format_text,
+    get_translations,
+    resolve_lang,
+    text_direction,
+    translate_http_detail,
+    translate_known_detail,
+    translate_order_status,
+    translate_session_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +51,9 @@ TEMPLATES_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
 
 SESSION_COOKIE_NAME = "le_session"
+LANG_COOKIE_NAME = "le_lang"
 SAFE_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
+ARTIFACT_OWNER_RE = re.compile(r"^u(\d+)__")
 
 
 class AppServices:
@@ -51,6 +64,12 @@ class AppServices:
         self.settings.ensure_directories()
         self.secret = self.settings.effective_session_secret()
         self.ledger = Ledger(self.settings.db_path)
+        bootstrap_user = self.ledger.bootstrap_env_admin(
+            self.settings.dashboard_username,
+            self.settings.dashboard_password_hash,
+            self.settings.dashboard_password,
+        )
+        self._migrate_legacy_storage_state(bootstrap_user)
         self.selectors = load_selectors(self.settings.selectors_file)
         self.browser = BrowserManager(
             self.settings.storage_state_path,
@@ -73,6 +92,25 @@ class AppServices:
         self.rate_limiter = LoginRateLimiter()
         self.start_scheduler = start_scheduler
 
+    def _migrate_legacy_storage_state(self, bootstrap_user: UserRecord | None) -> None:
+        if bootstrap_user is None:
+            return
+        legacy_path = self.settings.storage_state_path
+        target_path = self.settings.user_storage_state_path(bootstrap_user.id)
+        if not legacy_path.exists() or target_path.exists():
+            return
+        if any(self.settings.sessions_dir.glob("*.json")):
+            return
+        try:
+            save_storage_state_atomic(target_path, legacy_path.read_bytes())
+            logger.info(
+                "Migrated legacy storage_state.json to %s for admin user %s",
+                target_path,
+                bootstrap_user.username,
+            )
+        except Exception as exc:
+            logger.warning("Could not migrate legacy storage_state.json: %s", exc)
+
 
 def _client_key(request: Request, username: str = "") -> str:
     ip = (
@@ -86,12 +124,16 @@ def _is_htmx(request: Request) -> bool:
     return request.headers.get("hx-request", "").lower() == "true"
 
 
+def _request_lang(request: Request) -> LangCode:
+    return resolve_lang(request.cookies.get(LANG_COOKIE_NAME))
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     start_scheduler: bool = True,
 ) -> FastAPI:
-    """Create and configure the FastAPI dashboard application."""
+    """Create and configure the bilingual multi-tenant FastAPI dashboard application."""
     cfg = settings or Settings()
     services = AppServices(cfg, start_scheduler=start_scheduler)
 
@@ -132,14 +174,19 @@ def create_app(
         response.headers["Referrer-Policy"] = "same-origin"
         return response
 
-    def get_current_user(request: Request) -> str:
+    def get_current_user(request: Request) -> UserRecord:
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        user = verify_session_token(token, services.secret)
-        if not user:
+        username = verify_session_token(token, services.secret)
+        if not username:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        user = services.ledger.get_user_by_username(username)
+        if user is None or not user.enabled:
             raise HTTPException(status_code=401, detail="Authentication required")
         return user
 
-    async def require_csrf(request: Request, user: str = Depends(get_current_user)) -> str:
+    async def require_csrf(
+        request: Request, user: Annotated[UserRecord, Depends(get_current_user)]
+    ) -> UserRecord:
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         header_token = request.headers.get("x-csrf-token", "")
         if header_token and verify_csrf_token(header_token, session_token, services.secret):
@@ -150,43 +197,97 @@ def create_app(
             return user
         raise HTTPException(status_code=403, detail="Invalid or missing CSRF token")
 
+    def require_admin(user: Annotated[UserRecord, Depends(get_current_user)]) -> UserRecord:
+        if not user.is_admin:
+            raise HTTPException(status_code=403, detail="Admin privileges required")
+        return user
+
+    async def require_admin_csrf(
+        user: Annotated[UserRecord, Depends(require_csrf)],
+    ) -> UserRecord:
+        if not user.is_admin:
+            raise HTTPException(status_code=403, detail="Admin privileges required")
+        return user
+
+    CurrentUser = Annotated[UserRecord, Depends(get_current_user)]
+    CsrfUser = Annotated[UserRecord, Depends(require_csrf)]
+    AdminUser = Annotated[UserRecord, Depends(require_admin)]
+    AdminCsrfUser = Annotated[UserRecord, Depends(require_admin_csrf)]
+
     def dashboard_context(
         request: Request,
-        user: str,
+        user: UserRecord,
         *,
         flash: tuple[str, str] | None = None,
         probe_results: list[dict[str, Any]] | None = None,
+        admin_flash: tuple[str, str] | None = None,
+        account_flash: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
+        lang = _request_lang(request)
+        fresh_user = services.ledger.get_user_by_id(user.id) or user
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         csrf_token = create_csrf_token(session_token, services.secret)
-        orders = services.ledger.list_orders()
-        logs = services.ledger.list_audit_logs(limit=60)
+        orders = services.ledger.list_orders(user_id=fresh_user.id)
+        logs = services.ledger.list_audit_logs(user_id=fresh_user.id, limit=60)
         clock = check_clock_sync(services.settings.max_clock_drift_ms)
         now_t = now_tehran()
         now_u = now_utc()
-        session_health = services.ledger.get_session_health()
-        has_state = services.browser.has_storage_state()
+        state_path = services.settings.user_storage_state_path(fresh_user.id)
+        session_health = services.ledger.get_session_health(fresh_user.id)
+        has_state = services.browser.has_storage_state(state_path)
         if not has_state and session_health["status"] == "unknown":
             session_health["status"] = "missing"
             session_health["detail"] = "storage_state.json not uploaded yet"
+
+        session_health["status_display"] = translate_session_status(
+            lang, session_health["status"]
+        )
+        session_health["detail_display"] = translate_known_detail(
+            lang, session_health["detail"]
+        )
 
         next_order = next(
             (o for o in orders if o.enabled and o.status in ("PENDING", "PREWARMING", "PREWARMED")),
             None,
         )
 
+        users_list: list[UserRecord] = []
+        user_order_counts: dict[int, int] = {}
+        user_sessions: dict[int, bool] = {}
+        user_session_displays: dict[int, str] = {}
+        if fresh_user.is_admin:
+            users_list = services.ledger.list_users()
+            user_order_counts = services.ledger.get_user_order_counts()
+            for u in users_list:
+                has_u_state = services.browser.has_storage_state(
+                    services.settings.user_storage_state_path(u.id)
+                )
+                user_sessions[u.id] = has_u_state
+                effective_status = u.session_status if has_u_state else (
+                    "expired" if u.session_status == "expired" else "missing"
+                )
+                user_session_displays[u.id] = translate_session_status(lang, effective_status)
+
         return {
             "request": request,
-            "user": user,
+            "user": fresh_user,
             "csrf_token": csrf_token,
+            "lang": lang,
+            "dir": text_direction(lang),
+            "t": get_translations(lang),
+            "t_order_status": lambda status: translate_order_status(lang, status),
             "settings": services.settings,
             "orders": orders,
             "logs": logs,
             "clock": clock,
+            "clock_warning_display": (
+                translate_known_detail(lang, clock.warning) if clock.warning else ""
+            ),
+            "clock_source_display": translate_known_detail(lang, clock.source),
             "now_tehran_str": format_tehran(now_t),
             "now_utc_str": now_u.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "server_epoch_ms": to_epoch_ms(now_t),
-            "kill_switch": services.ledger.is_kill_switch_active(),
+            "kill_switch": fresh_user.kill_switch,
             "session_health": session_health,
             "has_storage_state": has_state,
             "browser_running": services.browser.is_running,
@@ -197,35 +298,97 @@ def create_app(
             ).isoformat(timespec="seconds"),
             "flash": flash,
             "probe_results": probe_results,
+            "admin_flash": admin_flash,
+            "account_flash": account_flash,
+            "users_list": users_list,
+            "user_order_counts": user_order_counts,
+            "user_sessions": user_sessions,
+            "user_session_displays": user_session_displays,
+            "telegram_bot_configured": bool(services.settings.telegram_bot_token.strip()),
         }
 
     @app.exception_handler(HTTPException)
     async def auth_redirect_handler(request: Request, exc: HTTPException) -> Response:
+        lang = _request_lang(request)
+        detail = translate_http_detail(lang, str(exc.detail))
         if exc.status_code == 401 and not _is_htmx(request):
             return RedirectResponse(url="/login", status_code=303)
         if _is_htmx(request):
             return HTMLResponse(
-                f'<div class="banner banner-error" role="alert">{exc.detail}</div>',
+                f'<div class="banner banner-error" role="alert">{detail}</div>',
                 status_code=exc.status_code,
             )
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        return JSONResponse({"detail": detail}, status_code=exc.status_code)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.post("/language")
+    async def set_language(
+        request: Request,
+        lang: str = Form(...),
+        csrf_token: str = Form(...),
+    ) -> Response:
+        req_lang = _request_lang(request)
+        session_token = request.cookies.get(SESSION_COOKIE_NAME)
+        authed_username = verify_session_token(session_token, services.secret)
+        authed_user = (
+            services.ledger.get_user_by_username(authed_username)
+            if authed_username
+            else None
+        )
+        is_authed = authed_user is not None and authed_user.enabled
+        csrf_valid = (
+            verify_csrf_token(csrf_token, session_token or "", services.secret)
+            if is_authed
+            else verify_csrf_token(csrf_token, "login", services.secret)
+        )
+        if not csrf_valid:
+            raise HTTPException(
+                status_code=403,
+                detail=format_text(req_lang, "err_csrf"),
+            )
+
+        cleaned = lang.strip().lower()
+        if cleaned not in SUPPORTED_LANGS:
+            raise HTTPException(
+                status_code=400,
+                detail=format_text(req_lang, "lang_invalid"),
+            )
+
+        redirect_to = "/" if is_authed else "/login"
+        resp = RedirectResponse(url=redirect_to, status_code=303)
+        resp.set_cookie(
+            key=LANG_COOKIE_NAME,
+            value=cleaned,
+            max_age=365 * 24 * 3600,
+            httponly=True,
+            samesite="lax",
+            secure=services.settings.session_cookie_secure,
+            path="/",
+        )
+        return resp
+
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request) -> Response:
+        lang = _request_lang(request)
         token = request.cookies.get(SESSION_COOKIE_NAME)
-        if verify_session_token(token, services.secret):
-            return RedirectResponse(url="/", status_code=303)
+        username = verify_session_token(token, services.secret)
+        if username:
+            existing = services.ledger.get_user_by_username(username)
+            if existing is not None and existing.enabled:
+                return RedirectResponse(url="/", status_code=303)
         login_csrf = create_csrf_token("login", services.secret)
         return templates.TemplateResponse(
             request,
             "login.html",
             {
                 "csrf_token": login_csrf,
-                "credentials_configured": services.settings.has_dashboard_credentials(),
+                "lang": lang,
+                "dir": text_direction(lang),
+                "t": get_translations(lang),
+                "credentials_configured": services.ledger.has_configured_users(),
                 "error": None,
             },
         )
@@ -237,18 +400,23 @@ def create_app(
         password: str = Form(...),
         csrf_token: str = Form(...),
     ) -> Response:
+        lang = _request_lang(request)
+        t = get_translations(lang)
         if not verify_csrf_token(csrf_token, "login", services.secret):
-            raise HTTPException(status_code=403, detail="Invalid login form token")
+            raise HTTPException(status_code=403, detail=t["err_login_csrf"])
 
-        if not services.settings.has_dashboard_credentials():
+        if not services.ledger.has_configured_users():
             login_csrf = create_csrf_token("login", services.secret)
             return templates.TemplateResponse(
                 request,
                 "login.html",
                 {
                     "csrf_token": login_csrf,
+                    "lang": lang,
+                    "dir": text_direction(lang),
+                    "t": t,
                     "credentials_configured": False,
-                    "error": "Dashboard password is not configured in .env.",
+                    "error": t["login_err_not_configured"],
                 },
                 status_code=503,
             )
@@ -261,20 +429,18 @@ def create_app(
                 "login.html",
                 {
                     "csrf_token": login_csrf,
+                    "lang": lang,
+                    "dir": text_direction(lang),
+                    "t": t,
                     "credentials_configured": True,
-                    "error": "Too many failed attempts. Try again in a few minutes.",
+                    "error": t["login_err_rate_limited"],
                 },
                 status_code=429,
             )
 
-        ok = verify_credentials(
-            username,
-            password,
-            services.settings.dashboard_username,
-            services.settings.dashboard_password_hash,
-            services.settings.dashboard_password,
-        )
-        if not ok:
+        db_user = services.ledger.get_user_by_username(username)
+        pass_ok = verify_user_password(password, db_user.password_hash if db_user else None)
+        if db_user is None or not pass_ok:
             services.rate_limiter.record_failure(rkey)
             login_csrf = create_csrf_token("login", services.secret)
             return templates.TemplateResponse(
@@ -282,14 +448,34 @@ def create_app(
                 "login.html",
                 {
                     "csrf_token": login_csrf,
+                    "lang": lang,
+                    "dir": text_direction(lang),
+                    "t": t,
                     "credentials_configured": True,
-                    "error": "Invalid username or password.",
+                    "error": t["login_err_invalid"],
                 },
                 status_code=401,
             )
 
+        if not db_user.enabled:
+            services.rate_limiter.record_failure(rkey)
+            login_csrf = create_csrf_token("login", services.secret)
+            return templates.TemplateResponse(
+                request,
+                "login.html",
+                {
+                    "csrf_token": login_csrf,
+                    "lang": lang,
+                    "dir": text_direction(lang),
+                    "t": t,
+                    "credentials_configured": True,
+                    "error": t["login_err_disabled"],
+                },
+                status_code=403,
+            )
+
         services.rate_limiter.reset(rkey)
-        session_cookie = create_session_token(username.strip(), services.secret)
+        session_cookie = create_session_token(db_user.username, services.secret)
         resp = RedirectResponse(url="/", status_code=303)
         resp.set_cookie(
             key=SESSION_COOKIE_NAME,
@@ -303,14 +489,14 @@ def create_app(
         return resp
 
     @app.post("/logout")
-    async def logout(user: str = Depends(require_csrf)) -> Response:
+    async def logout(user: CsrfUser) -> Response:
         _ = user
         resp = RedirectResponse(url="/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
         return resp
 
     @app.get("/", response_class=HTMLResponse)
-    async def index(request: Request, user: str = Depends(get_current_user)) -> Response:
+    async def index(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
             "dashboard.html",
@@ -318,7 +504,7 @@ def create_app(
         )
 
     @app.get("/partials/orders", response_class=HTMLResponse)
-    async def partial_orders(request: Request, user: str = Depends(get_current_user)) -> Response:
+    async def partial_orders(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
             "partials/orders_table.html",
@@ -326,7 +512,7 @@ def create_app(
         )
 
     @app.get("/partials/status", response_class=HTMLResponse)
-    async def partial_status(request: Request, user: str = Depends(get_current_user)) -> Response:
+    async def partial_status(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
             "partials/status_bar.html",
@@ -334,16 +520,32 @@ def create_app(
         )
 
     @app.get("/partials/logs", response_class=HTMLResponse)
-    async def partial_logs(request: Request, user: str = Depends(get_current_user)) -> Response:
+    async def partial_logs(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
             "partials/logs_table.html",
             dashboard_context(request, user),
         )
 
+    @app.get("/partials/users", response_class=HTMLResponse)
+    async def partial_users(request: Request, user: AdminUser) -> Response:
+        return templates.TemplateResponse(
+            request,
+            "partials/users_table.html",
+            dashboard_context(request, user),
+        )
+
+    @app.get("/partials/account", response_class=HTMLResponse)
+    async def partial_account(request: Request, user: CurrentUser) -> Response:
+        return templates.TemplateResponse(
+            request,
+            "partials/account_settings.html",
+            dashboard_context(request, user),
+        )
+
     def _orders_or_redirect(
         request: Request,
-        user: str,
+        user: UserRecord,
         *,
         flash: tuple[str, str] | None = None,
         status_code: int = 200,
@@ -357,14 +559,47 @@ def create_app(
             )
         return RedirectResponse(url="/", status_code=303)
 
+    def _users_or_redirect(
+        request: Request,
+        user: UserRecord,
+        *,
+        admin_flash: tuple[str, str] | None = None,
+        status_code: int = 200,
+    ) -> Response:
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/users_table.html",
+                dashboard_context(request, user, admin_flash=admin_flash),
+                status_code=status_code,
+            )
+        return RedirectResponse(url="/", status_code=303)
+
+    def _account_or_redirect(
+        request: Request,
+        user: UserRecord,
+        *,
+        account_flash: tuple[str, str] | None = None,
+        status_code: int = 200,
+    ) -> Response:
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/account_settings.html",
+                dashboard_context(request, user, account_flash=account_flash),
+                status_code=status_code,
+            )
+        return RedirectResponse(url="/", status_code=303)
+
     @app.post("/kill-switch")
     async def toggle_kill_switch(
         request: Request,
+        user: CsrfUser,
         action: str = Form(...),
-        user: str = Depends(require_csrf),
     ) -> Response:
+        lang = _request_lang(request)
         active = action == "activate"
-        services.ledger.set_kill_switch(active)
+        services.ledger.set_kill_switch(user.id, active)
         services.scheduler.notify_changed()
         if _is_htmx(request):
             return templates.TemplateResponse(
@@ -375,9 +610,10 @@ def create_app(
                     user,
                     flash=(
                         "warning" if active else "success",
-                        "Kill switch ACTIVATED — all live/pending execution paused."
-                        if active
-                        else "Kill switch released.",
+                        format_text(
+                            lang,
+                            "flash_kill_activated" if active else "flash_kill_released",
+                        ),
                     ),
                 ),
             )
@@ -386,6 +622,7 @@ def create_app(
     @app.post("/orders")
     async def create_order(
         request: Request,
+        user: CsrfUser,
         order_id: str = Form(...),
         symbol: str = Form(...),
         side: str = Form(...),
@@ -396,8 +633,8 @@ def create_app(
         dry_run: str | None = Form(None),
         enabled: str | None = Form(None),
         notes: str = Form(""),
-        user: str = Depends(require_csrf),
     ) -> Response:
+        lang = _request_lang(request)
         try:
             parsed_cap = int(max_total_value) if max_total_value.strip() else None
             order_in = OrderInput(
@@ -413,6 +650,7 @@ def create_app(
                 notes=notes,
             )
             outcome = services.ledger.create_or_update_order(
+                user.id,
                 order_in,
                 default_max_order_value=services.settings.default_max_order_value,
             )
@@ -420,7 +658,7 @@ def create_app(
             return _orders_or_redirect(
                 request,
                 user,
-                flash=("error", f"Order validation error: {exc}"),
+                flash=("error", format_text(lang, "flash_order_validation", exc=exc)),
                 status_code=422,
             )
 
@@ -430,59 +668,81 @@ def create_app(
                 user,
                 flash=(
                     "error",
-                    f"Order {order_in.order_id!r} is locked in a completed/active state; "
-                    "use a new order_id instead.",
+                    format_text(lang, "flash_order_locked", order_id=order_in.order_id),
                 ),
                 status_code=409,
             )
 
         services.ledger.add_audit_log(
             f"order_{outcome}_via_ui",
+            user_id=user.id,
             order_key=order_in.order_id,
             details={"dry_run": order_in.dry_run, "enabled": order_in.enabled},
         )
-        services.scheduler.notify_changed()
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_in.order_id)
+        outcome_label = format_text(
+            lang, "outcome_inserted" if outcome == "inserted" else "outcome_updated"
+        )
         return _orders_or_redirect(
             request,
             user,
-            flash=("success", f"Order {order_in.order_id!r} {outcome}."),
+            flash=(
+                "success",
+                format_text(
+                    lang,
+                    "flash_order_outcome",
+                    order_id=order_in.order_id,
+                    outcome=outcome_label,
+                ),
+            ),
         )
 
     @app.post("/orders/import")
     async def import_orders_upload(
         request: Request,
         orders_file: Annotated[UploadFile, File(...)],
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
+        lang = _request_lang(request)
         raw = await orders_file.read()
         if len(raw) > 1024 * 1024:
             return _orders_or_redirect(
-                request, user, flash=("error", "YAML file exceeds 1 MB limit"), status_code=400
+                request,
+                user,
+                flash=("error", format_text(lang, "flash_yaml_too_large")),
+                status_code=400,
             )
         try:
             data = yaml.safe_load(raw.decode("utf-8"))
             parsed = OrdersFile.model_validate(data or {"orders": []})
             summary = services.ledger.import_orders(
+                user.id,
                 parsed.orders,
                 default_max_order_value=services.settings.default_max_order_value,
             )
         except Exception as exc:
             return _orders_or_redirect(
-                request, user, flash=("error", f"Import failed: {exc}"), status_code=400
+                request,
+                user,
+                flash=("error", format_text(lang, "flash_import_failed", exc=exc)),
+                status_code=400,
             )
 
+        for key in (*summary.inserted, *summary.updated):
+            services.scheduler.notify_changed(user_id=user.id, order_key=key)
         services.scheduler.notify_changed()
-        msg = (
-            f"Imported: {len(summary.inserted)} inserted, "
-            f"{len(summary.updated)} updated, "
-            f"{len(summary.skipped_locked)} skipped (locked)."
+        msg = format_text(
+            lang,
+            "flash_import_ok",
+            inserted=len(summary.inserted),
+            updated=len(summary.updated),
+            skipped=len(summary.skipped_locked),
         )
         return _orders_or_redirect(request, user, flash=("success", msg))
 
     @app.get("/orders/export")
-    async def export_orders(user: str = Depends(get_current_user)) -> Response:
-        _ = user
-        orders = services.ledger.list_orders()
+    async def export_orders(user: CurrentUser) -> Response:
+        orders = services.ledger.list_orders(user_id=user.id)
         payload = {
             "orders": [
                 {
@@ -504,62 +764,67 @@ def create_app(
         return Response(
             content=body,
             media_type="application/x-yaml",
-            headers={"Content-Disposition": 'attachment; filename="orders-export.yaml"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="orders-{user.username}.yaml"'
+            },
         )
 
     @app.post("/orders/{order_key}/toggle-enabled")
     async def toggle_enabled(
         request: Request,
         order_key: str,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
-        services.ledger.toggle_order_enabled(order_key)
-        services.scheduler.notify_changed()
+        services.ledger.toggle_order_enabled(user.id, order_key)
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_key)
         return _orders_or_redirect(request, user)
 
     @app.post("/orders/{order_key}/toggle-dry-run")
     async def toggle_dry_run(
         request: Request,
         order_key: str,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
-        services.ledger.toggle_order_dry_run(order_key)
-        services.scheduler.notify_changed()
+        services.ledger.toggle_order_dry_run(user.id, order_key)
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_key)
         return _orders_or_redirect(request, user)
 
     @app.post("/orders/{order_key}/cancel")
     async def cancel_order(
         request: Request,
         order_key: str,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
-        services.ledger.cancel_order(order_key, reason=f"Cancelled via dashboard by {user}")
-        services.scheduler.notify_changed()
+        services.ledger.cancel_order(
+            user.id, order_key, reason=f"Cancelled via dashboard by {user.username}"
+        )
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_key)
         return _orders_or_redirect(request, user)
 
     @app.post("/orders/{order_key}/reset")
     async def reset_order(
         request: Request,
         order_key: str,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
-        services.ledger.reset_failed_or_cancelled(order_key)
-        services.scheduler.notify_changed()
+        services.ledger.reset_failed_or_cancelled(user.id, order_key)
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_key)
         return _orders_or_redirect(request, user)
 
     @app.post("/orders/{order_key}/delete")
     async def delete_order(
         request: Request,
         order_key: str,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
-        ok = services.ledger.delete_order(order_key)
-        services.scheduler.notify_changed()
+        lang = _request_lang(request)
+        ok = services.ledger.delete_order(user.id, order_key)
+        services.scheduler.notify_changed(user_id=user.id, order_key=order_key)
         if not ok:
             return _orders_or_redirect(
                 request,
                 user,
-                flash=("error", f"Cannot delete locked order {order_key!r}."),
+                flash=("error", format_text(lang, "flash_delete_locked", order_key=order_key)),
                 status_code=409,
             )
         return _orders_or_redirect(request, user)
@@ -568,24 +833,32 @@ def create_app(
     async def upload_storage_state(
         request: Request,
         state_file: Annotated[UploadFile, File(...)],
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
+        lang = _request_lang(request)
         raw = await state_file.read()
+        state_path = services.settings.user_storage_state_path(user.id)
         try:
-            parsed = save_storage_state_atomic(services.settings.storage_state_path, raw)
-            await services.browser.reset_session()
+            parsed = save_storage_state_atomic(state_path, raw)
+            await services.browser.reset_session(state_path)
+            services.scheduler.invalidate_user_session_cache(user.id)
             services.ledger.set_session_health(
+                user.id,
                 "unknown",
                 f"Uploaded storage_state.json ({len(parsed['cookies'])} cookies); click Verify.",
             )
             services.ledger.add_audit_log(
                 "storage_state_uploaded",
-                details={"cookies": len(parsed["cookies"]), "by": user},
+                user_id=user.id,
+                details={"cookies": len(parsed["cookies"]), "by": user.username},
             )
-            flash = ("success", f"Uploaded storage_state.json ({len(parsed['cookies'])} cookies).")
+            flash = (
+                "success",
+                format_text(lang, "flash_state_uploaded", cookies=len(parsed["cookies"])),
+            )
             code = 200
         except Exception as exc:
-            flash = ("error", f"Invalid storage_state.json: {exc}")
+            flash = ("error", format_text(lang, "flash_state_invalid", exc=exc))
             code = 400
 
         if _is_htmx(request):
@@ -600,17 +873,23 @@ def create_app(
     @app.post("/session/check")
     async def check_session_route(
         request: Request,
-        user: str = Depends(require_csrf),
+        user: CsrfUser,
     ) -> Response:
+        lang = _request_lang(request)
         try:
-            res = await services.scheduler.check_session_now()
+            res = await services.scheduler.check_session_now(user.id)
             flash = (
                 "success" if res.authenticated else "warning",
-                f"Session {res.status}: {res.detail}",
+                format_text(
+                    lang,
+                    "flash_session_result",
+                    status=translate_session_status(lang, res.status),
+                    detail=translate_known_detail(lang, res.detail),
+                ),
             )
         except Exception as exc:
-            services.ledger.set_session_health("expired", str(exc))
-            flash = ("error", f"Session check failed: {exc}")
+            services.ledger.set_session_health(user.id, "expired", str(exc))
+            flash = ("error", format_text(lang, "flash_session_failed", exc=exc))
 
         if _is_htmx(request):
             return templates.TemplateResponse(
@@ -623,15 +902,19 @@ def create_app(
     @app.post("/diagnostics/selectors")
     async def verify_selectors_route(
         request: Request,
+        user: CsrfUser,
         symbol: str = Form(""),
-        user: str = Depends(require_csrf),
     ) -> Response:
-        if not services.browser.has_storage_state():
+        lang = _request_lang(request)
+        state_path = services.settings.user_storage_state_path(user.id)
+        if not services.browser.has_storage_state(state_path):
             probes = [{"group": "error", "matched_selector": None, "count": 0}]
-            flash = ("warning", "Upload storage_state.json before verifying EasyTrader selectors.")
+            flash = ("warning", format_text(lang, "flash_sel_need_state"))
         else:
             try:
-                async with services.browser.page_lease(close_immediately=True) as page:
+                async with services.browser.page_lease(
+                    storage_state_path=state_path, close_immediately=True
+                ) as page:
                     raw_probes = await services.adapter.inspect_selectors(
                         page, symbol=symbol.strip() or None
                     )
@@ -643,10 +926,10 @@ def create_app(
                     }
                     for p in raw_probes
                 ]
-                flash = ("success", "Selector verification complete (read-only).")
+                flash = ("success", format_text(lang, "flash_sel_done"))
             except Exception as exc:
                 probes = [{"group": "error", "matched_selector": str(exc), "count": 0}]
-                flash = ("error", f"Selector check failed: {exc}")
+                flash = ("error", format_text(lang, "flash_sel_failed", exc=exc))
 
         if _is_htmx(request):
             return templates.TemplateResponse(
@@ -657,14 +940,353 @@ def create_app(
         return RedirectResponse(url="/", status_code=303)
 
     @app.get("/artifacts/{filename}")
-    async def get_artifact(filename: str, user: str = Depends(get_current_user)) -> Response:
-        _ = user
+    async def get_artifact(filename: str, user: CurrentUser) -> Response:
         if not SAFE_ARTIFACT_RE.match(filename):
             raise HTTPException(status_code=400, detail="Invalid artifact filename")
+
+        owner_match = ARTIFACT_OWNER_RE.match(filename)
+        if owner_match:
+            owner_id = int(owner_match.group(1))
+            if owner_id != user.id:
+                raise HTTPException(status_code=403, detail="Artifact belongs to another user")
+        elif not services.ledger.user_owns_artifact(user.id, filename) and not user.is_admin:
+            raise HTTPException(status_code=403, detail="Artifact access denied")
+
         base_dir = services.settings.artifacts_dir.resolve()
         target = (base_dir / filename).resolve()
         if target.parent != base_dir or not target.is_file():
             raise HTTPException(status_code=404, detail="Artifact not found")
         return FileResponse(target, media_type="image/png")
+
+    # ------------------------------------------------------------------
+    # Self-Service Account Settings
+    # ------------------------------------------------------------------
+
+    @app.post("/account/telegram")
+    async def update_own_telegram(
+        request: Request,
+        user: CsrfUser,
+        telegram_chat_id: str = Form(""),
+    ) -> Response:
+        lang = _request_lang(request)
+        try:
+            updated = services.ledger.update_user_telegram(user.id, telegram_chat_id)
+            services.ledger.add_audit_log(
+                "account_telegram_updated",
+                user_id=user.id,
+                details={"configured": bool(updated and updated.telegram_chat_id)},
+            )
+            flash = (
+                "success",
+                format_text(
+                    lang,
+                    "flash_tg_saved"
+                    if (updated and updated.telegram_chat_id)
+                    else "flash_tg_cleared",
+                ),
+            )
+            return _account_or_redirect(request, updated or user, account_flash=flash)
+        except ValueError as exc:
+            return _account_or_redirect(
+                request, user, account_flash=("error", str(exc)), status_code=422
+            )
+
+    @app.post("/account/password")
+    async def change_own_password(
+        request: Request,
+        user: CsrfUser,
+        current_password: str = Form(...),
+        new_password: str = Form(...),
+        confirm_password: str = Form(...),
+    ) -> Response:
+        lang = _request_lang(request)
+        if not verify_user_password(current_password, user.password_hash):
+            return _account_or_redirect(
+                request,
+                user,
+                account_flash=("error", format_text(lang, "flash_cur_pw_wrong")),
+                status_code=400,
+            )
+        if new_password != confirm_password:
+            return _account_or_redirect(
+                request,
+                user,
+                account_flash=("error", format_text(lang, "flash_pw_mismatch")),
+                status_code=422,
+            )
+        try:
+            new_hash = hash_password(new_password)
+        except ValueError as exc:
+            return _account_or_redirect(
+                request, user, account_flash=("error", str(exc)), status_code=422
+            )
+
+        updated = services.ledger.update_user_password(user.id, new_hash)
+        services.ledger.add_audit_log("account_password_changed", user_id=user.id)
+        return _account_or_redirect(
+            request,
+            updated or user,
+            account_flash=("success", format_text(lang, "flash_pw_updated")),
+        )
+
+    # ------------------------------------------------------------------
+    # Admin User Management
+    # ------------------------------------------------------------------
+
+    @app.post("/admin/users")
+    async def admin_create_user(
+        request: Request,
+        user: AdminCsrfUser,
+        username: str = Form(...),
+        password: str = Form(...),
+        role: str = Form("user"),
+        telegram_chat_id: str = Form(""),
+    ) -> Response:
+        lang = _request_lang(request)
+        if role not in ("admin", "user"):
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_role_invalid")),
+                status_code=422,
+            )
+        chosen_role: UserRole = "admin" if role == "admin" else "user"
+        try:
+            pw_hash = hash_password(password)
+            created = services.ledger.create_user(
+                username,
+                pw_hash,
+                role=chosen_role,
+                telegram_chat_id=telegram_chat_id,
+            )
+        except ValueError as exc:
+            code = 409 if "already exists" in str(exc) else 422
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", str(exc)),
+                status_code=code,
+            )
+
+        services.ledger.add_audit_log(
+            "admin_user_created",
+            user_id=user.id,
+            details={"created_user": created.username, "role": created.role},
+        )
+        return _users_or_redirect(
+            request,
+            user,
+            admin_flash=(
+                "success",
+                format_text(
+                    lang,
+                    "flash_user_created",
+                    username=created.username,
+                    role=created.role,
+                ),
+            ),
+        )
+
+    @app.post("/admin/users/{target_user_id}/toggle-enabled")
+    async def admin_toggle_user_enabled(
+        request: Request,
+        target_user_id: int,
+        user: AdminCsrfUser,
+    ) -> Response:
+        lang = _request_lang(request)
+        target = services.ledger.get_user_by_id(target_user_id)
+        if target is None:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_user_not_found")),
+                status_code=404,
+            )
+        if target.id == user.id:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_self_disable")),
+                status_code=400,
+            )
+        new_enabled = not target.enabled
+        if not new_enabled and target.is_admin and services.ledger.count_enabled_admins() <= 1:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_last_admin_disable")),
+                status_code=409,
+            )
+        services.ledger.set_user_enabled(target.id, new_enabled)
+        services.ledger.add_audit_log(
+            "admin_user_toggled_enabled",
+            user_id=user.id,
+            details={"target_user": target.username, "enabled": new_enabled},
+        )
+        services.scheduler.notify_changed()
+        return _users_or_redirect(
+            request,
+            user,
+            admin_flash=(
+                "success",
+                format_text(
+                    lang,
+                    "flash_user_toggled_enabled"
+                    if new_enabled
+                    else "flash_user_toggled_disabled",
+                    username=target.username,
+                ),
+            ),
+        )
+
+    @app.post("/admin/users/{target_user_id}/toggle-role")
+    async def admin_toggle_user_role(
+        request: Request,
+        target_user_id: int,
+        user: AdminCsrfUser,
+    ) -> Response:
+        lang = _request_lang(request)
+        target = services.ledger.get_user_by_id(target_user_id)
+        if target is None:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_user_not_found")),
+                status_code=404,
+            )
+        if target.id == user.id:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_self_role")),
+                status_code=400,
+            )
+        new_role: UserRole = "user" if target.is_admin else "admin"
+        if (
+            target.is_admin
+            and target.enabled
+            and services.ledger.count_enabled_admins() <= 1
+        ):
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_last_admin_role")),
+                status_code=409,
+            )
+        services.ledger.set_user_role(target.id, new_role)
+        services.ledger.add_audit_log(
+            "admin_user_role_changed",
+            user_id=user.id,
+            details={"target_user": target.username, "role": new_role},
+        )
+        return _users_or_redirect(
+            request,
+            user,
+            admin_flash=(
+                "success",
+                format_text(
+                    lang, "flash_role_changed", username=target.username, role=new_role
+                ),
+            ),
+        )
+
+    @app.post("/admin/users/{target_user_id}/reset-password")
+    async def admin_reset_user_password(
+        request: Request,
+        target_user_id: int,
+        user: AdminCsrfUser,
+        new_password: str = Form(...),
+    ) -> Response:
+        lang = _request_lang(request)
+        target = services.ledger.get_user_by_id(target_user_id)
+        if target is None:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_user_not_found")),
+                status_code=404,
+            )
+        try:
+            pw_hash = hash_password(new_password)
+        except ValueError as exc:
+            return _users_or_redirect(
+                request, user, admin_flash=("error", str(exc)), status_code=422
+            )
+        services.ledger.update_user_password(target.id, pw_hash)
+        services.ledger.add_audit_log(
+            "admin_password_reset",
+            user_id=user.id,
+            details={"target_user": target.username},
+        )
+        return _users_or_redirect(
+            request,
+            user,
+            admin_flash=(
+                "success",
+                format_text(lang, "flash_pw_reset", username=target.username),
+            ),
+        )
+
+    @app.post("/admin/users/{target_user_id}/delete")
+    async def admin_delete_user(
+        request: Request,
+        target_user_id: int,
+        user: AdminCsrfUser,
+    ) -> Response:
+        lang = _request_lang(request)
+        target = services.ledger.get_user_by_id(target_user_id)
+        if target is None:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_user_not_found")),
+                status_code=404,
+            )
+        if target.id == user.id:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_self_delete")),
+                status_code=400,
+            )
+        if target.is_admin and target.enabled and services.ledger.count_enabled_admins() <= 1:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=("error", format_text(lang, "flash_last_admin_delete")),
+                status_code=409,
+            )
+        deleted = services.ledger.delete_user(target.id)
+        if not deleted:
+            return _users_or_redirect(
+                request,
+                user,
+                admin_flash=(
+                    "error",
+                    format_text(
+                        lang, "flash_user_delete_locked", username=target.username
+                    ),
+                ),
+                status_code=409,
+            )
+
+        state_path = services.settings.user_storage_state_path(target.id)
+        await services.browser.reset_session(state_path)
+        with suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        services.ledger.add_audit_log(
+            "admin_user_deleted",
+            user_id=user.id,
+            details={"deleted_user": target.username},
+        )
+        services.scheduler.notify_changed()
+        return _users_or_redirect(
+            request,
+            user,
+            admin_flash=(
+                "success",
+                format_text(lang, "flash_user_deleted", username=target.username),
+            ),
+        )
 
     return app

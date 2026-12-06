@@ -1,30 +1,30 @@
 {% if not logs %}
-<p class="muted">No audit events recorded yet.</p>
+<p class="muted">{{ t.logs_empty }}</p>
 {% else %}
-<div tabindex="0" role="region" aria-label="Audit logs" class="table-wrapper logs-wrapper">
+<div tabindex="0" role="region" aria-label="{{ t.logs_region_label }}" class="table-wrapper logs-wrapper">
   <table class="logs-table">
-    <caption class="visually-hidden">Recent system and order audit log entries</caption>
+    <caption class="visually-hidden">{{ t.logs_caption }}</caption>
     <thead>
       <tr>
-        <th scope="col">Time</th>
-        <th scope="col">Level</th>
-        <th scope="col">Order</th>
-        <th scope="col">Event</th>
-        <th scope="col">Details</th>
+        <th scope="col">{{ t.col_time }}</th>
+        <th scope="col">{{ t.col_level }}</th>
+        <th scope="col">{{ t.col_order }}</th>
+        <th scope="col">{{ t.col_event }}</th>
+        <th scope="col">{{ t.col_details }}</th>
       </tr>
     </thead>
     <tbody>
       {% for entry in logs %}
       <tr>
-        <th scope="row" class="mono">{{ entry.created_at }}</th>
+        <th scope="row" class="mono"><span class="ltr-isolate">{{ entry.created_at }}</span></th>
         <td>
           <span class="badge {% if entry.level == 'ERROR' %}badge-danger{% elif entry.level == 'WARNING' %}badge-warning{% else %}badge-neutral{% endif %}">
             {{ entry.level }}
           </span>
         </td>
-        <td class="mono">{{ entry.order_key or "-" }}</td>
-        <td class="mono">{{ entry.event }}</td>
-        <td class="mono">{{ entry.details_json or "" }}</td>
+        <td class="mono"><span class="ltr-isolate">{{ entry.order_key or "-" }}</span></td>
+        <td class="mono"><span class="ltr-isolate">{{ entry.event }}</span></td>
+        <td class="mono"><span class="ltr-isolate">{{ entry.details_json or "" }}</span></td>
       </tr>
       {% endfor %}
     </tbody>

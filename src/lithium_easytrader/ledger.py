@@ -1,8 +1,9 @@
-"""SQLite execution ledger, idempotent state transitions, and audit logging."""
+"""SQLite execution ledger, multi-tenant user store, idempotent state, and audit logging."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -11,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from .auth import hash_password, normalize_username
 from .config import OrderInput, OrderSide
 from .timeutil import now_tehran, parse_execute_at, to_epoch_ms
 
@@ -25,10 +27,47 @@ OrderStatus = Literal[
     "UNKNOWN",
     "CANCELLED",
 ]
+UserRole = Literal["admin", "user"]
 
 EDITABLE_STATUSES = {"PENDING", "FAILED", "CANCELLED"}
 ACTIVE_SCHEDULE_STATUSES = {"PENDING", "PREWARMING", "PREWARMED"}
 LOCKED_STATUSES = {"SUBMITTING", "SUBMITTED", "DRY_RUN_DONE", "UNKNOWN"}
+TELEGRAM_CHAT_ID_RE = re.compile(r"^(?:-?\d{3,32}|@[A-Za-z0-9_]{5,32})$")
+
+
+def normalize_telegram_chat_id(value: str) -> str:
+    """Validate and normalize an optional Telegram chat ID or @username."""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if not TELEGRAM_CHAT_ID_RE.match(cleaned):
+        raise ValueError(
+            "Telegram chat ID must be empty, a numeric ID (e.g. 123456789 or -100...), "
+            "or a @channel_name"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class UserRecord:
+    """Persisted multi-tenant user row from SQLite."""
+
+    id: int
+    username: str
+    password_hash: str
+    role: UserRole
+    enabled: bool
+    kill_switch: bool
+    session_status: str
+    session_checked_at: str
+    session_detail: str
+    telegram_chat_id: str
+    created_at: str
+    updated_at: str
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +75,8 @@ class OrderRecord:
     """Persisted order row from SQLite."""
 
     id: int
+    user_id: int
+    username: str
     order_key: str
     symbol: str
     side: OrderSide
@@ -73,6 +114,7 @@ class AuditLogRecord:
     """Audit event entry stored in SQLite."""
 
     id: int
+    user_id: int | None
     created_at: str
     level: str
     order_key: str | None
@@ -90,7 +132,7 @@ class ImportSummary:
 
 
 class Ledger:
-    """Thread-safe SQLite ledger enforcing financial idempotency."""
+    """Thread-safe SQLite ledger enforcing multi-tenant isolation and financial idempotency."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -113,50 +155,38 @@ class Ledger:
         finally:
             conn.close()
 
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        return row is not None
+
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+        return {str(r["name"]) for r in rows}
+
     def _init_schema(self) -> None:
+        now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS orders (
+                CREATE TABLE IF NOT EXISTS users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    order_key TEXT UNIQUE NOT NULL,
-                    symbol TEXT NOT NULL,
-                    side TEXT NOT NULL CHECK(side IN ('buy', 'sell')),
-                    quantity INTEGER NOT NULL CHECK(quantity > 0),
-                    price INTEGER NOT NULL CHECK(price > 0),
-                    max_total_value INTEGER NOT NULL CHECK(max_total_value > 0),
-                    execute_at TEXT NOT NULL,
-                    execute_at_ms INTEGER NOT NULL,
+                    username TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL DEFAULT '',
+                    role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('admin', 'user')),
                     enabled INTEGER NOT NULL DEFAULT 1,
-                    dry_run INTEGER NOT NULL DEFAULT 1,
-                    status TEXT NOT NULL DEFAULT 'PENDING',
-                    notes TEXT NOT NULL DEFAULT '',
-                    scheduled_trigger_at TEXT,
-                    actual_trigger_at TEXT,
-                    completed_at TEXT,
-                    trigger_drift_ms REAL,
-                    exec_duration_ms REAL,
-                    last_error TEXT,
-                    prewarm_screenshot TEXT,
-                    result_screenshot TEXT,
+                    kill_switch INTEGER NOT NULL DEFAULT 0,
+                    session_status TEXT NOT NULL DEFAULT 'unknown',
+                    session_checked_at TEXT NOT NULL DEFAULT '',
+                    session_detail TEXT NOT NULL DEFAULT 'Not checked yet',
+                    telegram_chat_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_orders_status_exec
-                    ON orders(status, execute_at_ms);
-
-                CREATE TABLE IF NOT EXISTS audit_logs (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT NOT NULL,
-                    level TEXT NOT NULL,
-                    order_key TEXT,
-                    event TEXT NOT NULL,
-                    details_json TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_audit_logs_created
-                    ON audit_logs(id DESC);
 
                 CREATE TABLE IF NOT EXISTS app_state (
                     key TEXT PRIMARY KEY,
@@ -165,30 +195,221 @@ class Ledger:
                 );
                 """
             )
-            now_iso = now_tehran().isoformat()
-            conn.execute(
+
+            legacy_user_id: int | None = None
+            if self._table_exists(conn, "orders") and "user_id" not in self._table_columns(
+                conn, "orders"
+            ):
+                legacy_user_id = self._ensure_legacy_migration_user(conn, now_iso)
+                self._migrate_legacy_orders_table(conn, legacy_user_id)
+            else:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS orders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        order_key TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        side TEXT NOT NULL CHECK(side IN ('buy', 'sell')),
+                        quantity INTEGER NOT NULL CHECK(quantity > 0),
+                        price INTEGER NOT NULL CHECK(price > 0),
+                        max_total_value INTEGER NOT NULL CHECK(max_total_value > 0),
+                        execute_at TEXT NOT NULL,
+                        execute_at_ms INTEGER NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        dry_run INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        notes TEXT NOT NULL DEFAULT '',
+                        scheduled_trigger_at TEXT,
+                        actual_trigger_at TEXT,
+                        completed_at TEXT,
+                        trigger_drift_ms REAL,
+                        exec_duration_ms REAL,
+                        last_error TEXT,
+                        prewarm_screenshot TEXT,
+                        result_screenshot TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        UNIQUE(user_id, order_key)
+                    );
+
+                    CREATE INDEX IF NOT EXISTS idx_orders_status_exec
+                        ON orders(status, execute_at_ms);
+
+                    CREATE INDEX IF NOT EXISTS idx_orders_user_exec
+                        ON orders(user_id, execute_at_ms, id);
+                    """
+                )
+
+            if self._table_exists(conn, "audit_logs"):
+                if "user_id" not in self._table_columns(conn, "audit_logs"):
+                    conn.execute(
+                        "ALTER TABLE audit_logs ADD COLUMN user_id INTEGER "
+                        "REFERENCES users(id) ON DELETE SET NULL"
+                    )
+                    if legacy_user_id is None:
+                        row = conn.execute(
+                            "SELECT id FROM users ORDER BY id ASC LIMIT 1"
+                        ).fetchone()
+                        legacy_user_id = int(row["id"]) if row else None
+                    if legacy_user_id is not None:
+                        conn.execute(
+                            "UPDATE audit_logs SET user_id = ? WHERE user_id IS NULL",
+                            (legacy_user_id,),
+                        )
+            else:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                        created_at TEXT NOT NULL,
+                        level TEXT NOT NULL,
+                        order_key TEXT,
+                        event TEXT NOT NULL,
+                        details_json TEXT
+                    );
+                    """
+                )
+
+            conn.executescript(
                 """
-                INSERT OR IGNORE INTO app_state(key, value, updated_at)
-                VALUES ('kill_switch', '0', ?),
-                       ('session_status', 'unknown', ?),
-                       ('session_checked_at', '', ?),
-                       ('session_detail', 'Not checked yet', ?)
-                """,
-                (now_iso, now_iso, now_iso, now_iso),
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+                    ON audit_logs(id DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
+                    ON audit_logs(user_id, id DESC);
+                """
             )
+
+    def _ensure_legacy_migration_user(self, conn: sqlite3.Connection, now_iso: str) -> int:
+        existing = conn.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()
+        if existing:
+            return int(existing["id"])
+
+        state_rows = conn.execute("SELECT key, value FROM app_state").fetchall()
+        state = {str(r["key"]): str(r["value"]) for r in state_rows}
+        kill_val = 1 if state.get("kill_switch") == "1" else 0
+        sess_status = state.get("session_status", "unknown")
+        sess_checked = state.get("session_checked_at", "")
+        sess_detail = state.get("session_detail", "Not checked yet")
+
+        cur = conn.execute(
+            """
+            INSERT INTO users (
+                username, password_hash, role, enabled, kill_switch,
+                session_status, session_checked_at, session_detail,
+                telegram_chat_id, created_at, updated_at
+            ) VALUES ('admin', '', 'admin', 1, ?, ?, ?, ?, '', ?, ?)
+            """,
+            (kill_val, sess_status, sess_checked, sess_detail, now_iso, now_iso),
+        )
+        uid = int(cur.lastrowid)
+        conn.execute(
+            """
+            INSERT INTO app_state(key, value, updated_at)
+            VALUES ('legacy_placeholder_user_id', ?, ?)
+            ON CONFLICT(key) DO UPDATE
+                SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (str(uid), now_iso),
+        )
+        return uid
+
+    @staticmethod
+    def _migrate_legacy_orders_table(conn: sqlite3.Connection, legacy_user_id: int) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE orders_v2 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                order_key TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL CHECK(side IN ('buy', 'sell')),
+                quantity INTEGER NOT NULL CHECK(quantity > 0),
+                price INTEGER NOT NULL CHECK(price > 0),
+                max_total_value INTEGER NOT NULL CHECK(max_total_value > 0),
+                execute_at TEXT NOT NULL,
+                execute_at_ms INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                dry_run INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                notes TEXT NOT NULL DEFAULT '',
+                scheduled_trigger_at TEXT,
+                actual_trigger_at TEXT,
+                completed_at TEXT,
+                trigger_drift_ms REAL,
+                exec_duration_ms REAL,
+                last_error TEXT,
+                prewarm_screenshot TEXT,
+                result_screenshot TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(user_id, order_key)
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO orders_v2 (
+                id, user_id, order_key, symbol, side, quantity, price, max_total_value,
+                execute_at, execute_at_ms, enabled, dry_run, status, notes,
+                scheduled_trigger_at, actual_trigger_at, completed_at,
+                trigger_drift_ms, exec_duration_ms, last_error,
+                prewarm_screenshot, result_screenshot, created_at, updated_at
+            )
+            SELECT
+                id, ?, order_key, symbol, side, quantity, price, max_total_value,
+                execute_at, execute_at_ms, enabled, dry_run, status, notes,
+                scheduled_trigger_at, actual_trigger_at, completed_at,
+                trigger_drift_ms, exec_duration_ms, last_error,
+                prewarm_screenshot, result_screenshot, created_at, updated_at
+            FROM orders
+            """,
+            (legacy_user_id,),
+        )
+        conn.executescript(
+            """
+            DROP TABLE orders;
+            ALTER TABLE orders_v2 RENAME TO orders;
+            CREATE INDEX IF NOT EXISTS idx_orders_status_exec
+                ON orders(status, execute_at_ms);
+            CREATE INDEX IF NOT EXISTS idx_orders_user_exec
+                ON orders(user_id, execute_at_ms, id);
+            """
+        )
+
+    @staticmethod
+    def _row_to_user(row: sqlite3.Row) -> UserRecord:
+        return UserRecord(
+            id=int(row["id"]),
+            username=str(row["username"]),
+            password_hash=str(row["password_hash"] or ""),
+            role=row["role"],
+            enabled=bool(row["enabled"]),
+            kill_switch=bool(row["kill_switch"]),
+            session_status=str(row["session_status"] or "unknown"),
+            session_checked_at=str(row["session_checked_at"] or ""),
+            session_detail=str(row["session_detail"] or "Not checked yet"),
+            telegram_chat_id=str(row["telegram_chat_id"] or ""),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
 
     @staticmethod
     def _row_to_order(row: sqlite3.Row) -> OrderRecord:
         return OrderRecord(
-            id=row["id"],
-            order_key=row["order_key"],
-            symbol=row["symbol"],
+            id=int(row["id"]),
+            user_id=int(row["user_id"]),
+            username=str(row["username"]),
+            order_key=str(row["order_key"]),
+            symbol=str(row["symbol"]),
             side=row["side"],
-            quantity=row["quantity"],
-            price=row["price"],
-            max_total_value=row["max_total_value"],
-            execute_at=row["execute_at"],
-            execute_at_ms=row["execute_at_ms"],
+            quantity=int(row["quantity"]),
+            price=int(row["price"]),
+            max_total_value=int(row["max_total_value"]),
+            execute_at=str(row["execute_at"]),
+            execute_at_ms=int(row["execute_at_ms"]),
             enabled=bool(row["enabled"]),
             dry_run=bool(row["dry_run"]),
             status=row["status"],
@@ -201,14 +422,242 @@ class Ledger:
             last_error=row["last_error"],
             prewarm_screenshot=row["prewarm_screenshot"],
             result_screenshot=row["result_screenshot"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
         )
+
+    # ------------------------------------------------------------------
+    # User & Multi-Tenant Account Management
+    # ------------------------------------------------------------------
+
+    def bootstrap_env_admin(
+        self,
+        username: str,
+        password_hash: str,
+        fallback_password: str = "",
+    ) -> UserRecord | None:
+        """Seed or finalize the initial admin account from .env settings if needed."""
+        clean_username = normalize_username(username)
+        effective_hash = password_hash.strip()
+        if not effective_hash and fallback_password:
+            effective_hash = hash_password(fallback_password, min_length=1)
+
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            placeholder_row = conn.execute(
+                "SELECT value FROM app_state WHERE key = 'legacy_placeholder_user_id'"
+            ).fetchone()
+            if placeholder_row:
+                placeholder_id = int(placeholder_row["value"])
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET username = ?,
+                        password_hash = CASE WHEN ? != '' THEN ? ELSE password_hash END,
+                        role = 'admin',
+                        enabled = 1,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (clean_username, effective_hash, effective_hash, now_iso, placeholder_id),
+                )
+                conn.execute("DELETE FROM app_state WHERE key = 'legacy_placeholder_user_id'")
+                row = conn.execute("SELECT * FROM users WHERE id = ?", (placeholder_id,)).fetchone()
+                return self._row_to_user(row) if row else None
+
+            count_row = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
+            if int(count_row["cnt"]) == 0:
+                if not effective_hash:
+                    return None
+                cur = conn.execute(
+                    """
+                    INSERT INTO users (
+                        username, password_hash, role, enabled, kill_switch,
+                        session_status, session_checked_at, session_detail,
+                        telegram_chat_id, created_at, updated_at
+                    ) VALUES (?, ?, 'admin', 1, 0, 'unknown', '', 'Not checked yet', '', ?, ?)
+                    """,
+                    (clean_username, effective_hash, now_iso, now_iso),
+                )
+                row = conn.execute(
+                    "SELECT * FROM users WHERE id = ?", (int(cur.lastrowid),)
+                ).fetchone()
+                return self._row_to_user(row) if row else None
+
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (clean_username,)
+            ).fetchone()
+            return self._row_to_user(row) if row else None
+
+    def has_configured_users(self) -> bool:
+        """Return True if at least one enabled user has a non-empty password hash."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM users WHERE enabled = 1 AND password_hash != '' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def create_user(
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        role: UserRole = "user",
+        enabled: bool = True,
+        telegram_chat_id: str = "",
+    ) -> UserRecord:
+        clean_username = normalize_username(username)
+        clean_hash = password_hash.strip()
+        if not clean_hash:
+            raise ValueError("Password hash cannot be empty")
+        if role not in ("admin", "user"):
+            raise ValueError("Role must be 'admin' or 'user'")
+        clean_tg = normalize_telegram_chat_id(telegram_chat_id)
+        now_iso = now_tehran().isoformat()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM users WHERE username = ?", (clean_username,)
+            ).fetchone()
+            if existing:
+                raise ValueError(f"Username {clean_username!r} already exists")
+            cur = conn.execute(
+                """
+                INSERT INTO users (
+                    username, password_hash, role, enabled, kill_switch,
+                    session_status, session_checked_at, session_detail,
+                    telegram_chat_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 0, 'unknown', '', 'Not checked yet', ?, ?, ?)
+                """,
+                (
+                    clean_username,
+                    clean_hash,
+                    role,
+                    int(enabled),
+                    clean_tg,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+        assert row is not None
+        return self._row_to_user(row)
+
+    def get_user_by_id(self, user_id: int) -> UserRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def get_user_by_username(self, username: str) -> UserRecord | None:
+        cleaned = username.strip().lower()
+        if not cleaned:
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username = ?", (cleaned,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def list_users(self) -> list[UserRecord]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+        return [self._row_to_user(r) for r in rows]
+
+    def count_enabled_admins(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND enabled = 1"
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def update_user_password(self, user_id: int, password_hash: str) -> UserRecord | None:
+        clean_hash = password_hash.strip()
+        if not clean_hash:
+            raise ValueError("Password hash cannot be empty")
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (clean_hash, now_iso, user_id),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def update_user_telegram(self, user_id: int, telegram_chat_id: str) -> UserRecord | None:
+        clean_tg = normalize_telegram_chat_id(telegram_chat_id)
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET telegram_chat_id = ?, updated_at = ? WHERE id = ?",
+                (clean_tg, now_iso, user_id),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def set_user_enabled(self, user_id: int, enabled: bool) -> UserRecord | None:
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET enabled = ?, updated_at = ? WHERE id = ?",
+                (int(enabled), now_iso, user_id),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def set_user_role(self, user_id: int, role: UserRole) -> UserRecord | None:
+        if role not in ("admin", "user"):
+            raise ValueError("Role must be 'admin' or 'user'")
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET role = ?, updated_at = ? WHERE id = ?",
+                (role, now_iso, user_id),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return self._row_to_user(row) if row else None
+
+    def delete_user(self, user_id: int) -> bool:
+        """Delete user only if they have no locked submitted/in-flight/unknown orders."""
+        with self._connect() as conn:
+            locked = conn.execute(
+                """
+                SELECT 1 FROM orders
+                WHERE user_id = ? AND status IN ('SUBMITTING', 'SUBMITTED', 'UNKNOWN')
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+            if locked:
+                return False
+            cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            return cur.rowcount == 1
+
+    def get_user_order_counts(self) -> dict[int, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id, COUNT(*) AS cnt FROM orders GROUP BY user_id"
+            ).fetchall()
+        return {int(r["user_id"]): int(r["cnt"]) for r in rows}
+
+    def user_owns_artifact(self, user_id: int, filename: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM orders
+                WHERE user_id = ? AND (prewarm_screenshot = ? OR result_screenshot = ?)
+                LIMIT 1
+                """,
+                (user_id, filename, filename),
+            ).fetchone()
+        return row is not None
+
+    # ------------------------------------------------------------------
+    # Audit Logs & Per-User State
+    # ------------------------------------------------------------------
 
     def add_audit_log(
         self,
         event: str,
         *,
+        user_id: int | None = None,
         level: str = "INFO",
         order_key: str | None = None,
         details: dict[str, Any] | None = None,
@@ -218,25 +667,37 @@ class Ledger:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO audit_logs(created_at, level, order_key, event, details_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO audit_logs(user_id, created_at, level, order_key, event, details_json)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (now_iso, level.upper(), order_key, event, details_json),
+                (user_id, now_iso, level.upper(), order_key, event, details_json),
             )
 
-    def list_audit_logs(self, limit: int = 100) -> list[AuditLogRecord]:
+    def list_audit_logs(
+        self,
+        *,
+        user_id: int | None = None,
+        limit: int = 100,
+    ) -> list[AuditLogRecord]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if user_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+                    (user_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [
             AuditLogRecord(
-                id=r["id"],
-                created_at=r["created_at"],
-                level=r["level"],
+                id=int(r["id"]),
+                user_id=int(r["user_id"]) if r["user_id"] is not None else None,
+                created_at=str(r["created_at"]),
+                level=str(r["level"]),
                 order_key=r["order_key"],
-                event=r["event"],
+                event=str(r["event"]),
                 details_json=r["details_json"],
             )
             for r in rows
@@ -245,7 +706,7 @@ class Ledger:
     def get_state(self, key: str, default: str = "") -> str:
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        return str(row["value"]) if row else default
 
     def set_state(self, key: str, value: str) -> None:
         now_iso = now_tehran().isoformat()
@@ -260,53 +721,97 @@ class Ledger:
                 (key, value, now_iso),
             )
 
-    def is_kill_switch_active(self) -> bool:
-        return self.get_state("kill_switch", "0") == "1"
+    def is_kill_switch_active(self, user_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT kill_switch FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        return bool(row["kill_switch"]) if row else True
 
-    def set_kill_switch(self, active: bool) -> None:
-        self.set_state("kill_switch", "1" if active else "0")
+    def set_kill_switch(self, user_id: int, active: bool) -> None:
+        now_iso = now_tehran().isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET kill_switch = ?, updated_at = ? WHERE id = ?",
+                (int(active), now_iso, user_id),
+            )
         self.add_audit_log(
             "kill_switch_toggled",
+            user_id=user_id,
             level="WARNING" if active else "INFO",
             details={"active": active},
         )
 
-    def set_session_health(self, status: str, detail: str) -> None:
+    def set_session_health(self, user_id: int, status: str, detail: str) -> None:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
-            for k, v in (
-                ("session_status", status),
-                ("session_checked_at", now_iso),
-                ("session_detail", detail),
-            ):
-                conn.execute(
-                    """
-                    INSERT INTO app_state(key, value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE
-                        SET value = excluded.value, updated_at = excluded.updated_at
-                    """,
-                    (k, v, now_iso),
-                )
+            conn.execute(
+                """
+                UPDATE users
+                SET session_status = ?,
+                    session_checked_at = ?,
+                    session_detail = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (status, now_iso, detail, now_iso, user_id),
+            )
 
-    def get_session_health(self) -> dict[str, str]:
-        return {
-            "status": self.get_state("session_status", "unknown"),
-            "checked_at": self.get_state("session_checked_at", ""),
-            "detail": self.get_state("session_detail", "Not checked yet"),
-        }
-
-    def list_orders(self) -> list[OrderRecord]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM orders ORDER BY execute_at_ms ASC, id ASC"
-            ).fetchall()
-        return [self._row_to_order(r) for r in rows]
-
-    def get_order(self, order_key: str) -> OrderRecord | None:
+    def get_session_health(self, user_id: int) -> dict[str, str]:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM orders WHERE order_key = ?", (order_key,)
+                """
+                SELECT session_status, session_checked_at, session_detail
+                FROM users WHERE id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+        if not row:
+            return {"status": "unknown", "checked_at": "", "detail": "User not found"}
+        return {
+            "status": str(row["session_status"] or "unknown"),
+            "checked_at": str(row["session_checked_at"] or ""),
+            "detail": str(row["session_detail"] or "Not checked yet"),
+        }
+
+    # ------------------------------------------------------------------
+    # Multi-Tenant Orders & Idempotent Execution Claims
+    # ------------------------------------------------------------------
+
+    def list_orders(self, *, user_id: int | None = None) -> list[OrderRecord]:
+        with self._connect() as conn:
+            if user_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT o.*, u.username
+                    FROM orders o
+                    JOIN users u ON u.id = o.user_id
+                    WHERE o.user_id = ?
+                    ORDER BY o.execute_at_ms ASC, o.id ASC
+                    """,
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT o.*, u.username
+                    FROM orders o
+                    JOIN users u ON u.id = o.user_id
+                    ORDER BY o.execute_at_ms ASC, o.id ASC
+                    """
+                ).fetchall()
+        return [self._row_to_order(r) for r in rows]
+
+    def get_order(self, user_id: int, order_key: str) -> OrderRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT o.*, u.username
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                WHERE o.user_id = ? AND o.order_key = ?
+                """,
+                (user_id, order_key),
             ).fetchone()
         return self._row_to_order(row) if row else None
 
@@ -314,15 +819,20 @@ class Ledger:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM orders
-                WHERE enabled = 1 AND status IN ('PENDING', 'PREWARMING', 'PREWARMED')
-                ORDER BY execute_at_ms ASC, id ASC
+                SELECT o.*, u.username
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                WHERE u.enabled = 1
+                  AND o.enabled = 1
+                  AND o.status IN ('PENDING', 'PREWARMING', 'PREWARMED')
+                ORDER BY o.execute_at_ms ASC, o.id ASC
                 """
             ).fetchall()
         return [self._row_to_order(r) for r in rows]
 
     def create_or_update_order(
         self,
+        user_id: int,
         order: OrderInput,
         *,
         default_max_order_value: int,
@@ -335,18 +845,20 @@ class Ledger:
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT status FROM orders WHERE order_key = ?", (order.order_id,)
+                "SELECT status FROM orders WHERE user_id = ? AND order_key = ?",
+                (user_id, order.order_id),
             ).fetchone()
             if existing is None:
                 conn.execute(
                     """
                     INSERT INTO orders (
-                        order_key, symbol, side, quantity, price, max_total_value,
+                        user_id, order_key, symbol, side, quantity, price, max_total_value,
                         execute_at, execute_at_ms, enabled, dry_run, status, notes,
                         created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)
                     """,
                     (
+                        user_id,
                         order.order_id,
                         order.symbol,
                         order.side,
@@ -377,7 +889,8 @@ class Ledger:
                     scheduled_trigger_at = NULL, actual_trigger_at = NULL,
                     completed_at = NULL, trigger_drift_ms = NULL, exec_duration_ms = NULL,
                     updated_at = ?
-                WHERE order_key = ? AND status IN ('PENDING', 'FAILED', 'CANCELLED')
+                WHERE user_id = ? AND order_key = ?
+                  AND status IN ('PENDING', 'FAILED', 'CANCELLED')
                 """,
                 (
                     order.symbol,
@@ -391,20 +904,21 @@ class Ledger:
                     int(order.dry_run),
                     order.notes,
                     now_iso,
+                    user_id,
                     order.order_id,
                 ),
             )
             return "updated"
 
     def import_orders(
-        self, orders: list[OrderInput], *, default_max_order_value: int
+        self, user_id: int, orders: list[OrderInput], *, default_max_order_value: int
     ) -> ImportSummary:
         inserted: list[str] = []
         updated: list[str] = []
         skipped: list[str] = []
         for item in orders:
             outcome = self.create_or_update_order(
-                item, default_max_order_value=default_max_order_value
+                user_id, item, default_max_order_value=default_max_order_value
             )
             if outcome == "inserted":
                 inserted.append(item.order_id)
@@ -415,11 +929,12 @@ class Ledger:
 
         self.add_audit_log(
             "orders_imported",
+            user_id=user_id,
             details={"inserted": inserted, "updated": updated, "skipped_locked": skipped},
         )
         return ImportSummary(inserted=inserted, updated=updated, skipped_locked=skipped)
 
-    def toggle_order_enabled(self, order_key: str) -> OrderRecord | None:
+    def toggle_order_enabled(self, user_id: int, order_key: str) -> OrderRecord | None:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -427,13 +942,14 @@ class Ledger:
                 UPDATE orders
                 SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END,
                     updated_at = ?
-                WHERE order_key = ? AND status IN ('PENDING', 'PREWARMED', 'FAILED', 'CANCELLED')
+                WHERE user_id = ? AND order_key = ?
+                  AND status IN ('PENDING', 'PREWARMED', 'FAILED', 'CANCELLED')
                 """,
-                (now_iso, order_key),
+                (now_iso, user_id, order_key),
             )
-        return self.get_order(order_key)
+        return self.get_order(user_id, order_key)
 
-    def toggle_order_dry_run(self, order_key: str) -> OrderRecord | None:
+    def toggle_order_dry_run(self, user_id: int, order_key: str) -> OrderRecord | None:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -441,71 +957,83 @@ class Ledger:
                 UPDATE orders
                 SET dry_run = CASE WHEN dry_run = 1 THEN 0 ELSE 1 END,
                     updated_at = ?
-                WHERE order_key = ? AND status IN ('PENDING', 'FAILED', 'CANCELLED')
+                WHERE user_id = ? AND order_key = ?
+                  AND status IN ('PENDING', 'FAILED', 'CANCELLED')
                 """,
-                (now_iso, order_key),
+                (now_iso, user_id, order_key),
             )
-        return self.get_order(order_key)
+        return self.get_order(user_id, order_key)
 
-    def cancel_order(self, order_key: str, reason: str = "Cancelled by user") -> bool:
+    def cancel_order(
+        self, user_id: int, order_key: str, reason: str = "Cancelled by user"
+    ) -> bool:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE orders
                 SET status = 'CANCELLED', enabled = 0, last_error = ?, updated_at = ?
-                WHERE order_key = ? AND status IN ('PENDING', 'PREWARMING', 'PREWARMED')
+                WHERE user_id = ? AND order_key = ?
+                  AND status IN ('PENDING', 'PREWARMING', 'PREWARMED')
                 """,
-                (reason, now_iso, order_key),
+                (reason, now_iso, user_id, order_key),
             )
             changed = cur.rowcount == 1
         if changed:
-            self.add_audit_log("order_cancelled", order_key=order_key, details={"reason": reason})
+            self.add_audit_log(
+                "order_cancelled",
+                user_id=user_id,
+                order_key=order_key,
+                details={"reason": reason},
+            )
         return changed
 
-    def delete_order(self, order_key: str) -> bool:
+    def delete_order(self, user_id: int, order_key: str) -> bool:
         """Delete only non-locked orders so submitted/unknown audit records remain preserved."""
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 DELETE FROM orders
-                WHERE order_key = ? AND status NOT IN ('SUBMITTING', 'SUBMITTED', 'UNKNOWN')
+                WHERE user_id = ? AND order_key = ?
+                  AND status NOT IN ('SUBMITTING', 'SUBMITTED', 'UNKNOWN')
                 """,
-                (order_key,),
+                (user_id, order_key),
             )
             deleted = cur.rowcount == 1
         if deleted:
-            self.add_audit_log("order_deleted", order_key=order_key)
+            self.add_audit_log("order_deleted", user_id=user_id, order_key=order_key)
         return deleted
 
-    def reset_failed_or_cancelled(self, order_key: str) -> bool:
+    def reset_failed_or_cancelled(self, user_id: int, order_key: str) -> bool:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE orders
                 SET status = 'PENDING', last_error = NULL, updated_at = ?
-                WHERE order_key = ? AND status IN ('FAILED', 'CANCELLED')
+                WHERE user_id = ? AND order_key = ? AND status IN ('FAILED', 'CANCELLED')
                 """,
-                (now_iso, order_key),
+                (now_iso, user_id, order_key),
             )
             ok = cur.rowcount == 1
         if ok:
-            self.add_audit_log("order_reset_pending", order_key=order_key)
+            self.add_audit_log("order_reset_pending", user_id=user_id, order_key=order_key)
         return ok
 
     def recover_stale_in_flight_orders(self) -> list[str]:
         """On startup, mark stale SUBMITTING as UNKNOWN (never re-run) and PREWARMING as PENDING."""
         now_iso = now_tehran().isoformat()
         recovered: list[str] = []
+        per_user: dict[int, list[str]] = {}
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT order_key, status FROM orders "
+                "SELECT user_id, order_key, status FROM orders "
                 "WHERE status IN ('SUBMITTING', 'PREWARMING', 'PREWARMED')"
             ).fetchall()
             for r in rows:
-                okey = r["order_key"]
-                st = r["status"]
+                uid = int(r["user_id"])
+                okey = str(r["order_key"])
+                st = str(r["status"])
                 if st == "SUBMITTING":
                     conn.execute(
                         """
@@ -515,9 +1043,9 @@ class Ledger:
                                 'Process restarted while SUBMITTING; manual check required'
                             ),
                             updated_at = ?
-                        WHERE order_key = ? AND status = 'SUBMITTING'
+                        WHERE user_id = ? AND order_key = ? AND status = 'SUBMITTING'
                         """,
-                        (now_iso, okey),
+                        (now_iso, uid, okey),
                     )
                 else:
                     conn.execute(
@@ -526,46 +1054,51 @@ class Ledger:
                         SET status = 'PENDING',
                             last_error = 'Reset from PREWARM state after restart',
                             updated_at = ?
-                        WHERE order_key = ? AND status IN ('PREWARMING', 'PREWARMED')
+                        WHERE user_id = ? AND order_key = ?
+                          AND status IN ('PREWARMING', 'PREWARMED')
                         """,
-                        (now_iso, okey),
+                        (now_iso, uid, okey),
                     )
-                recovered.append(f"{okey}:{st}")
-        if recovered:
+                item = f"{okey}:{st}"
+                recovered.append(f"u{uid}:{item}")
+                per_user.setdefault(uid, []).append(item)
+
+        for uid, items in per_user.items():
             self.add_audit_log(
                 "startup_recovery",
+                user_id=uid,
                 level="WARNING",
-                details={"recovered": recovered},
+                details={"recovered": items},
             )
         return recovered
 
-    def claim_for_prewarm(self, order_key: str) -> bool:
+    def claim_for_prewarm(self, user_id: int, order_key: str) -> bool:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE orders
                 SET status = 'PREWARMING', updated_at = ?
-                WHERE order_key = ? AND status = 'PENDING' AND enabled = 1
+                WHERE user_id = ? AND order_key = ? AND status = 'PENDING' AND enabled = 1
                 """,
-                (now_iso, order_key),
+                (now_iso, user_id, order_key),
             )
             return cur.rowcount == 1
 
-    def mark_prewarmed(self, order_key: str, screenshot_name: str | None) -> bool:
+    def mark_prewarmed(self, user_id: int, order_key: str, screenshot_name: str | None) -> bool:
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 UPDATE orders
                 SET status = 'PREWARMED', prewarm_screenshot = ?, updated_at = ?
-                WHERE order_key = ? AND status = 'PREWARMING'
+                WHERE user_id = ? AND order_key = ? AND status = 'PREWARMING'
                 """,
-                (screenshot_name, now_iso, order_key),
+                (screenshot_name, now_iso, user_id, order_key),
             )
             return cur.rowcount == 1
 
-    def claim_for_submission(self, order_key: str) -> bool:
+    def claim_for_submission(self, user_id: int, order_key: str) -> bool:
         """Atomically claim an enabled order for submission; returns True at most once."""
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
@@ -573,16 +1106,17 @@ class Ledger:
                 """
                 UPDATE orders
                 SET status = 'SUBMITTING', updated_at = ?
-                WHERE order_key = ?
+                WHERE user_id = ? AND order_key = ?
                   AND status IN ('PENDING', 'PREWARMED')
                   AND enabled = 1
                 """,
-                (now_iso, order_key),
+                (now_iso, user_id, order_key),
             )
             return cur.rowcount == 1
 
     def finalize_execution(
         self,
+        user_id: int,
         order_key: str,
         *,
         status: Literal["SUBMITTED", "DRY_RUN_DONE", "FAILED", "UNKNOWN", "CANCELLED"],
@@ -608,7 +1142,7 @@ class Ledger:
                     last_error = ?,
                     result_screenshot = COALESCE(?, result_screenshot),
                     updated_at = ?
-                WHERE order_key = ?
+                WHERE user_id = ? AND order_key = ?
                 """,
                 (
                     status,
@@ -620,14 +1154,18 @@ class Ledger:
                     last_error,
                     result_screenshot,
                     now_iso,
+                    user_id,
                     order_key,
                 ),
             )
-        level = "INFO" if status in ("SUBMITTED", "DRY_RUN_DONE") else (
-            "WARNING" if status == "CANCELLED" else "ERROR"
+        level = (
+            "INFO"
+            if status in ("SUBMITTED", "DRY_RUN_DONE")
+            else ("WARNING" if status == "CANCELLED" else "ERROR")
         )
         self.add_audit_log(
             f"order_{status.lower()}",
+            user_id=user_id,
             level=level,
             order_key=order_key,
             details={

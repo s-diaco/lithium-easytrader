@@ -1,0 +1,157 @@
+{% if admin_flash %}
+<div class="banner banner-{{ admin_flash[0] }}" role="alert">
+  {{ admin_flash[1] }}
+</div>
+{% endif %}
+
+<div class="section-header">
+  <h3 id="users-table-caption">{{ t.users_table_heading }}</h3>
+  <span class="muted">{{ t.users_total.format(count=users_list | length) }}</span>
+</div>
+
+<div tabindex="0" role="region" aria-label="{{ t.users_region_label }}" class="table-wrapper">
+  <table class="users-table">
+    <caption class="visually-hidden">{{ t.users_table_caption }}</caption>
+    <thead>
+      <tr>
+        <th scope="col">{{ t.col_username }}</th>
+        <th scope="col">{{ t.col_role }}</th>
+        <th scope="col">{{ t.col_account }}</th>
+        <th scope="col">{{ t.col_session }}</th>
+        <th scope="col">{{ t.col_kill_switch }}</th>
+        <th scope="col">{{ t.col_orders_count }}</th>
+        <th scope="col">{{ t.col_telegram_id }}</th>
+        <th scope="col">{{ t.col_user_actions }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in users_list %}
+      <tr>
+        <th scope="row" class="mono">
+          <span class="ltr-isolate">{{ u.username }}</span>
+          {% if u.id == user.id %}
+            <div class="cell-sub"><span class="badge badge-info">{{ t.badge_you }}</span></div>
+          {% endif %}
+        </th>
+        <td>
+          {% if u.is_admin %}
+            <span class="badge badge-info">{{ t.badge_admin }}</span>
+          {% else %}
+            <span class="badge badge-neutral">{{ t.badge_user }}</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if u.enabled %}
+            <span class="badge badge-success">{{ t.badge_active }}</span>
+          {% else %}
+            <span class="badge badge-danger">{{ t.badge_disabled }}</span>
+          {% endif %}
+        </td>
+        <td>
+          {% set has_file = user_sessions.get(u.id, False) %}
+          {% set sess_label = user_session_displays.get(u.id, u.session_status | upper) %}
+          {% if u.session_status == "valid" and has_file %}
+            <span class="badge badge-success">{{ sess_label }}</span>
+          {% elif u.session_status == "expired" %}
+            <span class="badge badge-danger">{{ sess_label }}</span>
+          {% elif not has_file %}
+            <span class="badge badge-warning">{{ t.badge_no_file }}</span>
+          {% else %}
+            <span class="badge badge-neutral">{{ sess_label }}</span>
+          {% endif %}
+        </td>
+        <td>
+          {% if u.kill_switch %}
+            <span class="badge badge-danger">{{ t.badge_paused }}</span>
+          {% else %}
+            <span class="badge badge-success">{{ t.badge_disarmed }}</span>
+          {% endif %}
+        </td>
+        <td class="mono"><span class="ltr-isolate">{{ user_order_counts.get(u.id, 0) }}</span></td>
+        <td class="mono"><span class="ltr-isolate">{{ u.telegram_chat_id or "-" }}</span></td>
+        <td>
+          <div class="row-actions">
+            {% if u.id != user.id %}
+            <form
+              action="/admin/users/{{ u.id }}/toggle-enabled"
+              method="POST"
+              hx-post="/admin/users/{{ u.id }}/toggle-enabled"
+              hx-target="#users-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-secondary">
+                {{ t.btn_disable if u.enabled else t.btn_enable }}
+              </button>
+            </form>
+
+            <form
+              action="/admin/users/{{ u.id }}/toggle-role"
+              method="POST"
+              hx-post="/admin/users/{{ u.id }}/toggle-role"
+              hx-target="#users-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button
+                type="submit"
+                class="btn btn-sm btn-secondary"
+                data-confirm="{{ t.confirm_role_change.format(username=u.username, role=('user' if u.is_admin else 'admin')) }}"
+              >
+                {{ t.btn_make_user if u.is_admin else t.btn_make_admin }}
+              </button>
+            </form>
+            {% endif %}
+
+            <details class="inline-details">
+              <summary class="btn btn-sm btn-secondary">{{ t.btn_reset_pw }}</summary>
+              <form
+                action="/admin/users/{{ u.id }}/reset-password"
+                method="POST"
+                hx-post="/admin/users/{{ u.id }}/reset-password"
+                hx-target="#users-table-region"
+                hx-swap="innerHTML"
+                class="inline-reset-form"
+                aria-label="{{ t.reset_pw_form_label.format(username=u.username) }}"
+              >
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <label class="visually-hidden" for="reset-pw-{{ u.id }}">{{ t.reset_pw_label.format(username=u.username) }}</label>
+                <input
+                  type="password"
+                  id="reset-pw-{{ u.id }}"
+                  name="new_password"
+                  dir="ltr"
+                  minlength="8"
+                  autocomplete="new-password"
+                  placeholder="{{ t.reset_pw_placeholder }}"
+                  required
+                >
+                <button type="submit" class="btn btn-sm btn-primary">{{ t.btn_save }}</button>
+              </form>
+            </details>
+
+            {% if u.id != user.id %}
+            <form
+              action="/admin/users/{{ u.id }}/delete"
+              method="POST"
+              hx-post="/admin/users/{{ u.id }}/delete"
+              hx-target="#users-table-region"
+              hx-swap="innerHTML"
+            >
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button
+                type="submit"
+                class="btn btn-sm btn-danger"
+                data-confirm="{{ t.confirm_delete_user.format(username=u.username) }}"
+              >
+                {{ t.btn_delete }}
+              </button>
+            </form>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
