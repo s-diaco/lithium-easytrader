@@ -637,3 +637,80 @@ def test_app_logo_served_and_rendered(tmp_path: Path) -> None:
         assert dash_resp.status_code == 200
         assert 'href="/static/lithium.png"' in dash_resp.text
         assert 'src="/static/lithium.png"' in dash_resp.text
+
+
+def test_orders_table_shows_newer_first_while_next_order_stays_earliest(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    with client:
+        csrf = _login_client(client, "admin", "TestPass1234!")
+        specs = [
+            ("ord-old-disabled", "2026-12-06T08:45:00+03:30", False),
+            ("ord-tomorrow", "2026-12-08T08:45:00+03:30", True),
+            ("ord-today-1", "2026-12-07T08:45:00+03:30", True),
+            ("ord-today-2", "2026-12-07T08:45:00+03:30", True),
+            ("ord-later-disabled", "2026-12-09T08:45:00+03:30", False),
+        ]
+        last_resp = None
+        for order_id, execute_at, enabled in specs:
+            payload: dict[str, str] = {
+                "csrf_token": csrf,
+                "order_id": order_id,
+                "symbol": "فولاد",
+                "side": "buy",
+                "quantity": "10",
+                "price": "5000",
+                "execute_at": execute_at,
+                "dry_run": "true",
+            }
+            if enabled:
+                payload["enabled"] = "true"
+            last_resp = client.post(
+                "/orders",
+                data=payload,
+                headers={"HX-Request": "true"},
+            )
+            assert last_resp.status_code == 200
+
+        expected_display_order = [
+            "ord-later-disabled",
+            "ord-tomorrow",
+            "ord-today-2",
+            "ord-today-1",
+            "ord-old-disabled",
+        ]
+        row_key_re = re.compile(
+            r'<th scope="row" class="mono">\s*<span class="ltr-isolate">([^<]+)</span>'
+        )
+        assert last_resp is not None
+        assert row_key_re.findall(last_resp.text) == expected_display_order
+
+        partial_orders = client.get("/partials/orders")
+        assert partial_orders.status_code == 200
+        assert row_key_re.findall(partial_orders.text) == expected_display_order
+
+        dash = client.get("/")
+        assert dash.status_code == 200
+        orders_section = dash.text.split('class="orders-table"', 1)[1].split("</table>", 1)[0]
+        assert row_key_re.findall(orders_section) == expected_display_order
+
+        # Next Scheduled Order card must still pick the earliest enabled pending order
+        status_resp = client.get("/partials/status")
+        assert status_resp.status_code == 200
+        next_match = re.search(
+            r'Next Scheduled Order.*?<span class="ltr-isolate">([^<]+)</span>',
+            status_resp.text,
+            re.DOTALL,
+        )
+        assert next_match is not None
+        assert next_match.group(1) == "ord-today-1"
+
+        # YAML export remains in chronological order
+        exported = client.get("/orders/export").text
+        export_keys = re.findall(r"order_id:\s*([^\s]+)", exported)
+        assert export_keys == [
+            "ord-old-disabled",
+            "ord-today-1",
+            "ord-today-2",
+            "ord-tomorrow",
+            "ord-later-disabled",
+        ]

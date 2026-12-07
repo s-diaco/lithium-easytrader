@@ -252,7 +252,7 @@ def create_app(
         fresh_user = services.ledger.get_user_by_id(user.id) or user
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         csrf_token = create_csrf_token(session_token, services.secret)
-        orders = services.ledger.list_orders(user_id=fresh_user.id)
+        orders = services.ledger.list_orders(user_id=fresh_user.id, newest_first=True)
         logs = services.ledger.list_audit_logs(user_id=fresh_user.id, limit=60)
         clock = check_clock_sync(services.settings.max_clock_drift_ms)
         broker_clock = services.ledger.get_broker_clock_status()
@@ -272,9 +272,15 @@ def create_app(
             lang, session_health["detail"]
         )
 
-        next_order = next(
-            (o for o in orders if o.enabled and o.status in ("PENDING", "PREWARMING", "PREWARMED")),
-            None,
+        # `orders` is newest-first for display; countdown needs earliest due order.
+        next_order = min(
+            (
+                o
+                for o in orders
+                if o.enabled and o.status in ("PENDING", "PREWARMING", "PREWARMED")
+            ),
+            key=lambda o: (o.execute_at_ms, o.id),
+            default=None,
         )
 
         users_list: list[UserRecord] = []
