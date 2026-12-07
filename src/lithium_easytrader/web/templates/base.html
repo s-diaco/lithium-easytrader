@@ -15,7 +15,7 @@
   <script src="/static/vendor/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body>
+<body hx-ext="preserve-scroll">
   <div id="a11y-announcer" class="visually-hidden" aria-live="polite"></div>
   {% block body %}{% endblock %}
 </body>

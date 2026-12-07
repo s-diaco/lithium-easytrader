@@ -15,7 +15,7 @@
     </thead>
     <tbody>
       {% for entry in logs %}
-      <tr>
+      <tr data-row-key="{{ entry.id }}">
         <th scope="row" class="mono"><span class="ltr-isolate">{{ entry.created_at }}</span></th>
         <td>
           <span class="badge {% if entry.level == 'ERROR' %}badge-danger{% elif entry.level == 'WARNING' %}badge-warning{% else %}badge-neutral{% endif %}">

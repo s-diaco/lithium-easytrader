@@ -26,7 +26,7 @@
     </thead>
     <tbody>
       {% for u in users_list %}
-      <tr>
+      <tr data-row-key="{{ u.id }}">
         <th scope="row" class="mono">
           <span class="ltr-isolate">{{ u.username }}</span>
           {% if u.id == user.id %}

@@ -562,7 +562,7 @@
       </div>
     </form>
 
-    <div id="users-table-region">
+    <div id="users-table-region" data-preserve-scroll="true">
       {% include "partials/users_table.html" %}
     </div>
   </section>
@@ -572,7 +572,8 @@
     <div id="orders-table-region"
          hx-get="/partials/orders"
          hx-trigger="every 5s"
-         hx-swap="innerHTML">
+         hx-swap="innerHTML"
+         data-preserve-scroll="true">
       {% include "partials/orders_table.html" %}
     </div>
   </section>
@@ -593,7 +594,8 @@
     <div id="logs-table-region"
          hx-get="/partials/logs"
          hx-trigger="every 10s"
-         hx-swap="innerHTML">
+         hx-swap="innerHTML"
+         data-preserve-scroll="true">
       {% include "partials/logs_table.html" %}
     </div>
   </section>
