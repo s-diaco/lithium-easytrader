@@ -38,7 +38,7 @@ from ..auth import (
     verify_user_password,
 )
 from ..browser import BrowserManager, save_storage_state_atomic
-from ..config import OrderInput, OrdersFile, Settings, load_selectors
+from ..config import OrderInput, OrdersFile, Settings, generate_order_id, load_selectors
 from ..interactive_login import InteractiveLoginConflictError, InteractiveLoginManager
 from ..ledger import Ledger, UserRecord, UserRole
 from ..notifier import build_notifier
@@ -663,7 +663,7 @@ def create_app(
     async def create_order(
         request: Request,
         user: CsrfUser,
-        order_id: str = Form(...),
+        order_id: str = Form(""),
         symbol: str = Form(...),
         side: str = Form(...),
         quantity: int = Form(...),
@@ -683,6 +683,7 @@ def create_app(
             parsed_attempts = int(retry_max_attempts) if retry_max_attempts.strip() else None
             parsed_window = int(retry_window_ms) if retry_window_ms.strip() else None
             parsed_interval = int(retry_interval_ms) if retry_interval_ms.strip() else None
+            generated_order_id = not order_id.strip()
             order_in = OrderInput(
                 order_id=order_id,
                 symbol=symbol,
@@ -698,6 +699,9 @@ def create_app(
                 enabled=enabled is not None,
                 notes=notes,
             )
+            if generated_order_id:
+                while services.ledger.get_order(user.id, order_in.order_id) is not None:
+                    order_in = order_in.model_copy(update={"order_id": generate_order_id()})
             outcome = services.ledger.create_or_update_order(
                 user.id,
                 order_in,

@@ -84,10 +84,10 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "section_tools_label": "Order creation and session tools",
         "create_order_heading": "Schedule New Order",
         "order_id_label": "Order ID",
-        "order_id_hint": "Unique key: letters, digits,",
+        "order_id_hint": "Optional (auto-generated if empty). Allowed: letters, digits,",
         "list_sep": ",",
-        "order_id_placeholder": "foolad-open-01",
-        "order_id_err": "Use 1–64 letters, digits, underscores, dots, or hyphens.",
+        "order_id_placeholder": "Leave empty to auto-generate",
+        "order_id_err": "Leave empty or use 1–64 letters, digits, underscores, dots, or hyphens.",
         "symbol_label": "Symbol",
         "symbol_hint": "Exact EasyTrader ticker (e.g. فولاد)",
         "symbol_placeholder": "فولاد",
@@ -466,11 +466,12 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "section_tools_label": "ثبت سفارش و ابزارهای نشست",
         "create_order_heading": "زمان‌بندی سفارش جدید",
         "order_id_label": "شناسه سفارش",
-        "order_id_hint": "کلید یکتا: حروف لاتین، ارقام،",
+        "order_id_hint": "اختیاری (در صورت خالی بودن خودکار ساخته می‌شود) — حروف لاتین، ارقام،",
         "list_sep": "،",
-        "order_id_placeholder": "foolad-open-01",
+        "order_id_placeholder": "برای ساخت خودکار خالی بگذارید",
         "order_id_err": (
-            "از ۱ تا ۶۴ نویسه شامل حروف لاتین، ارقام، زیرخط، نقطه یا خط تیره استفاده کنید."
+            "خالی بگذارید یا از ۱ تا ۶۴ نویسه شامل حروف لاتین، ارقام، زیرخط، "
+            "نقطه یا خط تیره استفاده کنید."
         ),
         "symbol_label": "نماد",
         "symbol_hint": "نام دقیق نماد در ایزی‌تریدر (مثلاً فولاد)",
