@@ -133,14 +133,13 @@
 
         <div class="field-row">
           <div class="field">
-            <label for="order-id">{{ t.order_id_label }} <span aria-hidden="true">*</span></label>
+            <label for="order-id">{{ t.order_id_label }}</label>
             <span id="order-id-hint" class="hint">{{ t.order_id_hint }} <code>_</code>{{ t.list_sep }} <code>.</code>{{ t.list_sep }} <code>-</code></span>
             <input
               type="text"
               id="order-id"
               name="order_id"
               dir="ltr"
-              required
               pattern="[A-Za-z0-9_.-]{1,64}"
               autocorrect="off"
               autocapitalize="none"

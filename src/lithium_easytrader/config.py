@@ -13,7 +13,7 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .timeutil import parse_execute_at
+from .timeutil import now_tehran, parse_execute_at
 
 logger = logging.getLogger(__name__)
 
@@ -22,10 +22,16 @@ ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_INSECURE_SECRET = "change-me-generate-a-long-random-secret"
 
 
+def generate_order_id() -> str:
+    """Generate a unique, URL- and filename-safe order_id matching ORDER_ID_RE."""
+    ts = now_tehran().strftime("%Y%m%d-%H%M%S")
+    return f"ord-{ts}-{secrets.token_hex(4)}"
+
+
 class OrderInput(BaseModel):
     """Validated order definition loaded from YAML or Web UI."""
 
-    order_id: str = Field(..., min_length=1, max_length=64)
+    order_id: str = Field(default_factory=generate_order_id, min_length=1, max_length=64)
     symbol: str = Field(..., min_length=1, max_length=32)
     side: OrderSide
     quantity: int = Field(..., gt=0, le=100_000_000)
@@ -39,10 +45,16 @@ class OrderInput(BaseModel):
     retry_interval_ms: int | None = Field(default=None, ge=300, le=5_000)
     notes: str = Field(default="", max_length=500)
 
-    @field_validator("order_id")
+    @field_validator("order_id", mode="before")
     @classmethod
-    def validate_order_id(cls, value: str) -> str:
+    def validate_order_id(cls, value: object) -> str:
+        if value is None:
+            return generate_order_id()
+        if not isinstance(value, str):
+            raise ValueError("order_id must be a string")
         cleaned = value.strip()
+        if not cleaned:
+            return generate_order_id()
         if not ORDER_ID_RE.match(cleaned):
             raise ValueError(
                 "order_id must match ^[A-Za-z0-9_.-]{1,64}$ (letters, digits, _, ., -)"
