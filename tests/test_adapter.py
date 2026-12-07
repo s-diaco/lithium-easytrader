@@ -39,6 +39,18 @@ class _MockBrokerHandler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path.startswith("/slow-auth-callback"):
+            body = (
+                b"<!doctype html><html><body>Completing slow OIDC login...<script>"
+                b"setTimeout(function(){ window.location.replace('/mock_easytrader.html'); },"
+                b" 1350);</script></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path.startswith("/stuck-auth-callback"):
             body = b"<!doctype html><html><body>Stuck callback</body></html>"
             self.send_response(200)
@@ -356,6 +368,21 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert settled.authenticated is True
             assert settled.status == "valid"
 
+        # 6b. OIDC /slow-auth-callback finishing during post-settle grace resolves valid
+        adapter_slow_cb = EasyTraderAdapter(
+            selectors.model_copy(
+                update={
+                    "trade_url": f"{base_host_url}/slow-auth-callback?code=SLOW",
+                    "navigation_timeout_ms": 1200,
+                }
+            ),
+            artifacts_dir,
+        )
+        async with browser.page_lease() as page:
+            slow_settled = await adapter_slow_cb.check_session(page)
+            assert slow_settled.authenticated is True
+            assert slow_settled.status == "valid"
+
         # 7. Stuck OIDC callback past settle timeout reports expired
         adapter_stuck_cb = EasyTraderAdapter(
             selectors.model_copy(
@@ -396,5 +423,19 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             await page_b.evaluate("localStorage.setItem('who', 'bob')")
             assert await page_a.evaluate("localStorage.getItem('who')") == "alice"
             assert await page_b.evaluate("localStorage.getItem('who')") == "bob"
+
+            # 10. persist_storage_state saves active context & skips stale contexts
+            assert await browser.persist_storage_state(state_a) is True
+            saved_a = state_a.read_text(encoding="utf-8")
+            assert "alice" in saved_a
+            assert (state_a.stat().st_mode & 0o777) == 0o600
+
+            state_b.write_text(
+                '{"cookies": [], "origins": [{"origin": "uploaded"}]}',
+                encoding="utf-8",
+            )
+            await browser.reset_session(state_b)
+            assert await browser.persist_storage_state(state_b) is False
+            assert "uploaded" in state_b.read_text(encoding="utf-8")
     finally:
         await browser.shutdown()

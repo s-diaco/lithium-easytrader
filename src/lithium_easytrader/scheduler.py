@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from .adapter import EasyTraderAdapter, PrewarmResult, SessionCheckResult
 from .browser import BrowserManager
@@ -87,6 +88,16 @@ class OrderScheduler:
         self._last_broker_clock_mono: float = 0.0
         self._active_jobs: dict[JobKey, asyncio.Task[None]] = {}
         self._symbol_pacer = SymbolOrderPacer()
+        self._user_nav_locks: dict[int, asyncio.Lock] = {}
+
+    def _user_nav_lock(self, user_id: int) -> asyncio.Lock:
+        return self._user_nav_locks.setdefault(user_id, asyncio.Lock())
+
+    async def _maybe_persist_user_state(self, state_path: Path) -> None:
+        persist_fn = getattr(self.browser, "persist_storage_state", None)
+        if callable(persist_fn):
+            with contextlib.suppress(Exception):
+                await persist_fn(state_path)
 
     def set_prewarm_hook(self, hook: Callable[[], Awaitable[None]] | None) -> None:
         """Register an async hook invoked just before an order enters pre-warm."""
@@ -196,10 +207,15 @@ class OrderScheduler:
                 url=self.settings.broker_base_url,
             )
 
-        async with self.browser.page_lease(
-            storage_state_path=state_path, close_immediately=True
-        ) as page:
+        async with (
+            self._user_nav_lock(user.id),
+            self.browser.page_lease(
+                storage_state_path=state_path, close_immediately=True
+            ) as page,
+        ):
             result = await self.adapter.check_session(page)
+            if result.authenticated:
+                await self._maybe_persist_user_state(state_path)
 
         self.ledger.set_session_health(user.id, result.status, result.detail)
         if result.authenticated:
@@ -384,7 +400,11 @@ class OrderScheduler:
                 storage_state_path=state_path, close_immediately=True
             ) as page:
                 try:
-                    prewarm_res = await self.adapter.prewarm_order(page, order)
+                    async with self._user_nav_lock(uid):
+                        if self._stop_event.is_set():
+                            return
+                        prewarm_res = await self.adapter.prewarm_order(page, order)
+                        await self._maybe_persist_user_state(state_path)
                 except Exception as exc:
                     self.ledger.finalize_execution(
                         uid,

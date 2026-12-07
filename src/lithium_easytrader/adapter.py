@@ -227,9 +227,9 @@ class EasyTraderAdapter:
             wait_until="domcontentloaded",
             timeout=self.selectors.navigation_timeout_ms,
         )
-        settle_seconds = min(self.selectors.navigation_timeout_ms, 15_000) / 1000.0
-        deadline = asyncio.get_running_loop().time() + settle_seconds
-        while asyncio.get_running_loop().time() < deadline:
+        settle_seconds = max(0.5, self.selectors.navigation_timeout_ms / 1000.0)
+        deadline = time.monotonic() + settle_seconds
+        while True:
             if await self._any_visible_now(page, self.selectors.login_indicators):
                 return
             current_url = page.url
@@ -238,6 +238,8 @@ class EasyTraderAdapter:
                 and not is_login_redirect_url(current_url)
                 and await self._any_visible_now(page, self.selectors.authenticated_indicators)
             ):
+                return
+            if time.monotonic() >= deadline:
                 return
             await page.wait_for_timeout(250)
 
@@ -255,7 +257,7 @@ class EasyTraderAdapter:
                 page, self.selectors.symbol_search_trigger, timeout_ms=3000
             )
             if trigger_loc is not None:
-                await trigger_loc.click()
+                await trigger_loc.click(timeout=self.selectors.action_timeout_ms)
                 await page.wait_for_timeout(300)
 
         sel, loc = await self._find_first(page, self.selectors.symbol_search_input)
@@ -277,19 +279,15 @@ class EasyTraderAdapter:
             logger.warning("Failed to capture screenshot %s: %s", filename, exc)
             return None
 
-    async def check_session(self, page: Page) -> SessionCheckResult:
-        """Navigate to trade_url and inspect whether session is authenticated."""
-        await self._goto_and_settle(page)
+    async def _check_login_or_redirect(self, page: Page) -> SessionCheckResult | None:
         current_url = page.url
-
-        if is_auth_callback_url(current_url) or is_login_redirect_url(current_url):
+        if is_login_redirect_url(current_url):
             return SessionCheckResult(
                 authenticated=False,
                 status="expired",
                 detail=f"Redirected to login URL ({current_url})",
                 url=current_url,
             )
-
         login_match = await self._any_visible_now(page, self.selectors.login_indicators)
         if login_match:
             return SessionCheckResult(
@@ -298,19 +296,46 @@ class EasyTraderAdapter:
                 detail=f"Login prompt visible (matched selector: {login_match})",
                 url=current_url,
             )
+        return None
 
-        auth_sel, _ = await self._find_first(
-            page,
-            self.selectors.authenticated_indicators,
-            timeout_ms=3500,
-        )
-        if auth_sel:
-            return SessionCheckResult(
-                authenticated=True,
-                status="valid",
-                detail=f"Authenticated session verified (matched: {auth_sel})",
-                url=current_url,
-            )
+    async def check_session(self, page: Page) -> SessionCheckResult:
+        """Navigate to trade_url and inspect whether session is authenticated."""
+        await self._goto_and_settle(page)
+        if expired := await self._check_login_or_redirect(page):
+            return expired
+
+        # Allow a brief bounded grace if OIDC /auth-callback is finishing token exchange
+        if is_auth_callback_url(page.url):
+            grace_s = min(3.0, max(0.3, self.selectors.navigation_timeout_ms / 4000.0))
+            cb_deadline = time.monotonic() + grace_s
+            while is_auth_callback_url(page.url) and time.monotonic() < cb_deadline:
+                await page.wait_for_timeout(200)
+                if expired := await self._check_login_or_redirect(page):
+                    return expired
+            if is_auth_callback_url(page.url):
+                return SessionCheckResult(
+                    authenticated=False,
+                    status="expired",
+                    detail=f"OIDC auth callback did not complete in time ({page.url})",
+                    url=page.url,
+                )
+
+        # Poll all authenticated/login indicators concurrently within one bounded window
+        poll_deadline = time.monotonic() + 3.5
+        while True:
+            if expired := await self._check_login_or_redirect(page):
+                return expired
+            auth_sel = await self._any_visible_now(page, self.selectors.authenticated_indicators)
+            if auth_sel:
+                return SessionCheckResult(
+                    authenticated=True,
+                    status="valid",
+                    detail=f"Authenticated session verified (matched: {auth_sel})",
+                    url=page.url,
+                )
+            if time.monotonic() >= poll_deadline:
+                break
+            await page.wait_for_timeout(150)
 
         return SessionCheckResult(
             authenticated=False,
@@ -319,7 +344,7 @@ class EasyTraderAdapter:
                 "Neither authenticated nor login indicator matched; "
                 "run verify-selectors against your live session"
             ),
-            url=current_url,
+            url=page.url,
         )
 
     async def inspect_selectors(
@@ -395,6 +420,41 @@ class EasyTraderAdapter:
             results.append(await self._probe_group(page, name, candidates))
         return results
 
+    async def _select_symbol(self, page: Page, order: OrderRecord) -> None:
+        """Search and select the order's symbol using configured search selectors."""
+        _, search_loc, _ = await self._ensure_search_open(page)
+        if search_loc is None:
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm_err"))
+            raise RuntimeError("Could not locate symbol_search_input using selectors.yaml")
+
+        timeout = self.selectors.action_timeout_ms
+        await search_loc.click(timeout=timeout)
+        await search_loc.fill(order.symbol, timeout=timeout)
+        if not self.selectors.symbol_result_item_template:
+            return
+
+        _, res_loc = await self._find_first(
+            page,
+            self.selectors.symbol_result_item_template,
+            template_vars={"symbol": order.symbol},
+        )
+        if res_loc is None:
+            await self._capture_screenshot(page, self._order_shot_prefix(order, "symbol_err"))
+            raise RuntimeError(f"Could not find symbol search result for {order.symbol!r}")
+
+        try:
+            await res_loc.click(timeout=timeout, no_wait_after=True)
+        except PlaywrightError:
+            _, retry_loc = await self._find_first(
+                page,
+                self.selectors.symbol_result_item_template,
+                template_vars={"symbol": order.symbol},
+            )
+            if retry_loc is None:
+                raise
+            await retry_loc.click(timeout=timeout, no_wait_after=True)
+        await page.wait_for_timeout(400)
+
     async def prewarm_order(self, page: Page, order: OrderRecord) -> PrewarmResult:
         """Navigate, verify auth, select symbol & side, populate qty/price, and pre-bind submit."""
         session = await self.check_session(page)
@@ -402,81 +462,80 @@ class EasyTraderAdapter:
             await self._capture_screenshot(page, self._order_shot_prefix(order, "auth_fail"))
             raise RuntimeError(f"Session not authenticated: {session.detail}")
 
-        # Symbol selection if search input exists
-        if self.selectors.symbol_search_input:
-            _, search_loc, _ = await self._ensure_search_open(page)
-            if search_loc is None:
-                await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm_err"))
-                raise RuntimeError("Could not locate symbol_search_input using selectors.yaml")
-            await search_loc.click()
-            await search_loc.fill(order.symbol)
-            if self.selectors.symbol_result_item_template:
-                _, res_loc = await self._find_first(
-                    page,
-                    self.selectors.symbol_result_item_template,
-                    template_vars={"symbol": order.symbol},
+        timeout = self.selectors.action_timeout_ms
+        shot_taken_on_err = False
+
+        async def _fail_with_shot(label: str, msg: str) -> None:
+            nonlocal shot_taken_on_err
+            shot_taken_on_err = True
+            await self._capture_screenshot(page, self._order_shot_prefix(order, label))
+            raise RuntimeError(msg)
+
+        try:
+            if self.selectors.symbol_search_input:
+                try:
+                    await self._select_symbol(page, order)
+                except RuntimeError:
+                    shot_taken_on_err = True
+                    raise
+
+            # Select buy/sell side
+            side_candidates = (
+                self.selectors.buy_tab if order.side == "buy" else self.selectors.sell_tab
+            )
+            _, side_loc = await self._find_first(page, side_candidates)
+            if side_loc is None:
+                await _fail_with_shot("side_err", f"Could not locate {order.side}_tab selector")
+            assert side_loc is not None
+            await side_loc.click(timeout=timeout, no_wait_after=True)
+
+            # Fill quantity & price
+            _, qty_loc = await self._find_first(page, self.selectors.quantity_input)
+            if qty_loc is None:
+                await _fail_with_shot("qty_err", "Could not locate quantity_input selector")
+            assert qty_loc is not None
+            await qty_loc.click(timeout=timeout)
+            await qty_loc.fill(str(order.quantity), timeout=timeout)
+
+            _, price_loc = await self._find_first(page, self.selectors.price_input)
+            if price_loc is None:
+                await _fail_with_shot("price_err", "Could not locate price_input selector")
+            assert price_loc is not None
+            await price_loc.click(timeout=timeout)
+            await price_loc.fill(str(order.price), timeout=timeout)
+
+            # Safety readback verification before arming
+            qty_actual = normalize_numeric_text(await qty_loc.input_value())
+            price_actual = normalize_numeric_text(await price_loc.input_value())
+            if qty_actual != str(order.quantity):
+                await _fail_with_shot(
+                    "qty_mismatch",
+                    f"Quantity readback mismatch: expected {order.quantity}, got {qty_actual!r}",
                 )
-                if res_loc is None:
-                    await self._capture_screenshot(
-                        page, self._order_shot_prefix(order, "symbol_err")
-                    )
-                    raise RuntimeError(
-                        f"Could not find symbol search result for {order.symbol!r}"
-                    )
-                await res_loc.click()
-                await page.wait_for_timeout(400)
+            if price_actual != str(order.price):
+                await _fail_with_shot(
+                    "price_mismatch",
+                    f"Price readback mismatch: expected {order.price}, got {price_actual!r}",
+                )
 
-        # Select buy/sell side
-        side_candidates = (
-            self.selectors.buy_tab if order.side == "buy" else self.selectors.sell_tab
-        )
-        _, side_loc = await self._find_first(page, side_candidates)
-        if side_loc is None:
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "side_err"))
-            raise RuntimeError(f"Could not locate {order.side}_tab selector")
-        await side_loc.click()
+            # Ensure submit button is ready on screen and pre-bind locator for fast click at T
+            submit_sel, submit_loc = await self._find_first(page, self.selectors.submit_button)
+            if submit_loc is None:
+                await _fail_with_shot(
+                    "submit_missing",
+                    "Could not locate submit_button during prewarm",
+                )
 
-        # Fill quantity & price
-        _, qty_loc = await self._find_first(page, self.selectors.quantity_input)
-        if qty_loc is None:
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "qty_err"))
-            raise RuntimeError("Could not locate quantity_input selector")
-        await qty_loc.click()
-        await qty_loc.fill(str(order.quantity))
-
-        _, price_loc = await self._find_first(page, self.selectors.price_input)
-        if price_loc is None:
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "price_err"))
-            raise RuntimeError("Could not locate price_input selector")
-        await price_loc.click()
-        await price_loc.fill(str(order.price))
-
-        # Safety readback verification before arming
-        qty_actual = normalize_numeric_text(await qty_loc.input_value())
-        price_actual = normalize_numeric_text(await price_loc.input_value())
-        if qty_actual != str(order.quantity):
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "qty_mismatch"))
-            raise RuntimeError(
-                f"Quantity readback mismatch: expected {order.quantity}, got {qty_actual!r}"
+            shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
+            return PrewarmResult(
+                screenshot_name=shot,
+                submit_selector=submit_sel,
+                submit_locator=submit_loc,
             )
-        if price_actual != str(order.price):
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "price_mismatch"))
-            raise RuntimeError(
-                f"Price readback mismatch: expected {order.price}, got {price_actual!r}"
-            )
-
-        # Ensure submit button is ready on screen and pre-bind locator for fast click at T
-        submit_sel, submit_loc = await self._find_first(page, self.selectors.submit_button)
-        if submit_loc is None:
-            await self._capture_screenshot(page, self._order_shot_prefix(order, "submit_missing"))
-            raise RuntimeError("Could not locate submit_button during prewarm")
-
-        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
-        return PrewarmResult(
-            screenshot_name=shot,
-            submit_selector=submit_sel,
-            submit_locator=submit_loc,
-        )
+        except Exception:
+            if not shot_taken_on_err:
+                await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm_err"))
+            raise
 
     async def _resolve_submit_locator(
         self,

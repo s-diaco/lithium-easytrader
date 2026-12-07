@@ -27,6 +27,9 @@ LOW_MEMORY_CHROMIUM_ARGS = [
     "--disable-extensions",
     "--disable-sync",
     "--disable-translate",
+    "--disable-features=BackForwardCache,MediaRouter,OptimizationHints",
+    "--disk-cache-size=33554432",
+    "--media-cache-size=16777216",
     "--metrics-recording-only",
     "--mute-audio",
     "--no-first-run",
@@ -190,6 +193,13 @@ class BrowserManager:
             self._idle_task.cancel()
             self._idle_task = None
 
+        had_resources = bool(
+            self._contexts
+            or self._ephemeral_contexts
+            or self._browser is not None
+            or self._playwright is not None
+        )
+
         for state_path in list(self._contexts):
             await self._close_context_locked(state_path)
 
@@ -209,7 +219,24 @@ class BrowserManager:
             self._playwright = None
             await asyncio.sleep(0)
 
-        logger.info("Closed on-demand Chromium instance to free RAM.")
+        if had_resources:
+            logger.info("Closed on-demand Chromium instance to free RAM.")
+
+    async def persist_storage_state(self, storage_state_path: Path | None = None) -> bool:
+        """Persist refreshed cookies/localStorage from an active, non-stale context to disk."""
+        target = self._resolve_state_path(storage_state_path)
+        async with self._lock:
+            slot = self._contexts.get(target)
+            if slot is None or slot.stale or not target.exists():
+                return False
+            try:
+                state_dict = await slot.context.storage_state()
+                raw = json.dumps(state_dict, ensure_ascii=False).encode("utf-8")
+                save_storage_state_atomic(target, raw)
+                return True
+            except Exception as exc:
+                logger.warning("Failed persisting refreshed storage_state %s: %s", target.name, exc)
+                return False
 
     async def _idle_close_worker(self) -> None:
         try:

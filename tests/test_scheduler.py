@@ -423,3 +423,102 @@ async def test_scheduler_broker_clock_compensation_clamped(tmp_path: Path) -> No
         assert elapsed >= 0.48
     finally:
         await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_serializes_prewarm_per_user_without_blocking_other_users(
+    tmp_path: Path,
+) -> None:
+    class _ConcurrencyTrackingAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.active_by_user: dict[int, int] = {}
+            self.max_by_user: dict[int, int] = {}
+            self.active_total = 0
+            self.max_total = 0
+
+        async def prewarm_order(self, page, order) -> PrewarmResult:
+            uid = order.user_id
+            self.active_by_user[uid] = self.active_by_user.get(uid, 0) + 1
+            self.max_by_user[uid] = max(self.max_by_user.get(uid, 0), self.active_by_user[uid])
+            self.active_total += 1
+            self.max_total = max(self.max_total, self.active_total)
+            try:
+                await asyncio.sleep(0.06)
+                return await super().prewarm_order(page, order)
+            finally:
+                self.active_by_user[uid] -= 1
+                self.active_total -= 1
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        artifacts_dir=tmp_path / "artifacts",
+        force_dry_run=True,
+        precheck_seconds=30,
+        prewarm_seconds=10,
+        late_grace_seconds=3.0,
+        broker_clock_sync_enabled=False,
+    )
+    ledger = Ledger(settings.db_path)
+    alice = ledger.create_user("alice", hash_password("AlicePass123!"))
+    bob = ledger.create_user("bob", hash_password("BobPass1234!"))
+    target = now_tehran() + timedelta(seconds=0.3)
+
+    ledger.import_orders(
+        alice.id,
+        [
+            OrderInput(
+                order_id="a1",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=1000,
+                execute_at=target,
+            ),
+            OrderInput(
+                order_id="a2",
+                symbol="شستا",
+                side="buy",
+                quantity=10,
+                price=1000,
+                execute_at=target,
+            ),
+        ],
+        default_max_order_value=500_000_000,
+    )
+    ledger.import_orders(
+        bob.id,
+        [
+            OrderInput(
+                order_id="b1",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=1000,
+                execute_at=target,
+            ),
+        ],
+        default_max_order_value=500_000_000,
+    )
+
+    adapter = _ConcurrencyTrackingAdapter()
+    scheduler = OrderScheduler(
+        settings, ledger, FakeBrowser(), adapter, RecordingUserNotifier()
+    )
+    scheduler.start()
+    try:
+        for _ in range(50):
+            done = [
+                ledger.get_order(alice.id, "a1").status,  # type: ignore[union-attr]
+                ledger.get_order(alice.id, "a2").status,  # type: ignore[union-attr]
+                ledger.get_order(bob.id, "b1").status,  # type: ignore[union-attr]
+            ]
+            if all(st == "DRY_RUN_DONE" for st in done):
+                break
+            await asyncio.sleep(0.05)
+
+        assert adapter.max_by_user[alice.id] == 1
+        assert adapter.max_by_user[bob.id] == 1
+        assert adapter.max_total >= 2
+    finally:
+        await scheduler.stop()
