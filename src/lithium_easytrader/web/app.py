@@ -65,6 +65,7 @@ STATIC_DIR = WEB_DIR / "static"
 
 SESSION_COOKIE_NAME = "le_session"
 LANG_COOKIE_NAME = "le_lang"
+THEME_COOKIE_NAME = "le_theme"
 SAFE_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
 ARTIFACT_OWNER_RE = re.compile(r"^u(\d+)__")
 
@@ -151,6 +152,12 @@ def _request_lang(request: Request) -> LangCode:
     return resolve_lang(request.cookies.get(LANG_COOKIE_NAME))
 
 
+def _request_theme(request: Request) -> str:
+    """Return an explicit light/dark theme; anything else defaults to light."""
+    value = (request.cookies.get(THEME_COOKIE_NAME) or "").strip().lower()
+    return "dark" if value == "dark" else "light"
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -179,7 +186,14 @@ def create_app(
     )
     app.state.services = services
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+    def inject_theme(request: Request) -> dict[str, Any]:
+        return {"theme": _request_theme(request)}
+
+    templates = Jinja2Templates(
+        directory=str(TEMPLATES_DIR),
+        context_processors=[inject_theme],
+    )
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:

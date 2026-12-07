@@ -175,14 +175,20 @@ def test_i18n_translation_keys_match() -> None:
 def test_language_select_switching_persists_across_login_and_partials(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path)
     with client:
-        # Default is English LTR with flag-based language select present on /login (no visible Apply button)
+        # Default is English LTR with flag-based language select on /login
+        # (no visible Apply button).
         login_en = client.get("/login")
         assert login_en.status_code == 200
-        assert '<html lang="en" dir="ltr">' in login_en.text
+        assert '<html lang="en" dir="ltr"' in login_en.text
         assert 'id="lang-select"' in login_en.text
         assert "<selectedcontent></selectedcontent>" in login_en.text
         assert 'class="lang-flag"' in login_en.text
-        assert '<noscript>\n    <button type="submit" class="btn btn-secondary">Apply</button>\n  </noscript>' in login_en.text
+        noscript_apply = (
+            "<noscript>\n"
+            '    <button type="submit" class="btn btn-secondary">Apply</button>\n'
+            "  </noscript>"
+        )
+        assert noscript_apply in login_en.text
         assert '<option value="en" lang="en" selected>' in login_en.text
         assert '<option value="fa" lang="fa" >' in login_en.text
         login_csrf = _extract_csrf(login_en.text)
@@ -215,7 +221,7 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
 
         login_fa = client.get("/login")
         assert login_fa.status_code == 200
-        assert '<html lang="fa" dir="rtl">' in login_fa.text
+        assert '<html lang="fa" dir="rtl"' in login_fa.text
         assert '<option value="fa" lang="fa" selected>' in login_fa.text
         assert "نام کاربری" in login_fa.text
         assert "رمز عبور" in login_fa.text
@@ -236,7 +242,7 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
 
         dash_fa = client.get("/")
         assert dash_fa.status_code == 200
-        assert '<html lang="fa" dir="rtl">' in dash_fa.text
+        assert '<html lang="fa" dir="rtl"' in dash_fa.text
         assert "زمان‌بندی سفارش جدید" in dash_fa.text
         assert "سفارش‌های زمان‌بندی‌شده و اجراشده" in dash_fa.text
         dash_csrf = _extract_csrf(dash_fa.text)
@@ -282,9 +288,98 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
 
         dash_en = client.get("/")
         assert dash_en.status_code == 200
-        assert '<html lang="en" dir="ltr">' in dash_en.text
+        assert '<html lang="en" dir="ltr"' in dash_en.text
         assert "Schedule New Order" in dash_en.text
         assert "Scheduled &amp; Executed Orders" in dash_en.text
+
+
+def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
+    client, _ = _make_client(tmp_path)
+    with client:
+        _login_client(client, "admin", "TestPass1234!")
+
+        dash = client.get("/")
+        assert dash.status_code == 200
+        html = dash.text
+
+        title_match = re.search(r"<title>(.*?)</title>", html, re.DOTALL)
+        assert title_match is not None
+        title = title_match.group(1)
+        assert "Dashboard | lithium-easytrader" in title
+        assert "<dialog" not in title
+
+        assert 'role="tablist"' in html
+        assert 'role="tab"' in html
+        assert 'role="tabpanel"' in html
+        assert 'id="tab-orders"' in html
+        assert 'id="tab-sending"' in html
+        assert 'id="panel-orders"' in html
+        assert 'id="panel-sending"' in html
+        assert 'hidden="until-found"' in html
+        assert 'id="create-order-form"' in html
+        assert 'id="import-orders-form"' in html
+        assert 'id="order-form-feedback"' in html
+        assert 'id="order-preview-total"' in html
+        assert 'id="main-content"' in html
+        assert 'class="skip-link visually-hidden"' in html
+        assert 'data-theme="light"' in html
+        assert 'data-theme-choice="light"' in html
+        assert 'data-theme-choice="dark"' in html
+        assert 'data-theme-choice="system"' not in html
+        assert TRANSLATIONS["fa"]["tab_sending_orders"] == "ارسال سفارش"
+
+        assert 'id="tab-users"' in html
+        assert 'id="panel-users"' in html
+        assert 'id="admin-users-section"' in html
+
+        # Theme cookie: dark sticks; system/junk fall back to light
+        client.cookies.set("le_theme", "dark")
+        dark = client.get("/")
+        assert 'data-theme="dark"' in dark.text
+        client.cookies.set("le_theme", "system")
+        system = client.get("/")
+        assert 'data-theme="light"' in system.text
+        client.cookies.set("le_theme", "neon")
+        junk = client.get("/")
+        assert 'data-theme="light"' in junk.text
+        client.cookies.set("le_theme", "light")
+
+        # Non-admin user does not get Users tab/panel
+        csrf = _extract_csrf(html)
+        add_alice = client.post(
+            "/admin/users",
+            data={
+                "csrf_token": csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+                "telegram_chat_id": "",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert add_alice.status_code == 200
+
+        client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+        _login_client(client, "alice", "AlicePass123!")
+        alice_dash = client.get("/").text
+        assert 'id="tab-users"' not in alice_dash
+        assert 'id="panel-users"' not in alice_dash
+        assert 'id="admin-users-section"' not in alice_dash
+        assert 'role="tablist"' in alice_dash
+        assert 'hidden="until-found"' in alice_dash
+
+        # FA still renders until-found on inactive panels
+        alice_csrf = _extract_csrf(alice_dash)
+        to_fa = client.post(
+            "/language",
+            data={"lang": "fa", "csrf_token": alice_csrf},
+            follow_redirects=False,
+        )
+        assert to_fa.status_code == 303
+        alice_fa = client.get("/").text
+        assert '<html lang="fa" dir="rtl"' in alice_fa
+        assert 'hidden="until-found"' in alice_fa
+        assert "ارسال سفارش" in alice_fa
 
 
 def _login_client(client: TestClient, username: str, password: str) -> str:
@@ -1110,6 +1205,8 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             assert post_click["btnText"] == "Enable"
 
             # 4. Also verify logs-table-region preserves scroll on /partials/logs refresh
+            await page.click("#tab-logs")
+            await page.wait_for_selector('#panel-logs:not([hidden])')
             logs_wrapper = page.locator("#logs-table-region .table-wrapper")
             logs_box = await logs_wrapper.bounding_box()
             assert logs_box is not None
@@ -1120,7 +1217,7 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             async with page.expect_response(
                 lambda r: r.url.endswith("/partials/logs") and r.status == 200
             ):
-                await page.click('button[hx-get="/partials/logs"]')
+                await page.click('#panel-logs button[hx-get="/partials/logs"]')
             await page.wait_for_timeout(100)
             post_logs_top = await logs_wrapper.evaluate("el => el.scrollTop")
             assert post_logs_top == pre_logs_top

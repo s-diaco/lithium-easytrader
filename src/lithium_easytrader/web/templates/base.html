@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="{{ lang | default('en') }}" dir="{{ dir | default('ltr') }}">
+<html lang="{{ lang | default('en') }}" dir="{{ dir | default('ltr') }}" data-theme="{{ theme | default('light') }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="{{ theme | default('light') }}">
   <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
   {% if csrf_token %}
   <meta name="csrf-token" content="{{ csrf_token }}">
@@ -17,6 +17,7 @@
 </head>
 <body hx-ext="preserve-scroll">
   <div id="a11y-announcer" class="visually-hidden" aria-live="polite"></div>
+  <a href="#main-content" class="skip-link visually-hidden">{{ t.skip_to_content if t else 'Skip to main content' }}</a>
   {% block body %}{% endblock %}
 </body>
 </html>
