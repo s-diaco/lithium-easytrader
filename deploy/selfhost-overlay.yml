@@ -11,8 +11,8 @@ services:
       dockerfile: Dockerfile
     container_name: lithium-easytrader
     restart: unless-stopped
-    shm_size: "512m"
-    mem_limit: 768m
+    shm_size: "256m"
+    mem_limit: ${EASYTRADER_MEM_LIMIT:-2048m}
     env_file:
       - path: ../lithium-easytrader/.env
         required: false
