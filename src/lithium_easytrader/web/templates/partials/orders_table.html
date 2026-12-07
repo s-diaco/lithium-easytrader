@@ -29,7 +29,7 @@
     </thead>
     <tbody>
       {% for o in orders %}
-      <tr>
+      <tr data-row-key="{{ o.order_key }}">
         <th scope="row" class="mono">
           <span class="ltr-isolate">{{ o.order_key }}</span>
           {% if o.notes %}

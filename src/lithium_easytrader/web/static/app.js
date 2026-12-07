@@ -133,6 +133,7 @@
   }
 
   // 5. Accessible :user-invalid ARIA synchronization & fallback
+  const FIELD_SELECTOR = "input:not([type=\"hidden\"]), select:not(.lang-select), textarea";
   const supportsUserInvalid = CSS.supports("selector(:user-invalid)");
   const dirtyState = new WeakMap();
   const announced = new WeakSet();
@@ -161,7 +162,7 @@
   };
 
   const syncFieldState = (el, announce = false) => {
-    if (!el || !el.matches?.("input, select:not(.lang-select), textarea")) return;
+    if (!el || !el.matches?.(FIELD_SELECTOR)) return;
     const invalid = supportsUserInvalid
       ? el.matches(":user-invalid")
       : Boolean(dirtyState.get(el)?.hasBlurred && !el.validity.valid);
@@ -186,7 +187,7 @@
   };
 
   const initFields = (root = document) => {
-    root.querySelectorAll("input, select:not(.lang-select), textarea").forEach((el) => {
+    root.querySelectorAll(FIELD_SELECTOR).forEach((el) => {
       if (!el.hasAttribute("aria-invalid")) el.setAttribute("aria-invalid", "false");
     });
   };
@@ -196,7 +197,7 @@
     "blur",
     (e) => {
       const el = e.target;
-      if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
+      if (!el.matches?.(FIELD_SELECTOR)) return;
       const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
       st.hasBlurred = true;
       dirtyState.set(el, st);
@@ -207,7 +208,7 @@
 
   document.addEventListener("input", (e) => {
     const el = e.target;
-    if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
+    if (!el.matches?.(FIELD_SELECTOR)) return;
     const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
     st.hasInteracted = true;
     dirtyState.set(el, st);
@@ -216,7 +217,7 @@
 
   document.addEventListener("change", (e) => {
     const el = e.target;
-    if (!el.matches?.("input, select:not(.lang-select), textarea")) return;
+    if (!el.matches?.(FIELD_SELECTOR)) return;
     const st = dirtyState.get(el) || { hasInteracted: false, hasBlurred: false };
     st.hasInteracted = true;
     st.hasBlurred = true;
@@ -245,7 +246,7 @@
           dirtyState.delete(el);
           announced.delete(el);
           el.classList?.remove("user-invalid-fallback", "user-valid-fallback");
-          if (el.matches?.("input, select:not(.lang-select), textarea")) {
+          if (el.matches?.(FIELD_SELECTOR)) {
             el.setAttribute("aria-invalid", "false");
             linkError(el, false);
           }
@@ -308,11 +309,423 @@
   };
 
   setInterval(updateClockAndCountdown, 1000);
+
+  // 6b. Scroll-preserving table reconciliation and active-scroll deferral for HTMX updates
+  const scrollingWrappers = new WeakSet();
+  const scrollFallbackTimers = new WeakMap();
+  const pendingPollSwaps = new WeakMap();
+  const supportsScrollEnd = "onscrollend" in window;
+
+  const getPreserveWrapper = (target) => {
+    if (!(target instanceof Element)) return null;
+    if (!target.classList.contains("table-wrapper")) return null;
+    return target.closest('[data-preserve-scroll="true"]') ? target : null;
+  };
+
+  const finishWrapperScroll = (wrapper) => {
+    const timer = scrollFallbackTimers.get(wrapper);
+    if (timer) {
+      clearTimeout(timer);
+      scrollFallbackTimers.delete(wrapper);
+    }
+    if (!scrollingWrappers.has(wrapper)) return;
+    scrollingWrappers.delete(wrapper);
+    const region = wrapper.closest('[data-preserve-scroll="true"]');
+    const pending = region && pendingPollSwaps.get(region);
+    if (pending && region.isConnected && window.htmx) {
+      pendingPollSwaps.delete(region);
+      window.htmx.swap(region, pending.html, pending.swapSpec, {
+        contextElement: region,
+      });
+    }
+  };
+
+  document.addEventListener(
+    "scroll",
+    (event) => {
+      const wrapper = getPreserveWrapper(event.target);
+      if (!wrapper) return;
+      scrollingWrappers.add(wrapper);
+      if (!supportsScrollEnd) {
+        const prevTimer = scrollFallbackTimers.get(wrapper);
+        if (prevTimer) clearTimeout(prevTimer);
+        scrollFallbackTimers.set(
+          wrapper,
+          setTimeout(() => finishWrapperScroll(wrapper), 150)
+        );
+      }
+    },
+    true
+  );
+
+  if (supportsScrollEnd) {
+    document.addEventListener(
+      "scrollend",
+      (event) => {
+        const wrapper = getPreserveWrapper(event.target);
+        if (wrapper) finishWrapperScroll(wrapper);
+      },
+      true
+    );
+  }
+
+  const moveNodeBefore = (parent, node, ref) => {
+    if ("moveBefore" in Element.prototype && typeof parent.moveBefore === "function") {
+      parent.moveBefore(node, ref);
+    } else {
+      parent.insertBefore(node, ref);
+    }
+  };
+
+  const normalizeRowHtml = (row) => {
+    const hasTransient =
+      row.querySelector('input[name="csrf_token"], [aria-invalid="false"]') !== null ||
+      row.classList.contains("htmx-added") ||
+      row.classList.contains("htmx-settling") ||
+      row.querySelector(".htmx-request, .htmx-added, .htmx-settling") !== null;
+    if (!hasTransient) return row.outerHTML;
+    const clone = row.cloneNode(true);
+    for (const cls of ["htmx-added", "htmx-settling", "htmx-request"]) {
+      clone.classList.remove(cls);
+      for (const el of clone.querySelectorAll(`.${cls}`)) {
+        el.classList.remove(cls);
+        if (el.classList.length === 0) el.removeAttribute("class");
+      }
+    }
+    if (clone.classList.length === 0) clone.removeAttribute("class");
+    for (const field of clone.querySelectorAll('[aria-invalid="false"]')) {
+      field.removeAttribute("aria-invalid");
+    }
+    for (const inp of clone.querySelectorAll('input[name="csrf_token"]')) {
+      inp.setAttribute("value", "__CSRF__");
+    }
+    return clone.outerHTML;
+  };
+
+  const syncCsrfTokens = (existingRow, newRow) => {
+    const oldInputs = existingRow.querySelectorAll('input[name="csrf_token"]');
+    const newInputs = newRow.querySelectorAll('input[name="csrf_token"]');
+    const count = Math.min(oldInputs.length, newInputs.length);
+    for (let i = 0; i < count; i += 1) {
+      const nextVal = newInputs[i].value;
+      if (oldInputs[i].value !== nextVal) {
+        oldInputs[i].value = nextVal;
+        oldInputs[i].setAttribute("value", nextVal);
+      }
+    }
+  };
+
+  const buildRowKeyMap = (tbody) => {
+    const map = new Map();
+    for (const row of tbody.children) {
+      const key = row.getAttribute("data-row-key");
+      if (!key || map.has(key)) return null;
+      map.set(key, row);
+    }
+    return map;
+  };
+
+  const captureRowFocus = (oldTbody) => {
+    const active = document.activeElement;
+    if (!active || !oldTbody.contains(active)) return null;
+    const row = active.closest("tr[data-row-key]");
+    if (!row || !oldTbody.contains(row)) return null;
+    const key = row.getAttribute("data-row-key");
+    const form = active.closest("form[action]");
+    const action = form ? form.getAttribute("action") : null;
+    const shot = active.getAttribute("data-screenshot");
+    const focusables = Array.from(row.querySelectorAll("button, a[href], input, summary"));
+    return { key, action, shot, index: focusables.indexOf(active) };
+  };
+
+  const restoreRowFocus = (oldWrapper, oldTbody, focusInfo) => {
+    if (!focusInfo || oldWrapper.contains(document.activeElement)) return;
+    let targetRow = null;
+    for (const row of oldTbody.children) {
+      if (row.getAttribute("data-row-key") === focusInfo.key) {
+        targetRow = row;
+        break;
+      }
+    }
+    let targetEl = null;
+    if (targetRow) {
+      if (focusInfo.action) {
+        for (const form of targetRow.querySelectorAll("form[action]")) {
+          if (form.getAttribute("action") === focusInfo.action) {
+            targetEl = form.querySelector("button, input[type='submit']");
+            break;
+          }
+        }
+      }
+      if (!targetEl && focusInfo.shot) {
+        for (const btn of targetRow.querySelectorAll("[data-screenshot]")) {
+          if (btn.getAttribute("data-screenshot") === focusInfo.shot) {
+            targetEl = btn;
+            break;
+          }
+        }
+      }
+      if (!targetEl) {
+        const focusables = targetRow.querySelectorAll("button, a[href], input, summary");
+        if (focusInfo.index >= 0 && focusInfo.index < focusables.length) {
+          targetEl = focusables[focusInfo.index];
+        } else if (focusables.length > 0) {
+          targetEl = focusables[0];
+        }
+      }
+    }
+    (targetEl || oldWrapper).focus({ preventScroll: true });
+  };
+
+  const captureScrollAnchor = (oldWrapper, oldTable, oldTbody, validKeys) => {
+    const wrapperRect = oldWrapper.getBoundingClientRect();
+    const oldThead = oldTable.querySelector(":scope > thead");
+    const theadRect = oldThead ? oldThead.getBoundingClientRect() : null;
+    const visibleTop =
+      theadRect && theadRect.height > 0 && theadRect.top <= wrapperRect.top + 2
+        ? theadRect.bottom
+        : wrapperRect.top;
+    for (const row of oldTbody.children) {
+      const key = row.getAttribute("data-row-key");
+      if (!key || !validKeys.has(key)) continue;
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > visibleTop + 1) {
+        return { key, offsetTop: rect.top - wrapperRect.top };
+      }
+    }
+    return null;
+  };
+
+  const restoreScrollPosition = (
+    oldWrapper,
+    oldTbody,
+    savedScrollTop,
+    savedScrollLeft,
+    anchor
+  ) => {
+    if (oldWrapper.scrollLeft !== savedScrollLeft) {
+      oldWrapper.scrollLeft = savedScrollLeft;
+    }
+    if (savedScrollTop > 0) {
+      let anchorRow = null;
+      if (anchor) {
+        for (const row of oldTbody.children) {
+          if (row.getAttribute("data-row-key") === anchor.key) {
+            anchorRow = row;
+            break;
+          }
+        }
+      }
+      if (anchorRow) {
+        const currentOffset =
+          anchorRow.getBoundingClientRect().top - oldWrapper.getBoundingClientRect().top;
+        const delta = currentOffset - anchor.offsetTop;
+        if (Math.abs(delta) >= 1) {
+          oldWrapper.scrollTop = Math.max(0, oldWrapper.scrollTop + delta);
+        }
+      } else if (oldWrapper.scrollTop === 0) {
+        oldWrapper.scrollTop = savedScrollTop;
+      }
+    } else if (oldWrapper.scrollTop !== 0) {
+      oldWrapper.scrollTop = 0;
+    }
+  };
+
+  const syncRegionChrome = (target, fragment, oldWrapper, newWrapper, processed) => {
+    const newChildren = Array.from(fragment.children);
+    const newIdx = newChildren.indexOf(newWrapper);
+    const beforeNew = newChildren.slice(0, newIdx);
+    const afterNew = newChildren.slice(newIdx + 1);
+
+    const beforeOld = [];
+    const afterOld = [];
+    let seenWrapper = false;
+    for (const child of Array.from(target.children)) {
+      if (child === oldWrapper) {
+        seenWrapper = true;
+      } else if (!seenWrapper) {
+        beforeOld.push(child);
+      } else {
+        afterOld.push(child);
+      }
+    }
+
+    const sameList = (a, b) =>
+      a.length === b.length && a.every((el, idx) => el.outerHTML === b[idx].outerHTML);
+
+    if (!sameList(beforeOld, beforeNew)) {
+      const oldHeader = beforeOld.find((el) => el.classList.contains("section-header"));
+      const newHeader = beforeNew.find((el) => el.classList.contains("section-header"));
+      const keepHeader =
+        Boolean(oldHeader && newHeader && oldHeader.outerHTML === newHeader.outerHTML);
+      for (const el of beforeOld) {
+        if (keepHeader && el === oldHeader) continue;
+        el.remove();
+      }
+      let headerPassed = false;
+      for (const el of beforeNew) {
+        if (keepHeader && el === newHeader) {
+          headerPassed = true;
+          continue;
+        }
+        const ref = keepHeader && !headerPassed ? oldHeader : oldWrapper;
+        target.insertBefore(el, ref);
+        processed.push(el);
+      }
+    }
+
+    if (!sameList(afterOld, afterNew)) {
+      for (const el of afterOld) el.remove();
+      for (const el of afterNew) {
+        target.appendChild(el);
+        processed.push(el);
+      }
+    }
+  };
+
+  const reconcileTableWrapper = (oldWrapper, newWrapper, processed) => {
+    const oldTable = oldWrapper.querySelector(":scope > table");
+    const newTable = newWrapper.querySelector(":scope > table");
+    const oldTbody = oldTable?.querySelector(":scope > tbody");
+    const newTbody = newTable?.querySelector(":scope > tbody");
+
+    for (const attr of ["class", "aria-label", "aria-labelledby"]) {
+      const nextVal = newWrapper.getAttribute(attr);
+      if (nextVal === null) oldWrapper.removeAttribute(attr);
+      else if (oldWrapper.getAttribute(attr) !== nextVal) oldWrapper.setAttribute(attr, nextVal);
+    }
+
+    const oldThead = oldTable.querySelector(":scope > thead");
+    const newThead = newTable.querySelector(":scope > thead");
+    if (oldThead && newThead && oldThead.outerHTML !== newThead.outerHTML) {
+      oldThead.replaceWith(newThead);
+    }
+
+    const savedScrollTop = oldWrapper.scrollTop;
+    const savedScrollLeft = oldWrapper.scrollLeft;
+    const focusInfo = captureRowFocus(oldTbody);
+
+    const oldByKey = buildRowKeyMap(oldTbody);
+    const newByKey = buildRowKeyMap(newTbody);
+    if (!oldByKey || !newByKey) {
+      const newRows = Array.from(newTbody.children);
+      oldTbody.replaceChildren(...newRows);
+      restoreScrollPosition(oldWrapper, oldTbody, savedScrollTop, savedScrollLeft, null);
+      restoreRowFocus(oldWrapper, oldTbody, focusInfo);
+      processed.push(...newRows);
+      return;
+    }
+
+    const newRows = Array.from(newTbody.children);
+    const newKeySet = new Set(newByKey.keys());
+    let anchor = null;
+    let mutated = false;
+    const markMutated = () => {
+      if (mutated) return;
+      if (savedScrollTop > 0) {
+        anchor = captureScrollAnchor(oldWrapper, oldTable, oldTbody, newKeySet);
+      }
+      mutated = true;
+    };
+
+    for (const [key, oldRow] of oldByKey) {
+      if (!newKeySet.has(key)) {
+        markMutated();
+        oldRow.remove();
+      }
+    }
+
+    let cursor = oldTbody.firstElementChild;
+    for (const newRow of newRows) {
+      const key = newRow.getAttribute("data-row-key");
+      const existing = oldByKey.get(key);
+      if (existing) {
+        if (normalizeRowHtml(existing) === normalizeRowHtml(newRow)) {
+          syncCsrfTokens(existing, newRow);
+          if (existing !== cursor) {
+            markMutated();
+            moveNodeBefore(oldTbody, existing, cursor);
+          } else {
+            cursor = cursor.nextElementSibling;
+          }
+        } else {
+          markMutated();
+          if (existing === cursor) {
+            cursor = existing.nextElementSibling;
+            existing.replaceWith(newRow);
+          } else {
+            oldTbody.insertBefore(newRow, cursor);
+            existing.remove();
+          }
+          processed.push(newRow);
+        }
+      } else {
+        markMutated();
+        oldTbody.insertBefore(newRow, cursor);
+        processed.push(newRow);
+      }
+    }
+
+    if (mutated) {
+      restoreScrollPosition(oldWrapper, oldTbody, savedScrollTop, savedScrollLeft, anchor);
+      restoreRowFocus(oldWrapper, oldTbody, focusInfo);
+    }
+  };
+
+  const findDirectChild = (parent, className) => {
+    for (const child of parent.children) {
+      if (child.classList.contains(className)) return child;
+    }
+    return null;
+  };
+
+  if (window.htmx) {
+    window.htmx.defineExtension("preserve-scroll", {
+      handleSwap(swapStyle, target, fragment) {
+        if (swapStyle !== "innerHTML" || target?.dataset?.preserveScroll !== "true") {
+          return false;
+        }
+        const oldWrapper = findDirectChild(target, "table-wrapper");
+        const newWrapper = findDirectChild(fragment, "table-wrapper");
+        if (
+          !oldWrapper ||
+          !newWrapper ||
+          !oldWrapper.querySelector(":scope > table > tbody") ||
+          !newWrapper.querySelector(":scope > table > tbody")
+        ) {
+          return false;
+        }
+
+        const processed = [];
+        syncRegionChrome(target, fragment, oldWrapper, newWrapper, processed);
+        reconcileTableWrapper(oldWrapper, newWrapper, processed);
+        return processed;
+      },
+    });
+  }
+
   document.body.addEventListener("htmx:beforeSwap", (event) => {
     const status = event.detail.xhr?.status;
     if (status === 400 || status === 403 || status === 404 || status === 409 || status === 422) {
       event.detail.shouldSwap = true;
       event.detail.isError = false;
+    }
+    const target = event.detail.target;
+    if (!target || target.dataset?.preserveScroll !== "true") return;
+    const isBackgroundPoll =
+      event.detail.elt === target && !event.detail.requestConfig?.triggeringEvent;
+    if (!isBackgroundPoll) {
+      pendingPollSwaps.delete(target);
+      return;
+    }
+    if (!event.detail.shouldSwap || event.detail.isError) return;
+    const wrapper = target.querySelector(":scope > .table-wrapper");
+    if (wrapper && scrollingWrappers.has(wrapper) && wrapper.isConnected) {
+      pendingPollSwaps.set(target, {
+        html: event.detail.serverResponse,
+        swapSpec: { swapStyle: "innerHTML", swapDelay: 0, settleDelay: 20 },
+      });
+      event.detail.shouldSwap = false;
     }
   });
   document.body.addEventListener("htmx:afterRequest", (event) => {
