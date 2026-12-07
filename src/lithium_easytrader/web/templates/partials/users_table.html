@@ -4,7 +4,7 @@
 </div>
 {% endif %}
 
-<div class="section-header">
+<div class="section-header" data-users-count="{{ users_list | length }}">
   <h3 id="users-table-caption">{{ t.users_table_heading }}</h3>
   <span class="muted">{{ t.users_total.format(count=users_list | length) }}</span>
 </div>

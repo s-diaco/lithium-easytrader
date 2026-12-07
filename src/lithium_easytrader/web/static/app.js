@@ -25,6 +25,27 @@
     }
   });
 
+  // 1c. Explicit Light/Dark theme control (cookie le_theme; no System mode)
+  const themeMeta = document.querySelector('meta[name="color-scheme"]');
+  const setTheme = (theme) => {
+    const next = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    if (themeMeta) themeMeta.setAttribute("content", next);
+    const secure = window.location.protocol === "https:" ? "; Secure" : "";
+    document.cookie = `le_theme=${next}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
+      btn.setAttribute(
+        "aria-pressed",
+        String(btn.getAttribute("data-theme-choice") === next)
+      );
+    });
+  };
+  document.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("[data-theme-choice]");
+    if (!btn) return;
+    setTheme(btn.getAttribute("data-theme-choice"));
+  });
+
   // 2. Password show/hide toggle
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-toggle-password]");
@@ -733,12 +754,298 @@
     if (event.detail.successful && elt?.dataset?.resetOnSuccess === "true") {
       elt.reset();
     }
+
+    const formId = elt?.id;
+    if (formId !== "create-order-form" && formId !== "import-orders-form") return;
+
+    const feedback = document.getElementById("order-form-feedback");
+    if (feedback) feedback.replaceChildren();
+
+    const status = event.detail.xhr?.status;
+    const ok = Boolean(event.detail.successful) && status >= 200 && status < 300;
+    if (ok) {
+      if (typeof selectWorkspaceTab === "function") selectWorkspaceTab("orders");
+      if (formId === "create-order-form" && typeof elt.reset === "function") {
+        elt.reset();
+      }
+      return;
+    }
+    if (status === 422 || status === 409) {
+      if (typeof selectWorkspaceTab === "function") selectWorkspaceTab("sending");
+      const banner = document.querySelector("#orders-table-region .banner");
+      if (feedback && banner) {
+        feedback.appendChild(banner.cloneNode(true));
+      }
+    }
   });
   document.body.addEventListener("htmx:afterSwap", () => {
     syncServerClockOffset();
     updateClockAndCountdown();
     initFields(document);
+    if (typeof syncOrdersTabCount === "function") syncOrdersTabCount();
+    if (typeof applyOrderFilters === "function") applyOrderFilters();
+    if (typeof applyLogFilters === "function") applyLogFilters();
   });
+
+  // 6c. Workspace tabs, client filters, and order notional preview
+  const TAB_STORAGE_KEY = "le_active_tab";
+  const QUEUED_STATUSES = new Set(["PENDING", "PREWARMING", "PREWARMED", "SUBMITTING"]);
+  const DONE_STATUSES = new Set(["SUBMITTED", "DRY_RUN_DONE"]);
+  const ISSUE_STATUSES = new Set(["FAILED", "CANCELLED", "UNKNOWN"]);
+
+  let selectWorkspaceTab = () => {};
+  let syncOrdersTabCount = () => {};
+  let applyOrderFilters = () => {};
+  let applyLogFilters = () => {};
+
+  const formatGrouped = (n) =>
+    new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(n);
+
+  const initTabs = () => {
+    const tablist = document.querySelector('.workspace-tabs [role="tablist"]');
+    if (!tablist) return;
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    const panels = Array.from(document.querySelectorAll(".tab-panels [role='tabpanel']"));
+    if (!tabs.length || !panels.length) return;
+
+    const tabById = new Map(tabs.map((tab) => [tab.dataset.tab, tab]));
+    const panelById = new Map(panels.map((panel) => [panel.dataset.tab, panel]));
+
+    selectWorkspaceTab = (tabId, { focus = false, updateHash = true } = {}) => {
+      let nextId = tabId;
+      if (!tabById.has(nextId)) nextId = "orders";
+      tabs.forEach((tab) => {
+        const selected = tab.dataset.tab === nextId;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && focus) {
+          tab.focus();
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
+      panels.forEach((panel) => {
+        const selected = panel.dataset.tab === nextId;
+        if (selected) {
+          panel.removeAttribute("hidden");
+        } else {
+          panel.setAttribute("hidden", "until-found");
+        }
+      });
+      try {
+        sessionStorage.setItem(TAB_STORAGE_KEY, nextId);
+      } catch (_err) {
+        /* ignore quota / private mode */
+      }
+      if (updateHash) {
+        const url = new URL(window.location.href);
+        url.hash = nextId === "orders" ? "" : nextId;
+        history.replaceState(null, "", url);
+      }
+    };
+
+    tablist.addEventListener("click", (event) => {
+      const tab = event.target.closest?.('[role="tab"]');
+      if (!tab || !tablist.contains(tab)) return;
+      selectWorkspaceTab(tab.dataset.tab, { focus: true });
+    });
+
+    tablist.addEventListener("keydown", (event) => {
+      const current = event.target.closest?.('[role="tab"]');
+      if (!current || !tablist.contains(current)) return;
+      const rtl = document.documentElement.dir === "rtl";
+      const idx = tabs.indexOf(current);
+      if (idx < 0) return;
+      let nextIdx = idx;
+      if (event.key === "ArrowRight") nextIdx = rtl ? idx - 1 : idx + 1;
+      else if (event.key === "ArrowLeft") nextIdx = rtl ? idx + 1 : idx - 1;
+      else if (event.key === "Home") nextIdx = 0;
+      else if (event.key === "End") nextIdx = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      nextIdx = (nextIdx + tabs.length) % tabs.length;
+      selectWorkspaceTab(tabs[nextIdx].dataset.tab, { focus: true });
+    });
+
+    document.addEventListener("click", (event) => {
+      const switcher = event.target.closest?.("[data-switch-tab]");
+      if (!switcher) return;
+      selectWorkspaceTab(switcher.getAttribute("data-switch-tab"), { focus: true });
+    });
+
+    const panelsRoot = document.querySelector(".tab-panels");
+    if (panelsRoot) {
+      panelsRoot.addEventListener("beforematch", (event) => {
+        const panel = event.target.closest?.('[role="tabpanel"]');
+        if (!panel?.dataset?.tab) return;
+        selectWorkspaceTab(panel.dataset.tab, { focus: false });
+      });
+    }
+
+    const hash = (window.location.hash || "").replace(/^#/, "");
+    let initial = hash;
+    if (!tabById.has(initial)) {
+      try {
+        initial = sessionStorage.getItem(TAB_STORAGE_KEY) || "orders";
+      } catch (_err) {
+        initial = "orders";
+      }
+    }
+    if (!tabById.has(initial)) initial = "orders";
+    selectWorkspaceTab(initial, { updateHash: Boolean(hash && tabById.has(hash)) });
+  };
+
+  syncOrdersTabCount = () => {
+    const countEl = document.querySelector("#orders-table-region [data-orders-count]");
+    const badge = document.getElementById("orders-tab-count");
+    if (!badge) return;
+    if (countEl) badge.textContent = countEl.getAttribute("data-orders-count") || "0";
+  };
+
+  applyOrderFilters = () => {
+    const activePill = document.querySelector(
+      '[data-order-filter-group] .filter-pill[aria-pressed="true"]'
+    );
+    const filter = activePill?.getAttribute("data-order-filter") || "all";
+    const query = (document.getElementById("orders-search")?.value || "")
+      .trim()
+      .toLowerCase();
+    const rows = document.querySelectorAll("#orders-table-region tbody tr[data-order-status]");
+    let visible = 0;
+    rows.forEach((row) => {
+      const status = row.getAttribute("data-order-status") || "";
+      const search = (row.getAttribute("data-order-search") || "").toLowerCase();
+      let statusOk = true;
+      if (filter === "queued") statusOk = QUEUED_STATUSES.has(status);
+      else if (filter === "done") statusOk = DONE_STATUSES.has(status);
+      else if (filter === "issues") statusOk = ISSUE_STATUSES.has(status);
+      const searchOk = !query || search.includes(query);
+      const show = statusOk && searchOk;
+      if (show) {
+        row.removeAttribute("hidden");
+        visible += 1;
+      } else {
+        row.setAttribute("hidden", "");
+      }
+    });
+    const empty = document.getElementById("orders-filter-empty");
+    if (empty) {
+      const hasRows = rows.length > 0;
+      empty.hidden = !(hasRows && visible === 0);
+    }
+  };
+
+  applyLogFilters = () => {
+    const activePill = document.querySelector(
+      '[data-log-filter-group] .filter-pill[aria-pressed="true"]'
+    );
+    const filter = activePill?.getAttribute("data-log-filter") || "all";
+    document.querySelectorAll("#logs-table-region tbody tr[data-log-level]").forEach((row) => {
+      const level = row.getAttribute("data-log-level") || "";
+      const show = filter === "all" || level === filter;
+      if (show) row.removeAttribute("hidden");
+      else row.setAttribute("hidden", "");
+    });
+  };
+
+  document.addEventListener("click", (event) => {
+    const orderPill = event.target.closest?.("[data-order-filter]");
+    if (orderPill) {
+      const group = orderPill.closest("[data-order-filter-group]");
+      group?.querySelectorAll(".filter-pill").forEach((pill) => {
+        pill.setAttribute("aria-pressed", String(pill === orderPill));
+      });
+      applyOrderFilters();
+      return;
+    }
+    const logPill = event.target.closest?.("[data-log-filter]");
+    if (logPill) {
+      const group = logPill.closest("[data-log-filter-group]");
+      group?.querySelectorAll(".filter-pill").forEach((pill) => {
+        pill.setAttribute("aria-pressed", String(pill === logPill));
+      });
+      applyLogFilters();
+    }
+  });
+
+  document.addEventListener("input", (event) => {
+    if (event.target?.id === "orders-search") applyOrderFilters();
+  });
+
+  const updateOrderPreview = () => {
+    const form = document.getElementById("create-order-form");
+    const totalEl = document.getElementById("order-preview-total");
+    const previewBox = totalEl?.closest(".order-preview");
+    if (!form || !totalEl || !previewBox) return;
+
+    const qty = Number(document.getElementById("order-qty")?.value);
+    const price = Number(document.getElementById("order-price")?.value);
+    const capRaw = document.getElementById("order-cap")?.value;
+    const capInput = Number(capRaw);
+    const defaultCap = Number(form.dataset.defaultCap);
+    const cap = Number.isFinite(capInput) && capInput > 0
+      ? capInput
+      : Number.isFinite(defaultCap) && defaultCap > 0
+        ? defaultCap
+        : null;
+    const dryRun = Boolean(document.getElementById("order-dry-run")?.checked);
+
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || price <= 0) {
+      totalEl.innerHTML = `<span class="muted">${form.dataset.previewEnter || ""}</span>`;
+      previewBox.removeAttribute("data-cap-state");
+      return;
+    }
+
+    const total = qty * price;
+    const toman = total / 10;
+    let capState = "";
+    let capLabel = "";
+    if (cap != null) {
+      if (total > cap) {
+        capState = "exceeded";
+        capLabel = form.dataset.previewCapExceeded || "";
+      } else {
+        capState = "ok";
+        capLabel = form.dataset.previewCapOk || "";
+      }
+    }
+    if (capState) previewBox.setAttribute("data-cap-state", capState);
+    else previewBox.removeAttribute("data-cap-state");
+
+    const modeLabel = dryRun
+      ? form.dataset.previewModeDry || "Dry-run"
+      : form.dataset.previewModeLive || "Live";
+
+    totalEl.innerHTML = `
+      <div class="order-preview-metric">
+        <span class="muted">${form.dataset.previewIrr || ""}</span>
+        <strong class="ltr-isolate">${formatGrouped(total)}</strong>
+      </div>
+      <div class="order-preview-metric">
+        <span class="muted">${form.dataset.previewToman || ""}</span>
+        <strong class="ltr-isolate">${formatGrouped(toman)}</strong>
+      </div>
+      <div class="order-preview-metric">
+        <span class="badge ${dryRun ? "badge-warning" : "badge-danger"}">${modeLabel}</span>
+        ${capLabel ? `<span class="badge ${capState === "exceeded" ? "badge-danger" : "badge-success"}">${capLabel}</span>` : ""}
+      </div>
+    `;
+  };
+
+  document.addEventListener("input", (event) => {
+    const id = event.target?.id;
+    if (id === "order-qty" || id === "order-price" || id === "order-cap") {
+      updateOrderPreview();
+    }
+  });
+  document.addEventListener("change", (event) => {
+    if (event.target?.id === "order-dry-run") updateOrderPreview();
+  });
+
+  initTabs();
+  syncOrdersTabCount();
+  applyOrderFilters();
+  applyLogFilters();
+  updateOrderPreview();
 
   // 7. In-dashboard interactive EasyTrader login modal (WebSocket + CDP JPEG canvas)
   const openLoginBtn = document.getElementById("open-interactive-login-btn");

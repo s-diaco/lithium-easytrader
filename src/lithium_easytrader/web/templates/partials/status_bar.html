@@ -4,8 +4,8 @@
 </div>
 {% endif %}
 
-<section class="status-grid" aria-label="{{ t.status_section_label }}">
-  <article class="stat-card">
+<section class="status-ribbon" aria-label="{{ t.status_section_label }}">
+  <article class="stat-tile">
     <div class="stat-label">{{ t.status_clock_label }}</div>
     <div class="stat-value mono">
       <span
@@ -17,7 +17,7 @@
     <div class="stat-sub muted"><span class="ltr-isolate">{{ now_utc_str }}</span></div>
   </article>
 
-  <article class="stat-card">
+  <article class="stat-tile">
     <div class="stat-label">{{ t.status_ntp_label }}</div>
     {% if clock.synchronized is true and not clock.warning %}
       <div class="stat-value"><span class="badge badge-success">{{ t.status_ntp_sync }}</span></div>
@@ -33,7 +33,7 @@
       {{ t.broker_clock_label }}
       {% if broker_clock.offset_ms is not none %}
         <span class="ltr-isolate mono">{{ "%+.1f"|format(broker_clock.offset_ms) }}ms</span>
-        (<span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
+        <span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
       {% else %}
         {{ t.broker_clock_unset }}
       {% endif %}
@@ -48,11 +48,11 @@
       class="stat-actions"
     >
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="btn btn-sm btn-secondary">{{ t.probe_broker_clock_btn }}</button>
+      <button type="submit" class="btn btn-sm btn-secondary">{{ t.probe_short_btn }}</button>
     </form>
   </article>
 
-  <article class="stat-card">
+  <article class="stat-tile">
     <div class="stat-label">{{ t.status_session_label }}</div>
     <div class="stat-value">
       {% if session_health.status == "valid" %}
@@ -73,7 +73,7 @@
     <div class="stat-sub muted">{{ session_health.detail_display }}</div>
   </article>
 
-  <article class="stat-card">
+  <article class="stat-tile">
     <div class="stat-label">{{ t.status_next_order_label }}</div>
     {% if next_order %}
       <div class="stat-value mono">
@@ -93,7 +93,7 @@
     {% endif %}
   </article>
 
-  <article class="stat-card {% if kill_switch %}stat-card-danger{% endif %}">
+  <article class="stat-tile {% if kill_switch %}stat-tile-danger{% endif %}">
     <div class="stat-label">{{ t.status_kill_switch_label }}</div>
     <div class="stat-value">
       {% if kill_switch %}

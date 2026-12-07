@@ -37,6 +37,25 @@
     --warning-bg-light: #fffbeb;
     --warning-bg-dark: #33240f;
 
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --label-2: "Symbol";
+    --label-3: "Side";
+    --label-4: "Qty x Price";
+    --label-5: "Execute At";
+    --label-6: "Mode / Enabled";
+    --label-7: "Status & Drift";
+    --label-8: "Artifacts & Actions";
+    --user-label-2: "Role";
+    --user-label-3: "Account";
+    --user-label-4: "EasyTrader Session";
+    --user-label-5: "Kill Switch";
+    --user-label-6: "Orders";
+    --user-label-7: "Telegram ID";
+    --user-label-8: "Actions";
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
     --bg-canvas: var(--bg-canvas-light);
     --bg-surface: var(--bg-surface-light);
     --bg-subtle: var(--bg-subtle-light);
@@ -53,64 +72,51 @@
     --warning-bg: var(--warning-bg-light);
     --scrollbar-track: #e5e7eb;
     --scrollbar-thumb: #6b7280;
-
-    @media (prefers-color-scheme: dark) {
-      --bg-canvas: var(--bg-canvas-dark);
-      --bg-surface: var(--bg-surface-dark);
-      --bg-subtle: var(--bg-subtle-dark);
-      --text-primary: var(--text-primary-dark);
-      --text-muted: var(--text-muted-dark);
-      --border-color: var(--border-dark);
-      --accent: var(--accent-dark);
-      --accent-text: var(--accent-text-dark);
-      --danger: var(--danger-dark);
-      --danger-bg: var(--danger-bg-dark);
-      --success: var(--success-dark);
-      --success-bg: var(--success-bg-dark);
-      --warning: var(--warning-dark);
-      --warning-bg: var(--warning-bg-dark);
-      --scrollbar-track: #1b2430;
-      --scrollbar-thumb: #6c7c92;
-    }
-
-    @supports (color: light-dark(white, black)) {
-      --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
-      --bg-surface: light-dark(var(--bg-surface-light), var(--bg-surface-dark));
-      --bg-subtle: light-dark(var(--bg-subtle-light), var(--bg-subtle-dark));
-      --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
-      --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
-      --border-color: light-dark(var(--border-light), var(--border-dark));
-      --accent: light-dark(var(--accent-light), var(--accent-dark));
-      --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
-      --danger: light-dark(var(--danger-light), var(--danger-dark));
-      --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
-      --success: light-dark(var(--success-light), var(--success-dark));
-      --success-bg: light-dark(var(--success-bg-light), var(--success-bg-dark));
-      --warning: light-dark(var(--warning-light), var(--warning-dark));
-      --warning-bg: light-dark(var(--warning-bg-light), var(--warning-bg-dark));
-      --scrollbar-track: light-dark(#e5e7eb, #1b2430);
-      --scrollbar-thumb: light-dark(#6b7280, #6c7c92);
-    }
-
-    color-scheme: light dark;
     accent-color: var(--accent);
     scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
 
-    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --label-2: "Symbol";
-    --label-3: "Side";
-    --label-4: "Qty x Price";
-    --label-5: "Execute At";
-    --label-6: "Mode / Enabled";
-    --label-7: "Status & Drift";
-    --label-8: "Artifacts & Actions";
-    --user-label-2: "Role";
-    --user-label-3: "Account";
-    --user-label-4: "EasyTrader Session";
-    --user-label-5: "Kill Switch";
-    --user-label-6: "Orders";
-    --user-label-7: "Telegram ID";
-    --user-label-8: "Actions";
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg-canvas: var(--bg-canvas-dark);
+    --bg-surface: var(--bg-surface-dark);
+    --bg-subtle: var(--bg-subtle-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-muted: var(--text-muted-dark);
+    --border-color: var(--border-dark);
+    --accent: var(--accent-dark);
+    --accent-text: var(--accent-text-dark);
+    --danger: var(--danger-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --success: var(--success-dark);
+    --success-bg: var(--success-bg-dark);
+    --warning: var(--warning-dark);
+    --warning-bg: var(--warning-bg-dark);
+    --scrollbar-track: #1b2430;
+    --scrollbar-thumb: #6c7c92;
+    accent-color: var(--accent);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+
+  @media (forced-colors: active) {
+    :root[data-theme] {
+      --bg-canvas: Canvas;
+      --bg-surface: Canvas;
+      --bg-subtle: Canvas;
+      --text-primary: CanvasText;
+      --text-muted: CanvasText;
+      --border-color: CanvasText;
+      --accent: LinkText;
+      --accent-text: Canvas;
+      --danger: CanvasText;
+      --danger-bg: Canvas;
+      --success: CanvasText;
+      --success-bg: Canvas;
+      --warning: CanvasText;
+      --warning-bg: Canvas;
+      --scrollbar-track: Canvas;
+      --scrollbar-thumb: CanvasText;
+    }
   }
 
   :root[lang="fa"] {
@@ -193,9 +199,29 @@
 
 @layer components {
   .container {
-    max-inline-size: 82rem;
+    max-inline-size: 88rem;
     margin-inline: auto;
     padding-inline: 1rem;
+  }
+
+  .skip-link:focus-within,
+  .skip-link:active {
+    position: fixed;
+    inset-block-start: 0.75rem;
+    inset-inline-start: 0.75rem;
+    z-index: 1000;
+    clip-path: none;
+    overflow: visible;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding: 0.55rem 0.85rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.45rem;
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    text-decoration: none;
+    white-space: normal;
   }
 
   .topbar {
@@ -242,6 +268,40 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0.6rem 0.75rem;
+  }
+
+  .theme-group {
+    display: inline-flex;
+    align-items: stretch;
+    border: 1px solid var(--border-color);
+    border-radius: 0.45rem;
+    overflow: hidden;
+    background-color: var(--bg-subtle);
+  }
+
+  .theme-btn {
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    min-height: 40px;
+    padding: 0.35rem 0.7rem;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .theme-btn[aria-pressed="true"] {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .theme-icon {
+    flex-shrink: 0;
   }
 
   .lang-form {
@@ -358,14 +418,18 @@
     align-items: start;
   }
 
-  .status-grid {
+  .status-ribbon {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.5rem), 1fr));
-    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr));
+    gap: 0.55rem;
+    padding: 0.55rem;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 0.625rem;
   }
 
   .card,
-  .stat-card {
+  .stat-tile {
     background-color: var(--bg-surface);
     border: 1px solid var(--border-color);
     border-radius: 0.625rem;
@@ -373,18 +437,22 @@
     box-sizing: border-box;
   }
 
-  .card h2 {
+  .card h2,
+  .tab-panel-inner h2 {
     font-size: 1.1rem;
     margin-block-end: 0.75rem;
   }
 
-  .stat-card {
+  .stat-tile {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 0.3rem;
+    padding: 0.65rem 0.75rem;
+    border-radius: 0.45rem;
+    background-color: var(--bg-subtle);
   }
 
-  .stat-card-danger {
+  .stat-tile-danger {
     border-color: var(--danger);
     background-color: var(--danger-bg);
   }
@@ -687,14 +755,14 @@
   .table-wrapper {
     overflow: auto;
     max-inline-size: 100%;
-    max-block-size: min(560px, 75vh);
+    max-block-size: min(640px, 72vh);
     container-type: inline-size;
     border: 1px solid var(--border-color);
     border-radius: 0.5rem;
   }
 
   .logs-wrapper {
-    max-block-size: min(360px, 55vh);
+    max-block-size: min(520px, 68vh);
   }
 
   .table-wrapper table {
@@ -980,6 +1048,309 @@
   .footer {
     padding-block: 1rem 2rem;
     font-size: 0.84rem;
+  }
+
+  /* Workspace tabs */
+  .workspace-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+
+  .tablist-scroll {
+    position: relative;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-block-end: 1px solid var(--border-color);
+    scroll-behavior: auto;
+  }
+
+  @property --fade-start {
+    syntax: "<number>";
+    inherits: false;
+    initial-value: 0;
+  }
+
+  @property --fade-end {
+    syntax: "<number>";
+    inherits: false;
+    initial-value: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .tablist-scroll[data-scroll-fade] {
+      --fade-start: 0;
+      --fade-end: 0;
+      mask-image: linear-gradient(
+        to right,
+        transparent,
+        #000 calc(var(--fade-start) * 1.25rem),
+        #000 calc(100% - var(--fade-end) * 1.25rem),
+        transparent
+      );
+      animation: tab-scroll-fade linear both;
+      animation-timeline: scroll(self inline);
+    }
+
+    :dir(rtl) .tablist-scroll[data-scroll-fade] {
+      mask-image: linear-gradient(
+        to left,
+        transparent,
+        #000 calc(var(--fade-start) * 1.25rem),
+        #000 calc(100% - var(--fade-end) * 1.25rem),
+        transparent
+      );
+    }
+
+    @keyframes tab-scroll-fade {
+      0% {
+        --fade-start: 0;
+        --fade-end: 1;
+      }
+      12% {
+        --fade-start: 1;
+        --fade-end: 1;
+      }
+      88% {
+        --fade-start: 1;
+        --fade-end: 1;
+      }
+      100% {
+        --fade-start: 1;
+        --fade-end: 0;
+      }
+    }
+  }
+
+  .tablist {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.15rem;
+    min-inline-size: max-content;
+    padding-block-end: 0;
+  }
+
+  .tablist [role="tab"] {
+    font: inherit;
+    font-size: 0.92rem;
+    color: var(--text-muted);
+    background: transparent;
+    border: 0;
+    border-block-end: 2px solid transparent;
+    border-radius: 0.35rem 0.35rem 0 0;
+    min-height: 44px;
+    padding: 0.55rem 0.85rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    white-space: nowrap;
+  }
+
+  @supports (anchor-name: --tab) {
+    .tablist [role="tab"][aria-selected="true"] {
+      anchor-name: --active-tab;
+      border-block-end-color: transparent;
+    }
+
+    .tablist::after {
+      content: "";
+      position: absolute;
+      position-anchor: --active-tab;
+      inset-block-end: 0;
+      left: anchor(left);
+      right: anchor(right);
+      block-size: 2px;
+      background-color: var(--accent);
+      pointer-events: none;
+    }
+
+    .tablist {
+      position: relative;
+    }
+  }
+
+  @supports not (anchor-name: --tab) {
+    .tablist [role="tab"][aria-selected="true"] {
+      border-block-end-color: var(--accent);
+      color: var(--text-primary);
+    }
+  }
+
+  .tab-count {
+    font-size: 0.78rem;
+    font-weight: 700;
+    min-inline-size: 1.4rem;
+    padding: 0.05rem 0.35rem;
+    border-radius: 999px;
+    background-color: var(--bg-subtle);
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .tablist [role="tab"][aria-selected="true"] .tab-count {
+    background-color: var(--accent);
+    color: var(--accent-text);
+  }
+
+  [role="tabpanel"] {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .tab-panel-inner {
+    padding-block: 1rem;
+  }
+
+  .panel-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  .panel-toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .filter-pills {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .filter-pill {
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    min-height: 36px;
+    padding: 0.3rem 0.7rem;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background-color: var(--bg-subtle);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .filter-pill[aria-pressed="true"] {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    border-color: var(--accent);
+  }
+
+  .orders-search {
+    min-inline-size: min(100%, 14rem);
+    min-height: 40px;
+    padding: 0.4rem 0.7rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.45rem;
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    font: inherit;
+  }
+
+  .segmented-group {
+    display: inline-grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    border: 1px solid var(--border-color);
+    border-radius: 0.45rem;
+    overflow: hidden;
+    background-color: var(--bg-subtle);
+  }
+
+  .segmented-option {
+    position: relative;
+  }
+
+  .segmented-option input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .segmented-option label {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 40px;
+    min-inline-size: 5.5rem;
+    padding: 0.35rem 0.9rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .segmented-group:has(#side-buy:checked) .segmented-option:has(#side-buy) label,
+  .segmented-group:has(#side-sell:checked) .segmented-option:has(#side-sell) label {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .order-preview {
+    border: 1px solid var(--border-color);
+    border-radius: 0.5rem;
+    background-color: var(--bg-subtle);
+    padding: 0.75rem 0.9rem;
+  }
+
+  .order-preview-heading {
+    font-size: 0.82rem;
+    font-weight: 700;
+    color: var(--text-muted);
+    margin-block-end: 0.35rem;
+  }
+
+  .order-preview-body {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1rem;
+    align-items: baseline;
+  }
+
+  .order-preview-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+
+  .order-preview-metric strong {
+    font-size: 1.05rem;
+  }
+
+  .order-preview[data-cap-state="ok"] {
+    border-color: var(--success);
+  }
+
+  .order-preview[data-cap-state="exceeded"] {
+    border-color: var(--danger);
+    background-color: var(--danger-bg);
+  }
+
+  .account-panel {
+    max-inline-size: 46rem;
+  }
+
+  #account-settings-region .stack {
+    gap: 1rem;
+  }
+
+  .users-table td:last-child .inline-details {
+    display: block;
+    max-inline-size: 16rem;
+  }
+
+  .users-table .row-actions {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
 

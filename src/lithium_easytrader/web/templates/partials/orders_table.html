@@ -4,7 +4,7 @@
 </div>
 {% endif %}
 
-<div class="section-header">
+<div class="section-header" data-orders-count="{{ orders | length }}">
   <h2 id="orders-table-caption">{{ t.orders_heading }}</h2>
   <span class="muted">{{ t.orders_total.format(count=orders | length) }}</span>
 </div>
@@ -29,7 +29,11 @@
     </thead>
     <tbody>
       {% for o in orders %}
-      <tr data-row-key="{{ o.order_key }}">
+      <tr
+        data-row-key="{{ o.order_key }}"
+        data-order-status="{{ o.status }}"
+        data-order-search="{{ o.order_key }} {{ o.symbol }} {{ o.notes or '' }}"
+      >
         <th scope="row" class="mono">
           <span class="ltr-isolate">{{ o.order_key }}</span>
           {% if o.notes %}
