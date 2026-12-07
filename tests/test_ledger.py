@@ -302,3 +302,61 @@ def test_retry_column_migration_atomic_claim_and_nearby_symbol_check(tmp_path: P
     assert loaded.offset_ms == -125.5
     assert loaded.rtt_ms == 42.0
     assert loaded.source == "http-date-edge"
+
+
+def test_list_orders_newest_first_and_tie_breaking(tmp_path: Path) -> None:
+    ledger = Ledger(tmp_path / "orders_sort.db")
+    alice = ledger.create_user("alice", hash_password("AlicePass123!"))
+    bob = ledger.create_user("bob", hash_password("BobPass1234!"))
+
+    def _order(order_id: str, execute_at: str) -> OrderInput:
+        return OrderInput(
+            order_id=order_id,
+            symbol="فولاد",
+            side="buy",
+            quantity=10,
+            price=5000,
+            execute_at=execute_at,
+        )
+
+    ledger.import_orders(
+        alice.id,
+        [
+            _order("ord-old", "2026-12-06T08:45:00+03:30"),
+            _order("ord-mid-1", "2026-12-07T08:45:00+03:30"),
+            _order("ord-mid-2", "2026-12-07T08:45:00+03:30"),
+            _order("ord-new", "2026-12-08T08:45:00+03:30"),
+            _order("ord-earliest", "2026-12-05T08:45:00+03:30"),
+        ],
+        default_max_order_value=1_000_000,
+    )
+    ledger.import_orders(
+        bob.id,
+        [_order("bob-latest", "2026-12-09T08:45:00+03:30")],
+        default_max_order_value=1_000_000,
+    )
+
+    assert [o.order_key for o in ledger.list_orders(user_id=alice.id)] == [
+        "ord-earliest",
+        "ord-old",
+        "ord-mid-1",
+        "ord-mid-2",
+        "ord-new",
+    ]
+    assert [
+        o.order_key for o in ledger.list_orders(user_id=alice.id, newest_first=True)
+    ] == [
+        "ord-new",
+        "ord-mid-2",
+        "ord-mid-1",
+        "ord-old",
+        "ord-earliest",
+    ]
+    assert [o.order_key for o in ledger.list_orders(newest_first=True)] == [
+        "bob-latest",
+        "ord-new",
+        "ord-mid-2",
+        "ord-mid-1",
+        "ord-old",
+        "ord-earliest",
+    ]

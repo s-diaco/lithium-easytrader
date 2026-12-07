@@ -873,28 +873,26 @@ class Ledger:
     # Multi-Tenant Orders & Idempotent Execution Claims
     # ------------------------------------------------------------------
 
-    def list_orders(self, *, user_id: int | None = None) -> list[OrderRecord]:
+    def list_orders(
+        self,
+        *,
+        user_id: int | None = None,
+        newest_first: bool = False,
+    ) -> list[OrderRecord]:
+        direction = "DESC" if newest_first else "ASC"
+        where_clause = "WHERE o.user_id = ?" if user_id is not None else ""
+        params: tuple[int, ...] = (user_id,) if user_id is not None else ()
         with self._connect() as conn:
-            if user_id is not None:
-                rows = conn.execute(
-                    """
-                    SELECT o.*, u.username
-                    FROM orders o
-                    JOIN users u ON u.id = o.user_id
-                    WHERE o.user_id = ?
-                    ORDER BY o.execute_at_ms ASC, o.id ASC
-                    """,
-                    (user_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT o.*, u.username
-                    FROM orders o
-                    JOIN users u ON u.id = o.user_id
-                    ORDER BY o.execute_at_ms ASC, o.id ASC
-                    """
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT o.*, u.username
+                FROM orders o
+                JOIN users u ON u.id = o.user_id
+                {where_clause}
+                ORDER BY o.execute_at_ms {direction}, o.id {direction}
+                """,
+                params,
+            ).fetchall()
         return [self._row_to_order(r) for r in rows]
 
     def get_order(self, user_id: int, order_key: str) -> OrderRecord | None:
