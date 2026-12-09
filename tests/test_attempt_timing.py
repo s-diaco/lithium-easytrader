@@ -71,10 +71,18 @@ class DiagnosticAdapter(EasyTraderAdapter):
         self.clock.advance(0.10)
 
     async def _poll_submission_outcome(self, page):
-        self.clock.advance(0.60)
         result = next(self.outcomes)
         if isinstance(result, Exception):
+            self.clock.advance(0.60)
             raise result
+        if result == "UNKNOWN":
+            # Slow/ambiguous path must stay cancellable so the next click is not blocked.
+            for _ in range(6):
+                await asyncio.sleep(0)
+                self.clock.advance(0.10)
+            return "UNKNOWN", "", ""
+        # Fast FAILED/SUBMITTED: finish in one event-loop turn (like a ready toast).
+        self.clock.advance(0.60)
         return result, ".toast", "error" if result == "FAILED" else ""
 
     async def _capture_screenshot(self, *args):
@@ -119,7 +127,8 @@ async def test_phase_measurements_and_delayed_retry_gaps(tmp_path, clock, caplog
     assert second.phase_ms["screenshot"] == 30
     assert first.click_calls[0].duration_ms == 40
     assert first.click_calls[0].gap_ms is None
-    assert second.click_calls[0].gap_ms == 840  # Response/cleanup/pacing, not a 350ms timer.
+    # Clicks are paced without awaiting broker poll; poll may still finish during pacing.
+    assert second.click_calls[0].gap_ms == 840
     assert first.click_calls[0].started_offset_ms == 80
     assert second.click_calls[0].started_offset_ms == 920
     assert first.click_calls[0].completed_at is not None
@@ -151,17 +160,19 @@ async def test_failure_and_unknown_do_not_gain_retries(tmp_path, clock, result):
 
 
 @pytest.mark.asyncio
-async def test_unknown_never_retries_with_attempts_remaining(tmp_path, clock):
-    adapter = DiagnosticAdapter(tmp_path, clock, ["UNKNOWN"])
+async def test_unknown_keeps_clicking_until_budget_exhausted(tmp_path, clock):
+    # Enough UNKNOWN poll results for every click in the budget; final status stays UNKNOWN.
+    adapter = DiagnosticAdapter(tmp_path, clock, ["UNKNOWN"] * 20)
     result = await adapter.execute_prepared_order(
         object(),
         ORDER,
         effective_dry_run=False,
-        retry_max_attempts=13,
+        retry_max_attempts=4,
         retry_window_ms=5000,
+        retry_interval_ms=350,
     )
     assert result.status == "UNKNOWN"
-    assert result.attempts == adapter.click_calls == 1
+    assert result.attempts == adapter.click_calls == 4
 
 
 @pytest.mark.asyncio
