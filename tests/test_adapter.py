@@ -98,8 +98,7 @@ def test_normalize_numeric_text_handles_persian_and_commas() -> None:
 
 def test_auth_callback_and_login_url_classification() -> None:
     cb_url = (
-        "https://d.easytrader.ir/auth-callback?code=ABC&state=123"
-        "&iss=https:%2F%2Flogin.emofid.com"
+        "https://d.easytrader.ir/auth-callback?code=ABC&state=123&iss=https:%2F%2Flogin.emofid.com"
     )
     assert is_auth_callback_url(cb_url) is True
     assert is_login_redirect_url(cb_url) is False
@@ -244,7 +243,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert outcome.status == "SUBMITTED"
             assert outcome.attempts == 1
 
-        # 3b. Detached pre-bound button falls back cleanly and submits
+        # 3b. A raised click cannot authorize a second click invocation
         async with browser.page_lease() as page:
             prepared_det = await adapter.prewarm_order(page, live_ok)
             await page.evaluate(
@@ -261,7 +260,10 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             outcome_det = await adapter.execute_prepared_order(
                 page, live_ok, effective_dry_run=False, prepared=prepared_det
             )
-            assert outcome_det.status == "SUBMITTED"
+            assert outcome_det.status == "UNKNOWN"
+            assert outcome_det.attempts == 1
+            assert len(outcome_det.attempt_timings[0].click_calls) == 1
+            assert await page.evaluate("window.__submittedOrders.length") == 0
 
         # 4. Explicit broker rejection -> FAILED
         live_rej = ledger.get_order(user.id, "mock-live-reject")
@@ -292,6 +294,24 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert outcome.attempts == 3
             submitted_retries = await page.evaluate("window.__submittedOrders")
             assert len(submitted_retries) == 3
+            timings = outcome.attempt_timings
+            assert len(timings) == 3
+            for index, timing in enumerate(timings):
+                assert len(timing.click_calls) == 1
+                assert timing.phase_ms["outcome_poll"] >= 0
+                if index:
+                    call = timing.click_calls[0]
+                    previous = timings[index - 1].click_calls[0]
+                    # Browser timestamps are click events; Python timestamps bracket API calls.
+                    # Compare elapsed gaps with bounds from each API call's full duration.
+                    browser_gap = (
+                        submitted_retries[index]["ts"] - submitted_retries[index - 1]["ts"]
+                    )
+                    assert call.gap_ms is not None
+                    assert previous.duration_ms is not None
+                    assert call.duration_ms is not None
+                    assert call.gap_ms - previous.duration_ms - 5 <= browser_gap
+                    assert browser_gap <= call.gap_ms + call.duration_ms + 5
             assert submitted_retries[1]["ts"] - submitted_retries[0]["ts"] >= 320.0
             assert submitted_retries[2]["ts"] - submitted_retries[1]["ts"] >= 320.0
 
@@ -350,14 +370,57 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             submitted_unk = await page.evaluate("window.__submittedOrders")
             assert len(submitted_unk) == 1
 
+        # Characterize reused identical toast nodes: a new notification can look stale.
+        # This is a local hypothesis reproduction, not evidence of production DOM behavior.
+        async with browser.page_lease() as page:
+            await page.goto(mock_broker_url)
+            await page.evaluate("""() => {
+                window.testToast = document.createElement('div');
+                window.testToast.className = 'toast-error';
+                window.testToast.textContent = 'same rejection';
+                document.body.appendChild(window.testToast);
+            }""")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"])
+            await adapter._mark_visible_indicators(page, [".toast-error"])
+            await page.evaluate("""() => {
+                window.testToast.remove();
+                window.testToast.textContent = 'same rejection';
+                document.body.appendChild(window.testToast);
+            }""")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"]) is None
+            await page.evaluate("window.testToast.textContent = 'different rejection'")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"])
+            # Batching must retain Playwright's selector engines and native visibility.
+            for selector in [":text('different rejection')", 'text="different rejection"']:
+                assert await adapter._find_fresh_visible_indicator(page, [selector]) == (
+                    selector,
+                    "different rejection",
+                )
+            await page.evaluate("window.testToast.style.display = 'none'")
+            await adapter._mark_visible_indicators(page, [".toast-error"])
+            await page.evaluate("window.testToast.textContent = 'hidden then shown'")
+            await adapter._mark_visible_indicators(page, [".toast-error"])
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"]) is None
+            await page.evaluate("window.testToast.style.display = ''")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"]) == (
+                ".toast-error",
+                "hidden then shown",
+            )
+            await page.evaluate("window.testToast.style.visibility = 'hidden'")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"]) is None
+            await page.evaluate("""() => {
+                window.testToast.style.visibility = '';
+                window.testToast.style.opacity = '0';
+            }""")
+            assert await adapter._find_fresh_visible_indicator(page, [".toast-error"])
+
         # 6. OIDC /auth-callback settling >800ms resolves cleanly to valid session
         base_host_url = mock_broker_url.rsplit("/", 1)[0]
         adapter_cb = EasyTraderAdapter(
             selectors.model_copy(
                 update={
                     "trade_url": (
-                        f"{base_host_url}/auth-callback?code=ABC"
-                        "&iss=https:%2F%2Flogin.emofid.com"
+                        f"{base_host_url}/auth-callback?code=ABC&iss=https:%2F%2Flogin.emofid.com"
                     ),
                 }
             ),
@@ -437,5 +500,226 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             await browser.reset_session(state_b)
             assert await browser.persist_storage_state(state_b) is False
             assert "uploaded" in state_b.read_text(encoding="utf-8")
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_outcome_monitor_freshness_and_transient_evidence(tmp_path):
+    from lithium_easytrader.outcomes import OutcomeMonitor
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=_find_chromium_executable())
+    scenarios = [
+        (
+            "replace",
+            "",
+            "document.body.insertAdjacentHTML('beforeend','<div class=ok>accepted</div>');",
+            "SUBMITTED",
+            "fresh_indicator",
+        ),
+        (
+            "ancestor",
+            '<div class="ok">accepted</div>',
+            "document.body.className='theme-change';",
+            "UNKNOWN",
+            "no_fresh_signal",
+        ),
+        ("stale", '<div class="ok">accepted</div>', "", "UNKNOWN", "no_fresh_signal"),
+        (
+            "reinsert",
+            '<div class="ok">accepted</div>',
+            "const el=document.querySelector('.ok'); el.remove(); document.body.append(el);",
+            "SUBMITTED",
+            "fresh_indicator",
+        ),
+        (
+            "show",
+            '<div class="ok" style="display:none">accepted</div>',
+            "document.querySelector('.ok').style.display='block';",
+            "SUBMITTED",
+            "fresh_indicator",
+        ),
+        (
+            "transient",
+            "",
+            "document.body.insertAdjacentHTML('beforeend',"
+            "'<div class=ok>accepted</div>'); "
+            "setTimeout(()=>document.querySelector('.ok').remove(),0);",
+            "SUBMITTED",
+            "fresh_indicator",
+        ),
+        (
+            "conflict",
+            "",
+            "document.body.insertAdjacentHTML('beforeend',"
+            "'<div class=ok>accepted</div><div class=err>rejected</div>');",
+            "UNKNOWN",
+            "conflicting_or_overflowed_evidence",
+        ),
+        (
+            "unrelated",
+            "",
+            "document.body.insertAdjacentHTML('beforeend','<span>unrelated text</span>');",
+            "UNKNOWN",
+            "no_fresh_signal",
+        ),
+        (
+            "overflow",
+            "",
+            "for(let n=0;n<80;n++) document.body.insertAdjacentHTML('beforeend',"
+            "'<div class=ok>accepted '+n+'</div>');",
+            "UNKNOWN",
+            "conflicting_or_overflowed_evidence",
+        ),
+    ]
+    try:
+        for name, initial, action, status, reason in scenarios:
+            async with browser.page_lease() as page:
+                await page.set_content(f'<button id="submit">send</button>{initial}')
+                monitor = await OutcomeMonitor.install(page, [".ok"], [".err"], ["#submit"])
+                if name == "replace":
+                    await page.evaluate("""() => {
+                        document.querySelector('button').outerHTML =
+                            '<button id="submit">send</button>';
+                    }""")
+                await page.evaluate(
+                    "action => document.querySelector('button').onclick = new Function(action)",
+                    action,
+                )
+                await page.click("button")
+                evidence = await monitor.read()
+                assert (evidence.status, evidence.reason) == (status, reason), name
+                assert evidence.generation == 1
+                assert evidence.click_ms is not None
+                data = await page.evaluate("window.__leOutcome.read()")
+                assert len(data["journal"]) <= 64
+                await monitor.close()
+                assert await page.evaluate("typeof window.__leOutcome") == "undefined"
+
+        # Preserve native Playwright-only text selectors without querying them as CSS.
+        async with browser.page_lease() as page:
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(page, [':text("accepted")'], [], ["#submit"])
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.body.insertAdjacentHTML('beforeend','<div>accepted</div>');
+            }""")
+            await page.click("button")
+            assert (await monitor.read()).status == "SUBMITTED"
+            await monitor.close()
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(
+                page, ['[role="alert"]:has-text("accepted")'], [], ["#submit"]
+            )
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.body.insertAdjacentHTML('beforeend','<div role="alert">accepted</div>');
+                setTimeout(() => document.querySelector('[role=alert]').remove(), 0);
+            }""")
+            await page.click("button")
+            assert (await monitor.read()).status == "SUBMITTED"
+            await page.goto("about:blank")
+            assert (await monitor.read()).reason == "observer_unavailable"
+
+        # A native text-filtered rejection selector must not retain its old
+        # classification when the same toast changes to a different message.
+        async with browser.page_lease() as page:
+            await page.set_content(
+                '<button id="submit">send</button><div role="alert">rejected</div>'
+            )
+            monitor = await OutcomeMonitor.install(
+                page, [], ['[role="alert"]:text("rejected")'], ["#submit"]
+            )
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.querySelector('[role=alert]').textContent = 'accepted';
+            }""")
+            await page.click("button")
+            assert (await monitor.read()).status == "UNKNOWN"
+            await monitor.close()
+
+        async with browser.page_lease() as page:
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(page, [], [':text("error")'], ["#submit"])
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.body.insertAdjacentHTML('beforeend','<div>error</div>');
+            }""")
+            await page.click("button")
+            evidence = await monitor.read()
+            assert evidence.status == "UNKNOWN"
+            assert evidence.reason == "weak_error_indicator"
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_local_click_gap_measurements(tmp_path, capsys):
+    """Small mock workload; prints observations, not a real-time/network guarantee."""
+    import json
+    import statistics
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=_find_chromium_executable())
+    selectors = SelectorsConfig(
+        submit_button=["#send"],
+        success_indicators=[".ok"],
+        error_indicators=[".err"],
+        confirm_wait_ms=600,
+        confirm_poll_ms=50,
+    )
+    adapter = EasyTraderAdapter(selectors, tmp_path / "shots")
+    try:
+        for delay in (0, 200):
+            async with browser.page_lease() as page:
+                await page.set_content('<button id="send">send</button><div id="message"></div>')
+                await page.evaluate(
+                    """delay => {
+                    let attempt=0; window.clicks=[];
+                    document.querySelector('button').onclick=()=>{
+                        window.clicks.push(performance.now()); attempt++;
+                        const status=attempt===6?'ok':'err';
+                        setTimeout(()=>{
+                            const el=document.querySelector('#message');
+                            el.className=status; el.textContent=status;
+                        },delay);
+                    };
+                }""",
+                    delay,
+                )
+                result = await adapter.execute_prepared_order(
+                    page,
+                    SimpleNamespace(user_id=1, order_key="local-benchmark"),
+                    effective_dry_run=False,
+                    retry_max_attempts=6,
+                    retry_window_ms=5000,
+                    retry_interval_ms=350,
+                )
+                assert result.status == "SUBMITTED"
+                timestamps = await page.evaluate("window.clicks")
+                assert len(timestamps) == 6
+                gaps = [b - a for a, b in zip(timestamps, timestamps[1:], strict=False)]
+                calls = [t.click_calls[0].gap_ms for t in result.attempt_timings[1:]]
+                assert all(gap >= 340 for gap in gaps)
+
+                def summary(values):
+                    ordered = sorted(values)
+                    return {
+                        "median": round(statistics.median(values), 2),
+                        "p95_nearest_rank": round(ordered[-1], 2),
+                        "max": round(max(values), 2),
+                    }
+
+                with capsys.disabled():
+                    print(
+                        "LOCAL_TIMING "
+                        + json.dumps(
+                            {
+                                "response_delay_ms": delay,
+                                "gap_samples": len(gaps),
+                                "browser_click_gap_ms": summary(gaps),
+                                "python_call_gap_ms": summary(calls),
+                                "gap_overhead_above_350_ms": summary([g - 350 for g in gaps]),
+                            }
+                        )
+                    )
     finally:
         await browser.shutdown()

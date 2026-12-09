@@ -8,16 +8,19 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .adapter import EasyTraderAdapter, PrewarmResult, SessionCheckResult
+from .adapter import AttemptTiming, EasyTraderAdapter, PrewarmResult, SessionCheckResult
 from .browser import BrowserManager
 from .config import Settings
 from .ledger import Ledger, OrderRecord
 from .notifier import Notifier
 from .timeutil import (
     BrokerClockStatus,
+    ClockSyncStatus,
+    check_clock_sync,
     format_tehran,
     measure_broker_clock_offset,
     normalize_symbol_key,
@@ -56,8 +59,11 @@ class SymbolOrderPacer:
                     if on_delay is not None:
                         await on_delay(round(wait_s * 1000.0, 2))
                     await asyncio.sleep(wait_s)
-            yield
-            self._last_submit_mono[key] = time.perf_counter()
+            try:
+                yield
+            finally:
+                # A raised/cancelled click may still have reached the browser.
+                self._last_submit_mono[key] = time.perf_counter()
 
 
 class OrderScheduler:
@@ -116,9 +122,7 @@ class OrderScheduler:
             prewarm_at = effective_target - timedelta(
                 seconds=self.settings.prewarm_seconds + lead_seconds
             )
-            late_cutoff = effective_target + timedelta(
-                seconds=self.settings.late_grace_seconds
-            )
+            late_cutoff = effective_target + timedelta(seconds=self.settings.late_grace_seconds)
             if prewarm_at <= now <= late_cutoff and not self.ledger.is_kill_switch_active(
                 order.user_id
             ):
@@ -149,9 +153,7 @@ class OrderScheduler:
         await self.browser.shutdown()
         logger.info("Order scheduler stopped.")
 
-    def notify_changed(
-        self, *, user_id: int | None = None, order_key: str | None = None
-    ) -> None:
+    def notify_changed(self, *, user_id: int | None = None, order_key: str | None = None) -> None:
         """Wake scheduler immediately when orders, sessions, or kill switches change."""
         if user_id is not None and order_key is not None:
             self._checked_keys.discard((user_id, order_key))
@@ -209,9 +211,7 @@ class OrderScheduler:
 
         async with (
             self._user_nav_lock(user.id),
-            self.browser.page_lease(
-                storage_state_path=state_path, close_immediately=True
-            ) as page,
+            self.browser.page_lease(storage_state_path=state_path, close_immediately=True) as page,
         ):
             result = await self.adapter.check_session(page)
             if result.authenticated:
@@ -241,11 +241,23 @@ class OrderScheduler:
             self._last_broker_clock_mono = time.monotonic()
         return status
 
-    def _resolve_effective_target(self, target_dt: datetime) -> tuple[datetime, float]:
-        """Apply clamped broker clock compensation if enabled and fresh."""
+    def _resolve_effective_target(
+        self, target_dt: datetime, details: dict | None = None
+    ) -> tuple[datetime, float]:
+        """HTTP clock observations may delay, but never advance, dispatch."""
+        if details is not None:
+            details.update(
+                requested_ms=None,
+                clamped_ms=0.0,
+                applied_ms=0.0,
+                advance_suppressed=False,
+                reason="disabled",
+            )
         if not self.settings.compensate_broker_clock_offset:
             return target_dt, 0.0
         broker_clock = self.ledger.get_broker_clock_status()
+        if details is not None:
+            details["reason"] = "missing_or_stale"
         if broker_clock.offset_ms is None or not broker_clock.checked_at:
             return target_dt, 0.0
         try:
@@ -260,8 +272,17 @@ class OrderScheduler:
 
         max_comp = float(self.settings.max_broker_clock_compensation_ms)
         clamped_ms = max(-max_comp, min(max_comp, float(broker_clock.offset_ms)))
-        effective_dt = target_dt - timedelta(milliseconds=clamped_ms)
-        return effective_dt, round(clamped_ms, 2)
+        applied_ms = min(0.0, clamped_ms)
+        if details is not None:
+            details.update(
+                requested_ms=broker_clock.offset_ms,
+                clamped_ms=clamped_ms,
+                applied_ms=applied_ms,
+                advance_suppressed=clamped_ms > 0,
+                reason="not_before_floor" if clamped_ms > 0 else "applied",
+            )
+        effective_dt = target_dt - timedelta(milliseconds=applied_ms)
+        return effective_dt, round(applied_ms, 2)
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
         uid = order.user_id
@@ -317,21 +338,67 @@ class OrderScheduler:
             )
 
     async def _precision_wait_until(self, target_dt: datetime) -> None:
-        """Sleep coarsely via asyncio, then finish with high-precision monotonic timing."""
+        """Cooperatively wait; revalidate wall time after every monotonic sleep.
+
+        asyncio timers are monotonic. Never infer that wall time reached the
+        deadline just because a timer elapsed (NTP may have stepped backwards).
+        No busy-spin: other scheduled jobs must be able to make progress too.
+        """
         while not self._stop_event.is_set():
             remaining = (target_dt - now_tehran()).total_seconds()
             if remaining <= 0:
                 return
-            if remaining > 0.08:
-                await asyncio.sleep(remaining - 0.05)
-            elif remaining > 0.008:
-                await asyncio.sleep(0.002)
-            else:
-                # Tiny sub-8ms busy-yield only right at the final millisecond edge
-                end_mono = time.perf_counter() + remaining
-                while time.perf_counter() < end_mono and not self._stop_event.is_set():
-                    pass
-                return
+            delay = min(0.5, remaining - 0.01) if remaining > 0.02 else min(0.001, remaining)
+            await asyncio.sleep(delay)
+
+    def _record_attempt_timings(
+        self, user_id: int, order_key: str, timings: tuple[AttemptTiming, ...]
+    ) -> None:
+        """Best-effort diagnostics after finalization; never change the order's result."""
+        for timing in timings:
+            try:
+                details = asdict(timing)
+                details["timestamp_kind"] = "playwright_call_not_network_send"
+                poll_ms = timing.phase_ms.get("outcome_poll", 0.0)
+                details["outcome_poll_overrun_ms"] = round(
+                    max(0.0, poll_ms - timing.confirm_wait_ms), 3
+                )
+                self.ledger.add_audit_log(
+                    "order_attempt_timing",
+                    user_id=user_id,
+                    order_key=order_key,
+                    details=details,
+                )
+                if poll_ms > timing.confirm_wait_ms:
+                    logger.warning(
+                        "Outcome polling exceeded configured wait user_id=%s order_key=%s "
+                        "attempt=%s actual_ms=%.3f configured_ms=%s",
+                        user_id,
+                        order_key,
+                        timing.attempt,
+                        poll_ms,
+                        timing.confirm_wait_ms,
+                    )
+            except Exception:
+                with contextlib.suppress(Exception):
+                    logger.exception(
+                        "Could not persist attempt diagnostics user_id=%s order_key=%s",
+                        user_id,
+                        order_key,
+                    )
+
+    @staticmethod
+    def _ticket_signature(order: OrderRecord) -> tuple:
+        """Fail closed if the claimed ticket differs from the one read back at prewarm."""
+        return (
+            order.symbol,
+            order.side,
+            order.quantity,
+            order.price,
+            order.max_total_value,
+            order.execute_at,
+            order.dry_run,
+        )
 
     async def _execute_order_lifecycle(self, order: OrderRecord) -> None:
         """Prewarm at T-prewarm_seconds, hold page, and trigger right at execute_at."""
@@ -391,9 +458,43 @@ class OrderScheduler:
                 return
 
             if not self.ledger.claim_for_prewarm(uid, okey):
-                logger.info(
-                    "Order (%s, %s) no longer claimable for prewarm; skipping.", uid, okey
+                logger.info("Order (%s, %s) no longer claimable for prewarm; skipping.", uid, okey)
+                return
+
+            clock_check_started_at = now_tehran().isoformat()
+            try:
+                clock_health = await asyncio.to_thread(
+                    check_clock_sync, self.settings.max_clock_drift_ms
                 )
+            except Exception:
+                clock_health = ClockSyncStatus(
+                    None, None, None, "unavailable", "Clock health inspection failed"
+                )
+            clock_blocked = clock_health.synchronized is not True or bool(clock_health.warning)
+            clock_details = {
+                **asdict(clock_health),
+                "check_started_at": clock_check_started_at,
+                "checked_at": now_tehran().isoformat(),
+            }
+            if clock_blocked and not effective_dry_run:
+                self.ledger.finalize_execution(
+                    uid,
+                    okey,
+                    status="FAILED",
+                    scheduled_trigger_at=format_tehran(target_dt),
+                    last_error=(
+                        "clock_health_unverified: synchronized host clock "
+                        "required for live scheduling"
+                    ),
+                )
+                with contextlib.suppress(Exception):
+                    self.ledger.add_audit_log(
+                        "order_clock_blocked",
+                        user_id=uid,
+                        order_key=okey,
+                        level="ERROR",
+                        details={"reason": "clock_health_unverified", **clock_details},
+                    )
                 return
 
             async with self.browser.page_lease(
@@ -428,6 +529,22 @@ class OrderScheduler:
                     prepared = None
                     prewarm_shot = prewarm_res
 
+                if not effective_dry_run and not (
+                    prepared
+                    and prepared.outcome_ready
+                    and (prepared.submit_locator is not None or prepared.submit_selector)
+                ):
+                    self.ledger.finalize_execution(
+                        uid,
+                        okey,
+                        status="FAILED",
+                        scheduled_trigger_at=format_tehran(target_dt),
+                        last_error=(
+                            "submit_preparation_incomplete: live ticket not ready before deadline"
+                        ),
+                    )
+                    return
+
                 self.ledger.mark_prewarmed(uid, okey, prewarm_shot)
                 self.ledger.add_audit_log(
                     "order_prewarmed",
@@ -437,6 +554,7 @@ class OrderScheduler:
                         "dry_run": effective_dry_run,
                         "screenshot": prewarm_shot,
                         "broker_offset_applied_ms": applied_offset_ms,
+                        "clock_health": clock_details,
                     },
                 )
                 await self._notify_user(
@@ -446,47 +564,26 @@ class OrderScheduler:
                     f"(dry_run={effective_dry_run}) ready for {order.execute_at}",
                 )
 
-                # Re-evaluate effective target in case precheck refreshed broker offset
-                effective_target_dt, applied_offset_ms = self._resolve_effective_target(target_dt)
-
-                # Wait until exact effective T
-                await self._precision_wait_until(effective_target_dt)
-                if self._stop_event.is_set():
-                    return
-
-                # Single-transaction safety check & atomic claim right at T
-                claimed, latest, abort_code = self.ledger.try_claim_at_trigger(uid, okey)
-                if not claimed or latest is None:
-                    if abort_code == "kill_switch":
-                        await self._notify_user(
-                            uid,
-                            f"Order Aborted by Kill Switch ({okey})",
-                            "Kill switch was active at execution timestamp.",
-                            level="WARNING",
-                        )
-                    elif abort_code == "not_claimable":
-                        logger.warning(
-                            "Failed to atomically claim (%s, %s) for submission", uid, okey
-                        )
-                    return
-
+                latest = order
+                gate_completed_at: str | None = None
                 effective_interval_ms = max(
                     latest.retry_interval_ms, self.settings.min_symbol_order_interval_ms
                 )
                 retries_logged = 0
+                buffered_events: list[tuple[str, dict]] = []
 
                 async def _on_pacing_delay(delay_ms: float) -> None:
                     if retries_logged == 0 and delay_ms >= 5.0:
-                        self.ledger.add_audit_log(
-                            "same_symbol_pacing_delay",
-                            user_id=uid,
-                            level="WARNING",
-                            order_key=okey,
-                            details={
-                                "symbol": latest.symbol,
-                                "delay_ms": delay_ms,
-                                "min_interval_ms": effective_interval_ms,
-                            },
+                        buffered_events.append(
+                            (
+                                "same_symbol_pacing_delay",
+                                {
+                                    "symbol": latest.symbol,
+                                    "delay_ms": delay_ms,
+                                    "min_interval_ms": effective_interval_ms,
+                                    "observed_at": now_tehran().isoformat(),
+                                },
+                            )
                         )
 
                 @asynccontextmanager
@@ -502,30 +599,91 @@ class OrderScheduler:
                 async def _should_continue_retry() -> bool:
                     if self._stop_event.is_set():
                         return False
-                    if self.ledger.is_kill_switch_active(uid):
-                        return False
                     cur_user = self.ledger.get_user_by_id(uid)
-                    if cur_user is None or not cur_user.enabled:
+                    if cur_user is None or not cur_user.enabled or cur_user.kill_switch:
                         return False
                     cur_order = self.ledger.get_order(uid, okey)
-                    return cur_order is not None and cur_order.enabled
+                    return (
+                        cur_order is not None
+                        and cur_order.enabled
+                        and cur_order.status == "SUBMITTING"
+                        and self._ticket_signature(cur_order) == self._ticket_signature(order)
+                    )
 
                 async def _on_retry_rejection(attempt_num: int, detail: str) -> None:
                     nonlocal retries_logged
                     retries_logged += 1
-                    self.ledger.add_audit_log(
-                        "order_retry_attempt",
-                        user_id=uid,
-                        level="WARNING",
-                        order_key=okey,
-                        details={"attempt": attempt_num, "detail": detail},
+                    buffered_events.append(
+                        (
+                            "order_retry_attempt",
+                            {
+                                "attempt": attempt_num,
+                                "detail": detail,
+                                "observed_at": now_tehran().isoformat(),
+                            },
+                        )
                     )
+
+                async def _first_dispatch_guard() -> bool:
+                    nonlocal gate_completed_at
+                    while not self._stop_event.is_set():
+                        await self._precision_wait_until(effective_target_dt)
+                        if not await _should_continue_retry():
+                            return False
+                        # Policy checks may have yielded; revalidate the wall boundary last.
+                        if now_tehran() >= effective_target_dt:
+                            gate_completed_at = now_tehran().isoformat()
+                            return True
+                    return False
+
+                compensation_details: dict = {}
+                effective_target_dt, applied_offset_ms = self._resolve_effective_target(
+                    target_dt, compensation_details
+                )
+                await self._precision_wait_until(effective_target_dt)
+                if self._stop_event.is_set():
+                    return
+
+                # Durable safety check/claim must remain at or after the not-before deadline.
+                claim_started_at = now_tehran()
+                claim_started_mono = time.perf_counter()
+                claimed, latest, abort_code = self.ledger.try_claim_at_trigger(uid, okey)
+                claim_completed_at = now_tehran()
+                claim_duration_ms = round((time.perf_counter() - claim_started_mono) * 1000, 3)
+                if not claimed or latest is None:
+                    if abort_code == "kill_switch":
+                        await self._notify_user(
+                            uid,
+                            f"Order Aborted by Kill Switch ({okey})",
+                            "Kill switch was active at execution timestamp.",
+                            level="WARNING",
+                        )
+                    elif abort_code == "not_claimable":
+                        logger.warning(
+                            "Failed to atomically claim (%s, %s) for submission", uid, okey
+                        )
+                    return
+                if self._ticket_signature(latest) != self._ticket_signature(order):
+                    self.ledger.finalize_execution(
+                        uid,
+                        okey,
+                        status="FAILED",
+                        scheduled_trigger_at=format_tehran(target_dt),
+                        last_error=(
+                            "prewarmed_order_changed: ticket must be prepared again; not submitted"
+                        ),
+                    )
+                    return
+                effective_dry_run = (
+                    effective_dry_run or self.settings.force_dry_run or latest.dry_run
+                )
+                effective_interval_ms = max(
+                    latest.retry_interval_ms, self.settings.min_symbol_order_interval_ms
+                )
 
                 trigger_dt = now_tehran()
                 t0 = time.perf_counter()
-                drift_ms = round(
-                    (trigger_dt - effective_target_dt).total_seconds() * 1000.0, 2
-                )
+                drift_ms = round((trigger_dt - effective_target_dt).total_seconds() * 1000.0, 2)
 
                 outcome = await self.adapter.execute_prepared_order(
                     page,
@@ -538,6 +696,7 @@ class OrderScheduler:
                     acquire_submit_slot=_acquire_live_slot,
                     should_continue=_should_continue_retry,
                     on_retry_rejection=_on_retry_rejection,
+                    first_dispatch_guard=_first_dispatch_guard,
                 )
                 completed_dt = now_tehran()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -556,6 +715,61 @@ class OrderScheduler:
                     result_screenshot=outcome.screenshot_name,
                     submit_attempts=outcome.attempts,
                 )
+                self._record_attempt_timings(uid, okey, outcome.attempt_timings)
+                for event, details in buffered_events:
+                    with contextlib.suppress(Exception):
+                        self.ledger.add_audit_log(
+                            event, user_id=uid, order_key=okey, level="WARNING", details=details
+                        )
+                with contextlib.suppress(Exception):
+                    first_call = next(
+                        (call for timing in outcome.attempt_timings for call in timing.click_calls),
+                        None,
+                    )
+                    self.ledger.add_audit_log(
+                        "order_execution_summary",
+                        user_id=uid,
+                        order_key=okey,
+                        details={
+                            "status": outcome.status,
+                            "scheduled_at": target_dt.isoformat(),
+                            "effective_target_at": effective_target_dt.isoformat(),
+                            "claimed_at": claim_completed_at.isoformat(),
+                            "claim_started_at": claim_started_at.isoformat(),
+                            "claim_completed_at": claim_completed_at.isoformat(),
+                            "claim_duration_ms": claim_duration_ms,
+                            "final_gate_completed_at": gate_completed_at,
+                            "clock_health": clock_details,
+                            "clock_compensation": compensation_details,
+                            "scheduled_not_before_at": target_dt.isoformat(),
+                            "first_browser_event_ms": next(
+                                (
+                                    t.browser_click_ms
+                                    for t in outcome.attempt_timings
+                                    if t.browser_click_ms is not None
+                                ),
+                                None,
+                            ),
+                            "browser_timestamp_kind": "performance.now_relative_to_page",
+                            "click_started_at": first_call.started_at if first_call else None,
+                            "click_start_drift_ms": round(
+                                (
+                                    datetime.fromisoformat(first_call.started_at) - target_dt
+                                ).total_seconds()
+                                * 1000,
+                                3,
+                            )
+                            if first_call
+                            else None,
+                            "click_invocations": sum(
+                                len(t.click_calls) for t in outcome.attempt_timings
+                            ),
+                            "reason": outcome.attempt_timings[-1].reason
+                            if outcome.attempt_timings
+                            else "dry_run_or_no_diagnostics",
+                            "timestamp_kind": "playwright_call_not_network_send",
+                        },
+                    )
                 level = "INFO" if outcome.status in ("SUBMITTED", "DRY_RUN_DONE") else "ERROR"
                 await self._notify_user(
                     uid,
@@ -598,9 +812,7 @@ class OrderScheduler:
 
                     target = order.execute_at_dt
                     effective_target, _ = self._resolve_effective_target(target)
-                    prewarm_at = effective_target - timedelta(
-                        seconds=self.settings.prewarm_seconds
-                    )
+                    prewarm_at = effective_target - timedelta(seconds=self.settings.prewarm_seconds)
                     precheck_at = effective_target - timedelta(
                         seconds=self.settings.precheck_seconds
                     )

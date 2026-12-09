@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -18,6 +19,7 @@ from playwright.async_api import Locator, Page
 
 from .config import SelectorsConfig
 from .ledger import OrderRecord
+from .outcomes import OutcomeMonitor
 from .timeutil import now_tehran
 
 logger = logging.getLogger(__name__)
@@ -74,6 +76,61 @@ class PrewarmResult:
     screenshot_name: str | None
     submit_selector: str | None
     submit_locator: Locator | None = None
+    outcome_ready: bool = False
+
+
+@dataclass(slots=True)
+class ClickTiming:
+    """Playwright click-call boundaries, NOT network sends or broker receipt times."""
+
+    started_at: str
+    started_offset_ms: float
+    gap_ms: float | None
+    completed_at: str | None = None
+    duration_ms: float | None = None
+    result: str = "IN_PROGRESS"
+
+
+@dataclass(slots=True)
+class AttemptTiming:
+    """In-memory diagnostics; persisted only after execution has been finalized."""
+
+    attempt: int
+    started_at: str
+    retry_interval_ms: int
+    retry_window_ms: int
+    confirm_wait_ms: int
+    outcome: str = "IN_PROGRESS"
+    outcome_detected_at: str | None = None
+    timestamp_kind: str = "playwright_call_not_network_send"
+    phase_ms: dict[str, float] = field(default_factory=dict)
+    click_calls: list[ClickTiming] = field(default_factory=list)
+    reason: str = ""
+    retry_stop_reason: str = ""
+    evidence_source: str = ""
+    matched_selector: str = ""
+    browser_observed_ms: float | None = None
+    browser_click_ms: float | None = None
+    browser_generation: int = 0
+    retry_window_remaining_ms: float | None = None
+
+
+@dataclass(slots=True)
+class _ExecutionTrace:
+    started_mono: float = field(default_factory=lambda: time.perf_counter())
+    previous_click_mono: float | None = None
+    attempts: list[AttemptTiming] = field(default_factory=list)
+
+
+@contextmanager
+def _timed_phase(timing: AttemptTiming, name: str) -> Iterator[None]:
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timing.phase_ms[name] = timing.phase_ms.get(name, 0.0) + round(
+            (time.perf_counter() - started) * 1000.0, 3
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +141,7 @@ class SubmitOutcome:
     detail: str
     screenshot_name: str | None
     attempts: int = 1
+    attempt_timings: tuple[AttemptTiming, ...] = ()
 
 
 @asynccontextmanager
@@ -98,6 +156,7 @@ class EasyTraderAdapter:
         self.selectors = selectors
         self.artifacts_dir = artifacts_dir
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        self._monitors: dict[Page, OutcomeMonitor] = {}
 
     async def _find_first(
         self,
@@ -136,9 +195,7 @@ class EasyTraderAdapter:
                 continue
         return None, None
 
-    async def _any_visible_now(
-        self, page: Page, candidates: list[str]
-    ) -> str | None:
+    async def _any_visible_now(self, page: Page, candidates: list[str]) -> str | None:
         for selector in candidates:
             try:
                 loc = page.locator(selector).first
@@ -148,45 +205,35 @@ class EasyTraderAdapter:
                 continue
         return None
 
-    async def _mark_visible_indicators(
-        self, page: Page, candidates: list[str]
-    ) -> None:
-        """Record currently visible indicator nodes so retries ignore stale toasts."""
-        js_mark = (
-            "(el, t) => { (window.__leSeenIndicators ||= new WeakMap()).set(el, t); }"
-        )
+    async def _mark_visible_indicators(self, page: Page, candidates: list[str]) -> None:
+        """Mark visible nodes in one browser round trip per selector, not per node."""
+        js_mark = """elements => {
+            const seen = (window.__leSeenIndicators ||= new WeakMap());
+            for (const el of elements) seen.set(el, el.innerText.trim());
+        }"""
         for selector in candidates:
             try:
-                loc = page.locator(selector)
-                cnt = await loc.count()
-                for idx in range(cnt):
-                    item = loc.nth(idx)
-                    if not await item.is_visible():
-                        continue
-                    text = (await item.inner_text()).strip()
-                    await item.evaluate(js_mark, text)
+                await page.locator(f"{selector} >> visible=true").evaluate_all(js_mark)
             except Exception:
                 continue
 
     async def _find_fresh_visible_indicator(
         self, page: Page, candidates: list[str]
     ) -> tuple[str, str] | None:
-        """Return (selector, text) for a visible indicator not previously marked stale."""
-        js_get = (
-            "(el) => (window.__leSeenIndicators ? window.__leSeenIndicators.get(el) : undefined)"
-        )
+        """Inspect text/freshness together, retaining native Playwright visibility rules."""
+        js_find = """elements => {
+            const seen = window.__leSeenIndicators;
+            for (const el of elements) {
+                const text = el.innerText.trim();
+                if (!seen || seen.get(el) !== text) return text;
+            }
+            return null;
+        }"""
         for selector in candidates:
             try:
-                loc = page.locator(selector)
-                cnt = await loc.count()
-                for idx in range(cnt):
-                    item = loc.nth(idx)
-                    if not await item.is_visible():
-                        continue
-                    text = (await item.inner_text()).strip()
-                    seen_prev = await item.evaluate(js_get)
-                    if seen_prev is None or seen_prev != text:
-                        return selector, text
+                text = await page.locator(f"{selector} >> visible=true").evaluate_all(js_find)
+                if text is not None:
+                    return selector, text
             except Exception:
                 continue
         return None
@@ -367,9 +414,7 @@ class EasyTraderAdapter:
         # Open symbol search drawer briefly if needed so search input/results can be probed
         _, search_loc, opened_by_trigger = await self._ensure_search_open(page)
         results.append(
-            await self._probe_group(
-                page, "symbol_search_input", self.selectors.symbol_search_input
-            )
+            await self._probe_group(page, "symbol_search_input", self.selectors.symbol_search_input)
         )
         if symbol:
             if search_loc is not None:
@@ -527,10 +572,12 @@ class EasyTraderAdapter:
                 )
 
             shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "prewarm"))
+            await self._prepare_outcome_monitor(page)
             return PrewarmResult(
                 screenshot_name=shot,
                 submit_selector=submit_sel,
                 submit_locator=submit_loc,
+                outcome_ready=True,
             )
         except Exception:
             if not shot_taken_on_err:
@@ -558,9 +605,7 @@ class EasyTraderAdapter:
             except Exception:
                 pass
 
-        _, submit_loc = await self._find_first(
-            page, self.selectors.submit_button, timeout_ms=2000
-        )
+        _, submit_loc = await self._find_first(page, self.selectors.submit_button, timeout_ms=2000)
         return submit_loc
 
     async def _click_submit_attempt(
@@ -570,51 +615,124 @@ class EasyTraderAdapter:
         *,
         prefer_prebound: bool,
         acquire_slot: Callable[[], AbstractAsyncContextManager[None]],
+        timing: AttemptTiming,
+        trace: _ExecutionTrace,
+        before_click: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
-        """Acquire pacing slot and click submit, falling back once if prebound node detached."""
-        submit_loc = await self._resolve_submit_locator(
-            page, prepared, prefer_prebound=prefer_prebound
-        )
+        """Acquire pacing slot and click; time each invocation, including fallback."""
+        with _timed_phase(timing, "resolve_submit"):
+            submit_loc = await self._resolve_submit_locator(
+                page, prepared, prefer_prebound=prefer_prebound
+            )
         if submit_loc is None:
             return False
 
+        async def click(loc: Locator) -> None:
+            slot_started = time.perf_counter()
+            async with acquire_slot():
+                timing.phase_ms["pacing_wait"] = timing.phase_ms.get("pacing_wait", 0.0) + round(
+                    (time.perf_counter() - slot_started) * 1000.0, 3
+                )
+                if before_click is not None and not await before_click():
+                    return
+                wall_started = now_tehran().isoformat()
+                started = time.perf_counter()
+                call = ClickTiming(
+                    started_at=wall_started,
+                    started_offset_ms=round((started - trace.started_mono) * 1000.0, 3),
+                    gap_ms=(
+                        round((started - trace.previous_click_mono) * 1000.0, 3)
+                        if trace.previous_click_mono is not None
+                        else None
+                    ),
+                )
+                trace.previous_click_mono = started
+                timing.click_calls.append(call)
+                try:
+                    await loc.click(timeout=self.selectors.action_timeout_ms)
+                    call.result = "RETURNED"
+                except BaseException:
+                    # A raised click call is not proof that no live click occurred.
+                    call.result = "RAISED"
+                    raise
+                finally:
+                    call.duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                    call.completed_at = now_tehran().isoformat()
+
+        await click(submit_loc)
+        return bool(timing.click_calls)
+
+    async def _prepare_outcome_monitor(self, page: Page) -> None:
+        if page in self._monitors or not hasattr(page, "evaluate"):
+            return
         try:
-            async with acquire_slot():
-                await submit_loc.click(timeout=self.selectors.action_timeout_ms)
-            return True
-        except PlaywrightError:
-            if not prefer_prebound:
-                raise
-            # Prebound handle may have detached if SPA re-rendered before T; re-locate once
-            _, fallback_loc = await self._find_first(
-                page, self.selectors.submit_button, timeout_ms=2000
+            self._monitors[page] = await OutcomeMonitor.install(
+                page,
+                self.selectors.success_indicators,
+                self.selectors.error_indicators,
+                self.selectors.submit_button,
             )
-            if fallback_loc is None:
-                return False
-            async with acquire_slot():
-                await fallback_loc.click(timeout=self.selectors.action_timeout_ms)
-            return True
+            page.once("close", lambda _: self._monitors.pop(page, None))
+        except Exception:
+            with suppress(Exception):
+                await page.evaluate("() => window.__leOutcome?.stop()")
+            await self._mark_visible_indicators(
+                page, self.selectors.error_indicators + self.selectors.success_indicators
+            )
 
     async def _poll_submission_outcome(
         self, page: Page
     ) -> tuple[Literal["SUBMITTED", "FAILED", "UNKNOWN"], str, str]:
-        """Poll briefly for fresh success or error indicator; return (status, match_sel, text)."""
-        deadline_ms = self.selectors.confirm_wait_ms
-        step_ms = self.selectors.confirm_poll_ms
-        elapsed = 0
-        while elapsed <= deadline_ms:
-            err_hit = await self._find_fresh_visible_indicator(
-                page, self.selectors.error_indicators
+        """Bound all browser inspection and sleeps by a real monotonic deadline."""
+        monitor = self._monitors.get(page)
+        if monitor is not None:
+            deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
+            try:
+                async with asyncio.timeout(self.selectors.confirm_wait_ms / 1000.0):
+                    while (remaining := deadline - time.perf_counter()) > 0:
+                        evidence = await monitor.read()
+                        if time.perf_counter() >= deadline:
+                            break
+                        if evidence.reason != "no_fresh_signal":
+                            return evidence.status, evidence.selector, evidence.text
+                        await monitor.wait(min(remaining, self.selectors.confirm_poll_ms / 1000))
+            except TimeoutError:
+                pass
+            monitor.last = replace(
+                monitor.last,
+                status="UNKNOWN",
+                reason="outcome_deadline_exceeded"
+                if monitor.last.reason == "fresh_indicator"
+                else monitor.last.reason,
             )
+            return "UNKNOWN", "", ""
+        deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
+        step_s = self.selectors.confirm_poll_ms / 1000.0
+        while (remaining := deadline - time.perf_counter()) > 0:
+            try:
+                # Bound even a stalled browser command; cancellation is not a rejection.
+                async with asyncio.timeout(remaining):
+                    err_hit = await self._find_fresh_visible_indicator(
+                        page, self.selectors.error_indicators
+                    )
+                    ok_hit = await self._find_fresh_visible_indicator(
+                        page, self.selectors.success_indicators
+                    )
+            except TimeoutError:
+                return "UNKNOWN", "", ""
+            # Do not act on an indicator delivered after the response deadline.
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            if err_hit is not None and ok_hit is not None:
+                return "UNKNOWN", "", ""
             if err_hit is not None:
+                if err_hit[0].startswith((":text(", "text=")):
+                    return "UNKNOWN", err_hit[0], ""
                 return "FAILED", err_hit[0], err_hit[1]
-            ok_hit = await self._find_fresh_visible_indicator(
-                page, self.selectors.success_indicators
-            )
             if ok_hit is not None:
                 return "SUBMITTED", ok_hit[0], ok_hit[1]
-            await page.wait_for_timeout(step_ms)
-            elapsed += step_ms
+            await asyncio.sleep(min(step_s, remaining))
         return "UNKNOWN", "", ""
 
     async def execute_prepared_order(
@@ -630,23 +748,95 @@ class EasyTraderAdapter:
         acquire_submit_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
         should_continue: Callable[[], Awaitable[bool]] | None = None,
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
+        first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
+    ) -> SubmitOutcome:
+        """Execute with buffered diagnostics.
+
+        A supplied first_dispatch_guard must check should_continue after any wait,
+        then revalidate its time boundary last. Direct callers without a guard
+        retain the ordinary should_continue check immediately before dispatch.
+        """
+        trace = _ExecutionTrace()
+        try:
+            scheduled_ready = (
+                first_dispatch_guard is not None and prepared is not None and prepared.outcome_ready
+            )
+            if not effective_dry_run and not scheduled_ready:
+                await self._prepare_outcome_monitor(page)
+            outcome = await self._execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=effective_dry_run,
+                prepared=prepared,
+                retry_max_attempts=retry_max_attempts,
+                retry_window_ms=retry_window_ms,
+                retry_interval_ms=retry_interval_ms,
+                acquire_submit_slot=acquire_submit_slot,
+                should_continue=should_continue,
+                on_retry_rejection=on_retry_rejection,
+                first_dispatch_guard=first_dispatch_guard,
+                trace=trace,
+            )
+            if trace.attempts:
+                trace.attempts[-1].outcome = outcome.status
+            return replace(outcome, attempt_timings=tuple(trace.attempts))
+        except BaseException:
+            if trace.attempts:
+                trace.attempts[-1].outcome = "INTERRUPTED"
+            raise
+        finally:
+            monitor = self._monitors.pop(page, None)
+            if monitor is not None:
+                with suppress(Exception):
+                    await monitor.close()
+            # This also leaves diagnostics for raised/cancelled executions with no SubmitOutcome.
+            # Logging failures must never mask a trading result or execution exception.
+            for timing in trace.attempts:
+                with suppress(Exception):
+                    logger.info(
+                        "order_attempt_timing user_id=%s order_key=%s timing=%s",
+                        order.user_id,
+                        order.order_key,
+                        json.dumps(asdict(timing), ensure_ascii=False),
+                    )
+
+    async def _execute_prepared_order(
+        self,
+        page: Page,
+        order: OrderRecord,
+        *,
+        effective_dry_run: bool,
+        trace: _ExecutionTrace,
+        prepared: PrewarmResult | None = None,
+        retry_max_attempts: int = 1,
+        retry_window_ms: int = 0,
+        retry_interval_ms: int = 350,
+        acquire_submit_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
+        on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
+        first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubmitOutcome:
         """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page."""
+
+        async def capture(prefix: str) -> str | None:
+            if not trace.attempts:
+                return await self._capture_screenshot(page, prefix)
+            with _timed_phase(trace.attempts[-1], "screenshot"):
+                return await self._capture_screenshot(page, prefix)
+
         if effective_dry_run:
             _, submit_loc = await self._find_first(
                 page, self.selectors.submit_button, timeout_ms=2000
             )
             if submit_loc is None:
-                shot = await self._capture_screenshot(
-                    page, self._order_shot_prefix(order, "submit_missing")
-                )
+                shot = await capture(self._order_shot_prefix(order, "submit_missing"))
                 return SubmitOutcome(
                     status="FAILED",
                     detail="Submit button disappeared before trigger",
                     screenshot_name=shot,
                     attempts=0,
                 )
-            shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "dryrun"))
+            shot = await capture(self._order_shot_prefix(order, "dryrun"))
             return SubmitOutcome(
                 status="DRY_RUN_DONE",
                 detail="Dry-run completed; order inputs verified without clicking final submit.",
@@ -657,6 +847,7 @@ class EasyTraderAdapter:
         slot_factory = acquire_submit_slot or _noop_slot
         max_attempts = max(1, retry_max_attempts)
         loop_start_mono = time.perf_counter()
+        retry_deadline = loop_start_mono + retry_window_ms / 1000.0
         last_click_mono: float | None = None
         last_err_detail = ""
         clicks_sent = 0
@@ -665,24 +856,58 @@ class EasyTraderAdapter:
         )
 
         for attempt in range(1, max_attempts + 1):
+            timing = AttemptTiming(
+                attempt=attempt,
+                started_at=now_tehran().isoformat(),
+                retry_interval_ms=retry_interval_ms,
+                retry_window_ms=retry_window_ms,
+                confirm_wait_ms=self.selectors.confirm_wait_ms,
+            )
+            trace.attempts.append(timing)
             if attempt > 1:
-                if should_continue is not None and not await should_continue():
-                    shot = await self._capture_screenshot(
-                        page, self._order_shot_prefix(order, "aborted")
-                    )
+                with _timed_phase(timing, "retry_guard"):
+                    keep_going = should_continue is None or await should_continue()
+                if not keep_going:
+                    shot = await capture(self._order_shot_prefix(order, "aborted"))
                     return SubmitOutcome(
                         status="FAILED",
                         detail=f"Retry aborted before attempt {attempt}: {last_err_detail}",
                         screenshot_name=shot,
                         attempts=clicks_sent,
                     )
-                await self._mark_visible_indicators(page, all_indicators)
+                if page not in self._monitors:
+                    with _timed_phase(timing, "mark_stale_indicators"):
+                        await self._mark_visible_indicators(page, all_indicators)
                 if acquire_submit_slot is None and last_click_mono is not None:
-                    wait_s = (retry_interval_ms / 1000.0) - (
-                        time.perf_counter() - last_click_mono
-                    )
+                    wait_s = (retry_interval_ms / 1000.0) - (time.perf_counter() - last_click_mono)
                     if wait_s > 0:
-                        await asyncio.sleep(wait_s)
+                        with _timed_phase(timing, "interval_sleep"):
+                            await asyncio.sleep(wait_s)
+
+            async def before_click(attempt=attempt, timing=timing) -> bool:
+                if attempt == 1 and first_dispatch_guard is not None:
+                    # The scheduled guard owns the post-wait policy check AND the
+                    # final wall-clock check. Do not add another await after it.
+                    with _timed_phase(timing, "first_dispatch_gate"):
+                        allowed = await first_dispatch_guard()
+                    if not allowed:
+                        timing.reason = "first_dispatch_aborted"
+                    return allowed
+                allowed = should_continue is None or await should_continue()
+                if attempt == 1:
+                    if not allowed:
+                        timing.reason = "dispatch_aborted"
+                    return allowed
+                remaining = (retry_deadline - time.perf_counter()) * 1000
+                timing.retry_window_remaining_ms = round(remaining, 3)
+                timing.reason = (
+                    "retry_aborted"
+                    if not allowed
+                    else "retry_window_expired"
+                    if remaining <= 0
+                    else ""
+                )
+                return allowed and remaining > 0
 
             clicked_now = False
             try:
@@ -691,12 +916,13 @@ class EasyTraderAdapter:
                     prepared,
                     prefer_prebound=(attempt == 1),
                     acquire_slot=slot_factory,
+                    timing=timing,
+                    trace=trace,
+                    before_click=before_click,
                 )
                 if not clicked_now:
-                    shot = await self._capture_screenshot(
-                        page, self._order_shot_prefix(order, "submit_missing")
-                    )
-                    detail = (
+                    shot = await capture(self._order_shot_prefix(order, "submit_missing"))
+                    detail = timing.reason or (
                         "Submit button disappeared before trigger"
                         if attempt == 1
                         else (
@@ -714,26 +940,49 @@ class EasyTraderAdapter:
                 clicks_sent += 1
                 last_click_mono = time.perf_counter()
 
-                if self.selectors.confirm_button:
-                    _, confirm_loc = await self._find_first(
-                        page,
-                        self.selectors.confirm_button,
-                        timeout_ms=2500,
-                    )
-                    if confirm_loc is not None:
-                        await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
+                with _timed_phase(timing, "confirmation"):
+                    if self.selectors.confirm_button:
+                        _, confirm_loc = await self._find_first(
+                            page,
+                            self.selectors.confirm_button,
+                            timeout_ms=2500,
+                        )
+                        if confirm_loc is not None:
+                            await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
 
-                outcome_status, match_sel, match_text = await self._poll_submission_outcome(page)
-            except Exception as exc:
-                if clicked_now:
-                    # A live click already fired on this attempt; lock as UNKNOWN
-                    shot = await self._capture_screenshot(
-                        page, self._order_shot_prefix(order, "unknown")
+                with _timed_phase(timing, "outcome_poll"):
+                    outcome_status, match_sel, match_text = await self._poll_submission_outcome(
+                        page
                     )
+                timing.outcome = outcome_status
+                timing.outcome_detected_at = now_tehran().isoformat()
+                monitor = self._monitors.get(page)
+                timing.reason = (
+                    "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
+                )
+                timing.matched_selector = match_sel
+                timing.evidence_source = "native_locator"
+                if monitor is not None:
+                    evidence = monitor.last
+                    timing.reason = evidence.reason
+                    timing.evidence_source = evidence.source
+                    timing.browser_observed_ms = evidence.observed_ms
+                    timing.browser_click_ms = evidence.click_ms
+                    timing.browser_generation = evidence.generation
+            except Exception as exc:
+                if timing.click_calls:
+                    clicks_sent = sum(len(t.click_calls) for t in trace.attempts)
+                    timing.reason = (
+                        "post_click_exception" if clicked_now else "click_call_exception"
+                    )
+                    timing.outcome_detected_at = now_tehran().isoformat()
+                    # A live click already fired on this attempt; lock as UNKNOWN
+                    shot = await capture(self._order_shot_prefix(order, "unknown"))
                     return SubmitOutcome(
                         status="UNKNOWN",
                         detail=(
-                            f"Error after live submit click on attempt {clicks_sent}: {exc}. "
+                            f"{timing.reason} on click invocation {clicks_sent} "
+                            f"({type(exc).__name__}). "
                             "Check EasyTrader open orders manually."
                         ),
                         screenshot_name=shot,
@@ -742,9 +991,7 @@ class EasyTraderAdapter:
                 raise
 
             if outcome_status == "SUBMITTED":
-                shot = await self._capture_screenshot(
-                    page, self._order_shot_prefix(order, "submitted")
-                )
+                shot = await capture(self._order_shot_prefix(order, "submitted"))
                 suffix = f" on attempt {clicks_sent}" if clicks_sent > 1 else ""
                 return SubmitOutcome(
                     status="SUBMITTED",
@@ -755,24 +1002,21 @@ class EasyTraderAdapter:
 
             if outcome_status == "UNKNOWN":
                 # Click happened, outcome ambiguous -> UNKNOWN (never auto-retry!)
-                shot = await self._capture_screenshot(
-                    page, self._order_shot_prefix(order, "unknown")
-                )
+                shot = await capture(self._order_shot_prefix(order, "unknown"))
                 return SubmitOutcome(
                     status="UNKNOWN",
                     detail=(
-                        "Submit clicked, but neither success nor error indicator appeared before "
-                        "timeout. Check EasyTrader open orders manually."
+                        f"Submit outcome unresolved ({timing.reason}). "
+                        "Check EasyTrader open orders manually; no automatic retry."
                     ),
                     screenshot_name=shot,
                     attempts=clicks_sent,
                 )
 
             # Explicit broker rejection (outcome_status == "FAILED")
-            err_snippet = f" — {match_text[:140]}" if match_text else ""
             last_err_detail = (
                 f"Broker rejected order on attempt {clicks_sent} "
-                f"(matched error indicator: {match_sel}{err_snippet})"
+                f"(matched error indicator: {match_sel})"
             )
 
             next_earliest_ms = (
@@ -784,14 +1028,25 @@ class EasyTraderAdapter:
                 attempt < max_attempts
                 and retry_window_ms > 0
                 and next_earliest_ms <= retry_window_ms
+                and time.perf_counter() < retry_deadline
                 and self._is_retryable_rejection(match_text)
             )
             if can_retry:
                 if on_retry_rejection is not None:
-                    await on_retry_rejection(clicks_sent, last_err_detail)
+                    with _timed_phase(timing, "rejection_callback"):
+                        await on_retry_rejection(clicks_sent, last_err_detail)
                 continue
 
-            shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "rejected"))
+            timing.retry_stop_reason = (
+                "attempt_limit"
+                if attempt >= max_attempts
+                else "retry_disabled"
+                if retry_window_ms <= 0
+                else "non_retryable_rejection"
+                if not self._is_retryable_rejection(match_text)
+                else "retry_window_expired"
+            )
+            shot = await capture(self._order_shot_prefix(order, "rejected"))
             return SubmitOutcome(
                 status="FAILED",
                 detail=last_err_detail,
@@ -799,7 +1054,7 @@ class EasyTraderAdapter:
                 attempts=clicks_sent,
             )
 
-        shot = await self._capture_screenshot(page, self._order_shot_prefix(order, "rejected"))
+        shot = await capture(self._order_shot_prefix(order, "rejected"))
         return SubmitOutcome(
             status="FAILED",
             detail=last_err_detail or "Order submission failed after retries",
