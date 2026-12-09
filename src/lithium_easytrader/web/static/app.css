@@ -1,5 +1,15 @@
 @layer reset, base, theme, components, utilities;
 
+/* Self-hosted; covers UI weights 400/500/600/700 used in this stylesheet. */
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("/static/fonts/Vazirmatn-Variable.woff2") format("woff2 supports variations"),
+       url("/static/fonts/Vazirmatn-Variable.woff2") format("woff2-variations");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 @layer theme {
   :root {
     --bg-canvas-light: #f6f8fb;
@@ -37,7 +47,7 @@
     --warning-bg-light: #fffbeb;
     --warning-bg-dark: #33240f;
 
-    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --font-sans: "Vazirmatn", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     --label-2: "Symbol";
     --label-3: "Side";
     --label-4: "Qty x Price";
