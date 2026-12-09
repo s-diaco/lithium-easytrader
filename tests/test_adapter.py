@@ -351,7 +351,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             assert kw_outcome.status == "FAILED"
             assert kw_outcome.attempts == 1
 
-        # 5. Ambiguous no-toast timeout -> UNKNOWN (never auto-retry!)
+        # 5. Ambiguous no-toast -> keep clicking for the budget, then UNKNOWN
         live_unk = ledger.get_order(user.id, "mock-live-unknown")
         assert live_unk is not None
         async with browser.page_lease() as page:
@@ -361,14 +361,14 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
                 live_unk,
                 effective_dry_run=False,
                 prepared=prepared_unk,
-                retry_max_attempts=5,
+                retry_max_attempts=3,
                 retry_window_ms=3000,
                 retry_interval_ms=350,
             )
             assert outcome.status == "UNKNOWN"
-            assert outcome.attempts == 1
+            assert outcome.attempts == 3
             submitted_unk = await page.evaluate("window.__submittedOrders")
-            assert len(submitted_unk) == 1
+            assert len(submitted_unk) == 3
 
         # Characterize reused identical toast nodes: a new notification can look stale.
         # This is a local hypothesis reproduction, not evidence of production DOM behavior.

@@ -816,7 +816,13 @@ class EasyTraderAdapter:
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
     ) -> SubmitOutcome:
-        """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page."""
+        """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page.
+
+        Retries fire on the retry interval only: never await broker poll/confirm between
+        clicks. Background polls may stop further clicks on SUBMITTED or non-retryable
+        FAILED, but UNKNOWN never stops the click loop — after the loop, UNKNOWN is
+        returned only when no success/failure was confirmed.
+        """
 
         async def capture(prefix: str) -> str | None:
             if not trace.attempts:
@@ -855,209 +861,278 @@ class EasyTraderAdapter:
             self.selectors.success_indicators
         )
 
-        for attempt in range(1, max_attempts + 1):
-            timing = AttemptTiming(
-                attempt=attempt,
-                started_at=now_tehran().isoformat(),
-                retry_interval_ms=retry_interval_ms,
-                retry_window_ms=retry_window_ms,
-                confirm_wait_ms=self.selectors.confirm_wait_ms,
-            )
-            trace.attempts.append(timing)
-            if attempt > 1:
-                with _timed_phase(timing, "retry_guard"):
-                    keep_going = should_continue is None or await should_continue()
-                if not keep_going:
-                    shot = await capture(self._order_shot_prefix(order, "aborted"))
-                    return SubmitOutcome(
-                        status="FAILED",
-                        detail=f"Retry aborted before attempt {attempt}: {last_err_detail}",
-                        screenshot_name=shot,
-                        attempts=clicks_sent,
-                    )
-                if page not in self._monitors:
-                    with _timed_phase(timing, "mark_stale_indicators"):
-                        await self._mark_visible_indicators(page, all_indicators)
-                if acquire_submit_slot is None and last_click_mono is not None:
-                    wait_s = (retry_interval_ms / 1000.0) - (time.perf_counter() - last_click_mono)
-                    if wait_s > 0:
-                        with _timed_phase(timing, "interval_sleep"):
-                            await asyncio.sleep(wait_s)
+        decided_status: Literal["SUBMITTED", "FAILED"] | None = None
+        decided_sel = ""
+        saw_failed = False
+        poll_task: asyncio.Task[None] | None = None
 
-            async def before_click(attempt=attempt, timing=timing) -> bool:
-                if attempt == 1 and first_dispatch_guard is not None:
-                    # The scheduled guard owns the post-wait policy check AND the
-                    # final wall-clock check. Do not add another await after it.
-                    with _timed_phase(timing, "first_dispatch_gate"):
-                        allowed = await first_dispatch_guard()
-                    if not allowed:
-                        timing.reason = "first_dispatch_aborted"
-                    return allowed
-                allowed = should_continue is None or await should_continue()
-                if attempt == 1:
-                    if not allowed:
-                        timing.reason = "dispatch_aborted"
-                    return allowed
-                remaining = (retry_deadline - time.perf_counter()) * 1000
-                timing.retry_window_remaining_ms = round(remaining, 3)
-                timing.reason = (
-                    "retry_aborted"
-                    if not allowed
-                    else "retry_window_expired"
-                    if remaining <= 0
-                    else ""
-                )
-                return allowed and remaining > 0
-
-            clicked_now = False
+        async def cancel_poll() -> None:
+            nonlocal poll_task
+            if poll_task is None:
+                return
+            task = poll_task
+            poll_task = None
+            if not task.done():
+                task.cancel()
             try:
-                clicked_now = await self._click_submit_attempt(
-                    page,
-                    prepared,
-                    prefer_prebound=(attempt == 1),
-                    acquire_slot=slot_factory,
-                    timing=timing,
-                    trace=trace,
-                    before_click=before_click,
-                )
-                if not clicked_now:
-                    shot = await capture(self._order_shot_prefix(order, "submit_missing"))
-                    detail = timing.reason or (
-                        "Submit button disappeared before trigger"
-                        if attempt == 1
-                        else (
-                            f"Submit button disappeared before attempt {attempt} "
-                            f"({last_err_detail})"
-                        )
-                    )
-                    return SubmitOutcome(
-                        status="FAILED",
-                        detail=detail,
-                        screenshot_name=shot,
-                        attempts=clicks_sent,
-                    )
+                await task
+            except asyncio.CancelledError:
+                pass
 
-                clicks_sent += 1
-                last_click_mono = time.perf_counter()
-
-                with _timed_phase(timing, "confirmation"):
-                    if self.selectors.confirm_button:
-                        _, confirm_loc = await self._find_first(
-                            page,
-                            self.selectors.confirm_button,
-                            timeout_ms=2500,
-                        )
-                        if confirm_loc is not None:
-                            await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
-
+        async def run_poll(click_num: int, timing: AttemptTiming) -> None:
+            nonlocal decided_status, decided_sel, saw_failed, last_err_detail
+            try:
                 with _timed_phase(timing, "outcome_poll"):
                     outcome_status, match_sel, match_text = await self._poll_submission_outcome(
                         page
                     )
-                timing.outcome = outcome_status
-                timing.outcome_detected_at = now_tehran().isoformat()
-                monitor = self._monitors.get(page)
-                timing.reason = (
-                    "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
-                )
-                timing.matched_selector = match_sel
-                timing.evidence_source = "native_locator"
-                if monitor is not None:
-                    evidence = monitor.last
-                    timing.reason = evidence.reason
-                    timing.evidence_source = evidence.source
-                    timing.browser_observed_ms = evidence.observed_ms
-                    timing.browser_click_ms = evidence.click_ms
-                    timing.browser_generation = evidence.generation
-            except Exception as exc:
-                if timing.click_calls:
-                    clicks_sent = sum(len(t.click_calls) for t in trace.attempts)
-                    timing.reason = (
-                        "post_click_exception" if clicked_now else "click_call_exception"
-                    )
-                    timing.outcome_detected_at = now_tehran().isoformat()
-                    # A live click already fired on this attempt; lock as UNKNOWN
-                    shot = await capture(self._order_shot_prefix(order, "unknown"))
-                    return SubmitOutcome(
-                        status="UNKNOWN",
-                        detail=(
-                            f"{timing.reason} on click invocation {clicks_sent} "
-                            f"({type(exc).__name__}). "
-                            "Check EasyTrader open orders manually."
-                        ),
-                        screenshot_name=shot,
-                        attempts=clicks_sent,
-                    )
+            except asyncio.CancelledError:
+                if not timing.reason:
+                    timing.reason = "poll_cancelled_for_next_click"
                 raise
+            except Exception as exc:
+                timing.outcome = "UNKNOWN"
+                timing.outcome_detected_at = now_tehran().isoformat()
+                timing.reason = f"poll_exception:{type(exc).__name__}"
+                return
 
+            timing.outcome = outcome_status
+            timing.outcome_detected_at = now_tehran().isoformat()
+            monitor = self._monitors.get(page)
+            timing.reason = (
+                "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
+            )
+            timing.matched_selector = match_sel
+            timing.evidence_source = "native_locator"
+            if monitor is not None:
+                evidence = monitor.last
+                timing.reason = evidence.reason
+                timing.evidence_source = evidence.source
+                timing.browser_observed_ms = evidence.observed_ms
+                timing.browser_click_ms = evidence.click_ms
+                timing.browser_generation = evidence.generation
+
+            if decided_status is not None:
+                return
             if outcome_status == "SUBMITTED":
-                shot = await capture(self._order_shot_prefix(order, "submitted"))
-                suffix = f" on attempt {clicks_sent}" if clicks_sent > 1 else ""
-                return SubmitOutcome(
-                    status="SUBMITTED",
-                    detail=f"Order submitted{suffix} (matched success indicator: {match_sel})",
-                    screenshot_name=shot,
-                    attempts=clicks_sent,
+                decided_status = "SUBMITTED"
+                decided_sel = match_sel
+                return
+            if outcome_status == "FAILED":
+                saw_failed = True
+                last_err_detail = (
+                    f"Broker rejected order on attempt {click_num} "
+                    f"(matched error indicator: {match_sel})"
                 )
-
-            if outcome_status == "UNKNOWN":
-                # Click happened, outcome ambiguous -> UNKNOWN (never auto-retry!)
-                shot = await capture(self._order_shot_prefix(order, "unknown"))
-                return SubmitOutcome(
-                    status="UNKNOWN",
-                    detail=(
-                        f"Submit outcome unresolved ({timing.reason}). "
-                        "Check EasyTrader open orders manually; no automatic retry."
-                    ),
-                    screenshot_name=shot,
-                    attempts=clicks_sent,
-                )
-
-            # Explicit broker rejection (outcome_status == "FAILED")
-            last_err_detail = (
-                f"Broker rejected order on attempt {clicks_sent} "
-                f"(matched error indicator: {match_sel})"
-            )
-
-            next_earliest_ms = (
-                ((last_click_mono - loop_start_mono) * 1000.0) + retry_interval_ms
-                if last_click_mono is not None
-                else float("inf")
-            )
-            can_retry = (
-                attempt < max_attempts
-                and retry_window_ms > 0
-                and next_earliest_ms <= retry_window_ms
-                and time.perf_counter() < retry_deadline
-                and self._is_retryable_rejection(match_text)
-            )
-            if can_retry:
+                if not self._is_retryable_rejection(match_text):
+                    decided_status = "FAILED"
+                    decided_sel = match_sel
+                    timing.retry_stop_reason = "non_retryable_rejection"
+                    return
                 if on_retry_rejection is not None:
                     with _timed_phase(timing, "rejection_callback"):
-                        await on_retry_rejection(clicks_sent, last_err_detail)
-                continue
+                        await on_retry_rejection(click_num, last_err_detail)
+                return
+            # UNKNOWN: never stop the click loop; reconcile after attempts/window end.
 
-            timing.retry_stop_reason = (
-                "attempt_limit"
-                if attempt >= max_attempts
-                else "retry_disabled"
-                if retry_window_ms <= 0
-                else "non_retryable_rejection"
-                if not self._is_retryable_rejection(match_text)
-                else "retry_window_expired"
-            )
-            shot = await capture(self._order_shot_prefix(order, "rejected"))
+        try:
+            for attempt in range(1, max_attempts + 1):
+                if decided_status is not None:
+                    break
+
+                timing = AttemptTiming(
+                    attempt=attempt,
+                    started_at=now_tehran().isoformat(),
+                    retry_interval_ms=retry_interval_ms,
+                    retry_window_ms=retry_window_ms,
+                    confirm_wait_ms=self.selectors.confirm_wait_ms,
+                )
+                trace.attempts.append(timing)
+                if attempt > 1:
+                    with _timed_phase(timing, "retry_guard"):
+                        keep_going = should_continue is None or await should_continue()
+                    if not keep_going:
+                        await cancel_poll()
+                        shot = await capture(self._order_shot_prefix(order, "aborted"))
+                        return SubmitOutcome(
+                            status="FAILED",
+                            detail=f"Retry aborted before attempt {attempt}: {last_err_detail}",
+                            screenshot_name=shot,
+                            attempts=clicks_sent,
+                        )
+                    if decided_status is not None:
+                        if not timing.click_calls:
+                            trace.attempts.pop()
+                        break
+                    if page not in self._monitors:
+                        with _timed_phase(timing, "mark_stale_indicators"):
+                            await self._mark_visible_indicators(page, all_indicators)
+                    # Interval-only wait — do not await broker poll before the next click.
+                    if acquire_submit_slot is None and last_click_mono is not None:
+                        wait_s = (retry_interval_ms / 1000.0) - (
+                            time.perf_counter() - last_click_mono
+                        )
+                        if wait_s > 0:
+                            with _timed_phase(timing, "interval_sleep"):
+                                await asyncio.sleep(wait_s)
+                    if decided_status is not None:
+                        if not timing.click_calls:
+                            trace.attempts.pop()
+                        break
+
+                async def before_click(attempt=attempt, timing=timing) -> bool:
+                    if decided_status is not None:
+                        timing.reason = "outcome_decided"
+                        return False
+                    if attempt == 1 and first_dispatch_guard is not None:
+                        # The scheduled guard owns the post-wait policy check AND the
+                        # final wall-clock check. Do not add another await after it.
+                        with _timed_phase(timing, "first_dispatch_gate"):
+                            allowed = await first_dispatch_guard()
+                        if not allowed:
+                            timing.reason = "first_dispatch_aborted"
+                        return allowed
+                    allowed = should_continue is None or await should_continue()
+                    if attempt == 1:
+                        if not allowed:
+                            timing.reason = "dispatch_aborted"
+                        return allowed
+                    remaining = (retry_deadline - time.perf_counter()) * 1000
+                    timing.retry_window_remaining_ms = round(remaining, 3)
+                    timing.reason = (
+                        "retry_aborted"
+                        if not allowed
+                        else "retry_window_expired"
+                        if remaining <= 0
+                        else ""
+                    )
+                    if not allowed or remaining <= 0:
+                        return False
+                    # Let an in-flight poll observe a fast toast before we abandon it.
+                    await asyncio.sleep(0)
+                    if decided_status is not None:
+                        timing.reason = "outcome_decided"
+                        return False
+                    # Pacing is done; abandon a slow/UNKNOWN poll so it cannot block this click.
+                    await cancel_poll()
+                    return True
+
+                clicked_now = False
+                try:
+                    clicked_now = await self._click_submit_attempt(
+                        page,
+                        prepared,
+                        prefer_prebound=(attempt == 1),
+                        acquire_slot=slot_factory,
+                        timing=timing,
+                        trace=trace,
+                        before_click=before_click,
+                    )
+                    if not clicked_now:
+                        if decided_status is not None:
+                            if not timing.click_calls:
+                                trace.attempts.pop()
+                            break
+                        await cancel_poll()
+                        shot = await capture(self._order_shot_prefix(order, "submit_missing"))
+                        detail = timing.reason or (
+                            "Submit button disappeared before trigger"
+                            if attempt == 1
+                            else (
+                                f"Submit button disappeared before attempt {attempt} "
+                                f"({last_err_detail})"
+                            )
+                        )
+                        return SubmitOutcome(
+                            status="FAILED",
+                            detail=detail,
+                            screenshot_name=shot,
+                            attempts=clicks_sent,
+                        )
+
+                    clicks_sent += 1
+                    last_click_mono = time.perf_counter()
+
+                    with _timed_phase(timing, "confirmation"):
+                        if self.selectors.confirm_button:
+                            _, confirm_loc = await self._find_first(
+                                page,
+                                self.selectors.confirm_button,
+                                timeout_ms=2500,
+                            )
+                            if confirm_loc is not None:
+                                await confirm_loc.click(timeout=self.selectors.action_timeout_ms)
+
+                    # Reconcile in the background — never await before the next click.
+                    poll_task = asyncio.create_task(
+                        run_poll(clicks_sent, timing), name=f"submit-poll-{clicks_sent}"
+                    )
+                except Exception as exc:
+                    await cancel_poll()
+                    if timing.click_calls:
+                        clicks_sent = sum(len(t.click_calls) for t in trace.attempts)
+                        timing.reason = (
+                            "post_click_exception" if clicked_now else "click_call_exception"
+                        )
+                        timing.outcome_detected_at = now_tehran().isoformat()
+                        shot = await capture(self._order_shot_prefix(order, "unknown"))
+                        return SubmitOutcome(
+                            status="UNKNOWN",
+                            detail=(
+                                f"{timing.reason} on click invocation {clicks_sent} "
+                                f"({type(exc).__name__}). "
+                                "Check EasyTrader open orders manually."
+                            ),
+                            screenshot_name=shot,
+                            attempts=clicks_sent,
+                        )
+                    raise
+
+            if poll_task is not None:
+                try:
+                    await poll_task
+                except asyncio.CancelledError:
+                    pass
+                poll_task = None
+        finally:
+            await cancel_poll()
+
+        if decided_status == "SUBMITTED":
+            shot = await capture(self._order_shot_prefix(order, "submitted"))
+            suffix = f" on attempt {clicks_sent}" if clicks_sent > 1 else ""
             return SubmitOutcome(
-                status="FAILED",
-                detail=last_err_detail,
+                status="SUBMITTED",
+                detail=f"Order submitted{suffix} (matched success indicator: {decided_sel})",
                 screenshot_name=shot,
                 attempts=clicks_sent,
             )
 
-        shot = await capture(self._order_shot_prefix(order, "rejected"))
+        if decided_status == "FAILED" or saw_failed:
+            if not any(t.retry_stop_reason for t in trace.attempts):
+                if clicks_sent >= max_attempts:
+                    stop_reason = "attempt_limit"
+                elif retry_window_ms <= 0:
+                    stop_reason = "retry_disabled"
+                else:
+                    stop_reason = "retry_window_expired"
+                if trace.attempts:
+                    trace.attempts[-1].retry_stop_reason = stop_reason
+            shot = await capture(self._order_shot_prefix(order, "rejected"))
+            return SubmitOutcome(
+                status="FAILED",
+                detail=last_err_detail or "Order submission failed after retries",
+                screenshot_name=shot,
+                attempts=clicks_sent,
+            )
+
+        shot = await capture(self._order_shot_prefix(order, "unknown"))
+        unresolved = trace.attempts[-1].reason if trace.attempts else "no_fresh_signal"
         return SubmitOutcome(
-            status="FAILED",
-            detail=last_err_detail or "Order submission failed after retries",
+            status="UNKNOWN",
+            detail=(
+                f"Submit outcome unresolved ({unresolved}). "
+                "Check EasyTrader open orders manually."
+            ),
             screenshot_name=shot,
             attempts=clicks_sent,
         )

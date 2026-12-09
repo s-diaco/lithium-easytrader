@@ -16,7 +16,7 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
   - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
-  - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) only on explicit `error_indicators` matches—never after `UNKNOWN`.
+  - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
   - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes); optional clamped compensation may delay dispatch but never advance it before `execute_at`.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
