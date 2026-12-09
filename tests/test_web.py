@@ -1222,6 +1222,47 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             post_logs_top = await logs_wrapper.evaluate("el => el.scrollTop")
             assert post_logs_top == pre_logs_top
 
+            # 5. The shared visual layout must fit every tab in both reading directions.
+            for lang in ("en", "fa"):
+                await context.add_cookies(
+                    [{"name": "le_lang", "value": lang, "url": f"http://127.0.0.1:{port}"}]
+                )
+                await page.reload()
+                assert await page.get_attribute("html", "dir") == (
+                    "rtl" if lang == "fa" else "ltr"
+                )
+                for theme in ("light", "dark"):
+                    await page.click(f'[data-theme-choice="{theme}"]')
+                    assert await page.get_attribute("html", "data-theme") == theme
+                    for width in (1440, 768, 375):
+                        await page.set_viewport_size({"width": width, "height": 900})
+                        for tab in ("orders", "sending", "session", "logs", "account", "users"):
+                            await page.click(f"#tab-{tab}")
+                            await page.wait_for_selector(f"#panel-{tab}:not([hidden])")
+                            dimensions = await page.evaluate(
+                                "({page: document.documentElement.scrollWidth, "
+                                "viewport: window.innerWidth})"
+                            )
+                            assert dimensions["page"] <= dimensions["viewport"], (
+                                lang, theme, width, tab, dimensions
+                            )
+                        await page.click("#tab-orders")
+                        search = page.locator("#orders-search")
+                        await search.fill("no-such-order")
+                        await page.wait_for_selector("#orders-filter-empty:not([hidden])")
+                        await search.fill("")
+                        await page.wait_for_selector(
+                            "#orders-filter-empty[hidden]", state="attached"
+                        )
+                        await page.click('[data-order-filter="issues"]')
+                        assert await page.get_attribute(
+                            '[data-order-filter="issues"]', "aria-pressed"
+                        ) == "true"
+                        await page.click('[data-order-filter="all"]')
+                        assert await page.locator(
+                            '#status-bar-region form[action="/kill-switch"] button'
+                        ).is_visible()
+
             assert console_errors == []
             await browser.close()
     finally:

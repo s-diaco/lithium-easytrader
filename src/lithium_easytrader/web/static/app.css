@@ -12,23 +12,23 @@
 
 @layer theme {
   :root {
-    --bg-canvas-light: #f6f8fb;
-    --bg-canvas-dark: #0f141c;
+    --bg-canvas-light: #f5f7fa;
+    --bg-canvas-dark: #101925;
     --bg-surface-light: #ffffff;
-    --bg-surface-dark: #18202c;
-    --bg-subtle-light: #eef2f7;
-    --bg-subtle-dark: #202a38;
+    --bg-surface-dark: #182433;
+    --bg-subtle-light: #f0f3f7;
+    --bg-subtle-dark: #213144;
 
-    --text-primary-light: #111827;
-    --text-primary-dark: #e5ecf4;
-    --text-muted-light: #4b5563;
-    --text-muted-dark: #9ca9ba;
+    --text-primary-light: #182638;
+    --text-primary-dark: #e8eef6;
+    --text-muted-light: #526174;
+    --text-muted-dark: #a9b8cb;
 
-    --border-light: #cbd5e1;
-    --border-dark: #2e3b4e;
+    --border-light: #dce3eb;
+    --border-dark: #34465c;
 
-    --accent-light: #0b57d0;
-    --accent-dark: #6ea8fe;
+    --accent-light: #2459b8;
+    --accent-dark: #91baff;
     --accent-text-light: #ffffff;
     --accent-text-dark: #091321;
 
@@ -36,6 +36,8 @@
     --danger-dark: #f87171;
     --danger-bg-light: #fef2f2;
     --danger-bg-dark: #3b171b;
+    --danger-text-light: #ffffff;
+    --danger-text-dark: #101925;
 
     --success-light: #15803d;
     --success-dark: #4ade80;
@@ -76,6 +78,7 @@
     --accent-text: var(--accent-text-light);
     --danger: var(--danger-light);
     --danger-bg: var(--danger-bg-light);
+    --danger-text: var(--danger-text-light);
     --success: var(--success-light);
     --success-bg: var(--success-bg-light);
     --warning: var(--warning-light);
@@ -98,6 +101,7 @@
     --accent-text: var(--accent-text-dark);
     --danger: var(--danger-dark);
     --danger-bg: var(--danger-bg-dark);
+    --danger-text: var(--danger-text-dark);
     --success: var(--success-dark);
     --success-bg: var(--success-bg-dark);
     --warning: var(--warning-dark);
@@ -120,6 +124,7 @@
       --accent-text: Canvas;
       --danger: CanvasText;
       --danger-bg: Canvas;
+      --danger-text: Canvas;
       --success: CanvasText;
       --success-bg: Canvas;
       --warning: CanvasText;
@@ -149,6 +154,12 @@
 }
 
 @layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
   html,
   body {
     margin: 0;
@@ -209,9 +220,9 @@
 
 @layer components {
   .container {
-    max-inline-size: 88rem;
+    max-inline-size: 96rem;
     margin-inline: auto;
-    padding-inline: 1rem;
+    padding-inline: clamp(1rem, 3vw, 2.5rem);
   }
 
   .skip-link:focus-within,
@@ -225,7 +236,7 @@
     width: auto;
     height: auto;
     margin: 0;
-    padding: 0.55rem 0.85rem;
+    padding: 0.85rem 1rem;
     border: 1px solid var(--border-color);
     border-radius: 0.45rem;
     background-color: var(--bg-surface);
@@ -237,7 +248,7 @@
   .topbar {
     background-color: var(--bg-surface);
     border-block-end: 1px solid var(--border-color);
-    padding-block: 0.75rem;
+    padding-block: 1rem;
   }
 
   .topbar-inner {
@@ -256,7 +267,9 @@
   }
 
   .brand h1 {
-    font-size: 1.25rem;
+    font-size: 1.125rem;
+    font-weight: 700;
+    letter-spacing: -0.025em;
   }
 
   .app-logo {
@@ -277,7 +290,8 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 0.6rem 0.75rem;
+    gap: 0.5rem 0.75rem;
+    font-size: 0.875rem;
   }
 
   .theme-group {
@@ -411,14 +425,14 @@
   .main-stack {
     display: flex;
     flex-direction: column;
-    gap: 1rem;
-    padding-block: 1rem 2rem;
+    gap: 1.75rem;
+    padding-block: 1.75rem 2.5rem;
   }
 
   .stack {
     display: flex;
     flex-direction: column;
-    gap: 0.875rem;
+    gap: 1.25rem;
   }
 
   .grid-two {
@@ -430,40 +444,45 @@
 
   .status-ribbon {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr));
-    gap: 0.55rem;
-    padding: 0.55rem;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0;
+    padding: 0.25rem;
     background-color: var(--bg-surface);
     border: 1px solid var(--border-color);
-    border-radius: 0.625rem;
+    border-radius: 0.875rem;
   }
 
-  .card,
-  .stat-tile {
+  .card {
     background-color: var(--bg-surface);
     border: 1px solid var(--border-color);
-    border-radius: 0.625rem;
-    padding: 1rem;
+    border-radius: 0.875rem;
+    padding: 1.5rem;
     box-sizing: border-box;
   }
 
   .card h2,
   .tab-panel-inner h2 {
-    font-size: 1.1rem;
-    margin-block-end: 0.75rem;
+    font-size: 1.125rem;
+    font-weight: 600;
+    margin-block-end: 1rem;
   }
 
   .stat-tile {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
-    padding: 0.65rem 0.75rem;
-    border-radius: 0.45rem;
-    background-color: var(--bg-subtle);
+    min-inline-size: 0;
+    gap: 0.5rem;
+    margin: 0.75rem 0;
+    padding: 0.25rem 1rem;
+    overflow-wrap: anywhere;
+  }
+
+  .stat-tile + .stat-tile {
+    border-inline-start: 1px solid var(--border-color);
   }
 
   .stat-tile-danger {
-    border-color: var(--danger);
+    border-radius: 0.5rem;
     background-color: var(--danger-bg);
   }
 
@@ -471,8 +490,7 @@
     font-size: 0.8rem;
     color: var(--text-muted);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
+    text-transform: none;
   }
 
   :root[lang="fa"] .stat-label {
@@ -481,6 +499,7 @@
   }
 
   .stat-value {
+    font-variant-numeric: tabular-nums;
     font-size: 1rem;
     font-weight: 600;
   }
@@ -511,14 +530,15 @@
   .field-row {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
-    gap: 0.75rem;
+    gap: 1.25rem;
   }
 
   .field {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 0.25rem;
+    min-inline-size: 0;
+    gap: 0.4rem;
   }
 
   label {
@@ -543,9 +563,10 @@
     padding: 0.5rem 0.75rem;
     border: 1px solid var(--border-color);
     border-radius: 0.45rem;
-    background-color: var(--bg-canvas);
+    background-color: var(--bg-surface);
     color: var(--text-primary);
     box-sizing: border-box;
+    min-inline-size: 0;
     inline-size: 100%;
   }
 
@@ -557,19 +578,21 @@
 
   .password-row input {
     flex: 1 1 auto;
+    min-inline-size: 0;
   }
 
   .radio-fieldset,
   .checkbox-fieldset {
-    border: 1px solid var(--border-color);
-    border-radius: 0.45rem;
-    padding: 0.65rem 0.85rem;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
   }
 
   legend {
     font-weight: 600;
     font-size: 0.9rem;
-    padding-inline: 0.25rem;
+    padding-inline: 0;
+    margin-block-end: 0.5rem;
   }
 
   .radio-group {
@@ -656,7 +679,7 @@
 
   .btn-danger {
     background-color: var(--danger);
-    color: #ffffff;
+    color: var(--danger-text);
     border-color: transparent;
   }
 
@@ -686,7 +709,7 @@
     padding: 0.15rem 0.5rem;
     border-radius: 999px;
     font-size: 0.75rem;
-    font-weight: 700;
+    font-weight: 500;
     border: 1px solid transparent;
     white-space: nowrap;
   }
@@ -708,7 +731,7 @@
   .status-dry_run_done {
     background-color: var(--success-bg);
     color: var(--success);
-    border-color: var(--success);
+    border-color: transparent;
   }
 
   .badge-warning,
@@ -717,7 +740,7 @@
   .status-cancelled {
     background-color: var(--warning-bg);
     color: var(--warning);
-    border-color: var(--warning);
+    border-color: transparent;
   }
 
   .badge-danger,
@@ -725,14 +748,14 @@
   .status-unknown {
     background-color: var(--danger-bg);
     color: var(--danger);
-    border-color: var(--danger);
+    border-color: transparent;
   }
 
   .status-pending,
   .status-submitting {
     background-color: var(--bg-subtle);
     color: var(--accent);
-    border-color: var(--accent);
+    border-color: transparent;
   }
 
   .banner {
@@ -789,10 +812,28 @@
 
   .table-wrapper th,
   .table-wrapper td {
-    padding: 0.6rem 0.7rem;
+    padding: 0.9rem 0.85rem;
     text-align: start;
     vertical-align: top;
     border-block-end: 1px solid var(--border-color);
+  }
+
+  .table-wrapper th {
+    font-weight: 600;
+  }
+
+  .table-wrapper thead th {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+
+  .table-wrapper tbody tr:last-child > * {
+    border-block-end: 0;
+  }
+
+  .table-wrapper tbody tr:hover > * {
+    background-color: var(--bg-subtle);
   }
 
   .table-wrapper tbody th {
@@ -995,7 +1036,7 @@
     border: 1px solid var(--border-color);
     border-radius: 0.45rem;
     overflow: hidden;
-    background-color: #111827;
+    background-color: #182638;
   }
 
   #easytrader-login-canvas {
@@ -1033,14 +1074,16 @@
     min-block-size: 100dvh;
     display: grid;
     place-items: center;
-    padding: 1rem;
+    padding: 1.5rem 1rem;
   }
 
   .auth-card {
     inline-size: min(100%, 28rem);
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 1.75rem;
+    padding: clamp(1.5rem, 4vw, 2.5rem);
+    border-block-start: 3px solid var(--accent);
   }
 
   .auth-header {
@@ -1065,6 +1108,10 @@
     display: flex;
     flex-direction: column;
     gap: 0;
+    min-inline-size: 0;
+    background-color: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 0.875rem;
   }
 
   .tablist-scroll {
@@ -1075,69 +1122,12 @@
     scroll-behavior: auto;
   }
 
-  @property --fade-start {
-    syntax: "<number>";
-    inherits: false;
-    initial-value: 0;
-  }
-
-  @property --fade-end {
-    syntax: "<number>";
-    inherits: false;
-    initial-value: 0;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-    .tablist-scroll[data-scroll-fade] {
-      --fade-start: 0;
-      --fade-end: 0;
-      mask-image: linear-gradient(
-        to right,
-        transparent,
-        #000 calc(var(--fade-start) * 1.25rem),
-        #000 calc(100% - var(--fade-end) * 1.25rem),
-        transparent
-      );
-      animation: tab-scroll-fade linear both;
-      animation-timeline: scroll(self inline);
-    }
-
-    :dir(rtl) .tablist-scroll[data-scroll-fade] {
-      mask-image: linear-gradient(
-        to left,
-        transparent,
-        #000 calc(var(--fade-start) * 1.25rem),
-        #000 calc(100% - var(--fade-end) * 1.25rem),
-        transparent
-      );
-    }
-
-    @keyframes tab-scroll-fade {
-      0% {
-        --fade-start: 0;
-        --fade-end: 1;
-      }
-      12% {
-        --fade-start: 1;
-        --fade-end: 1;
-      }
-      88% {
-        --fade-start: 1;
-        --fade-end: 1;
-      }
-      100% {
-        --fade-start: 1;
-        --fade-end: 0;
-      }
-    }
-  }
-
   .tablist {
     display: flex;
     flex-wrap: nowrap;
     gap: 0.15rem;
     min-inline-size: max-content;
-    padding-block-end: 0;
+    padding: 0.5rem 1rem 0;
   }
 
   .tablist [role="tab"] {
@@ -1149,7 +1139,7 @@
     border-block-end: 2px solid transparent;
     border-radius: 0.35rem 0.35rem 0 0;
     min-height: 44px;
-    padding: 0.55rem 0.85rem;
+    padding: 0.85rem 1rem;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -1157,34 +1147,10 @@
     white-space: nowrap;
   }
 
-  @supports (anchor-name: --tab) {
-    .tablist [role="tab"][aria-selected="true"] {
-      anchor-name: --active-tab;
-      border-block-end-color: transparent;
-    }
-
-    .tablist::after {
-      content: "";
-      position: absolute;
-      position-anchor: --active-tab;
-      inset-block-end: 0;
-      left: anchor(left);
-      right: anchor(right);
-      block-size: 2px;
-      background-color: var(--accent);
-      pointer-events: none;
-    }
-
-    .tablist {
-      position: relative;
-    }
-  }
-
-  @supports not (anchor-name: --tab) {
-    .tablist [role="tab"][aria-selected="true"] {
-      border-block-end-color: var(--accent);
-      color: var(--text-primary);
-    }
+  .tablist [role="tab"][aria-selected="true"] {
+    border-block-end-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .tab-count {
@@ -1210,7 +1176,17 @@
   }
 
   .tab-panel-inner {
-    padding-block: 1rem;
+    padding: clamp(1rem, 2vw, 1.75rem);
+  }
+
+  .tab-panel-inner > article + article {
+    padding-block-start: 1.75rem;
+    border-block-start: 1px solid var(--border-color);
+  }
+
+  #create-order-form,
+  #import-orders-form {
+    max-inline-size: 52rem;
   }
 
   .panel-toolbar {
@@ -1231,7 +1207,10 @@
   .filter-pills {
     display: inline-flex;
     flex-wrap: wrap;
-    gap: 0.35rem;
+    gap: 0.25rem;
+    padding: 0.25rem;
+    background-color: var(--bg-subtle);
+    border-radius: 0.6rem;
   }
 
   .filter-pill {
@@ -1240,9 +1219,9 @@
     font-weight: 600;
     min-height: 36px;
     padding: 0.3rem 0.7rem;
-    border: 1px solid var(--border-color);
-    border-radius: 999px;
-    background-color: var(--bg-subtle);
+    border: 1px solid transparent;
+    border-radius: 0.4rem;
+    background-color: transparent;
     color: var(--text-muted);
     cursor: pointer;
   }
@@ -1250,7 +1229,7 @@
   .filter-pill[aria-pressed="true"] {
     background-color: var(--bg-surface);
     color: var(--text-primary);
-    border-color: var(--accent);
+    border-color: var(--border-color);
   }
 
   .orders-search {
@@ -1362,6 +1341,77 @@
     flex-direction: column;
     align-items: stretch;
   }
+
+  @media (max-width: 1100px) {
+    .status-ribbon {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .stat-tile + .stat-tile {
+      border-inline-start: 0;
+    }
+
+    .stat-tile:nth-child(even) {
+      border-inline-start: 1px solid var(--border-color);
+    }
+
+    .stat-tile:last-child {
+      grid-column: 1 / -1;
+      border-block-start: 1px solid var(--border-color);
+      padding-block-start: 1rem;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .topbar-inner,
+    .topbar-actions {
+      align-items: flex-start;
+    }
+
+    .topbar-actions {
+      inline-size: 100%;
+    }
+
+    .main-stack {
+      gap: 1.25rem;
+      padding-block-start: 1rem;
+    }
+
+    .status-ribbon {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .stat-tile {
+      margin: 0;
+      padding: 1rem;
+    }
+
+    .stat-tile:nth-child(even) {
+      border-inline-start: 0;
+    }
+
+    .stat-tile + .stat-tile {
+      border-block-start: 1px solid var(--border-color);
+    }
+
+    .panel-toolbar-actions {
+      inline-size: 100%;
+    }
+
+    .orders-search {
+      inline-size: 100%;
+      min-inline-size: 0;
+    }
+
+    .filter-pill {
+      min-height: 40px;
+    }
+
+    .tablist {
+      padding-inline: 0.25rem;
+    }
+  }
+
 }
 
 @layer utilities {
