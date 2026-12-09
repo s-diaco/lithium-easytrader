@@ -97,6 +97,8 @@ class _ActiveSession:
     expiry_task: asyncio.Task[None] | None = None
     runner_task: asyncio.Task[None] | None = None
     last_status_state: str = ""
+    frame_tasks: set[asyncio.Task] = field(default_factory=set)
+    cdp_frame_callback: Callable | None = None
 
     def enqueue_frame(self, jpg_bytes: bytes) -> None:
         if self.frame_queue.full():
@@ -154,11 +156,7 @@ class InteractiveLoginManager:
         try:
             await asyncio.sleep(RESERVATION_TTL_SECONDS)
             async with self._lock:
-                if (
-                    self._active is session
-                    and not session.connected
-                    and not session.done
-                ):
+                if self._active is session and not session.connected and not session.done:
                     session.done = True
                     session.close_reason = "reservation_expired"
                     session.closed_event.set()
@@ -335,7 +333,17 @@ class InteractiveLoginManager:
     async def _stop_cdp(self, session: _ActiveSession) -> None:
         cdp = session.cdp
         session.cdp = None
+        callback, session.cdp_frame_callback = session.cdp_frame_callback, None
+        tasks = list(session.frame_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        session.frame_tasks.clear()
         if cdp is not None:
+            if callback is not None:
+                with suppress(Exception):
+                    cdp.remove_listener("Page.screencastFrame", callback)
             with suppress(Exception):
                 await cdp.send("Page.stopScreencast")
             with suppress(Exception):
@@ -378,8 +386,11 @@ class InteractiveLoginManager:
                     with suppress(Exception):
                         session.enqueue_frame(base64.b64decode(data_b64))
 
-            asyncio.create_task(_ack_and_queue())
+            task = asyncio.create_task(_ack_and_queue())
+            session.frame_tasks.add(task)
+            task.add_done_callback(session.frame_tasks.discard)
 
+        session.cdp_frame_callback = _on_frame
         cdp.on("Page.screencastFrame", _on_frame)
         await cdp.send(
             "Page.startScreencast",
@@ -458,9 +469,7 @@ class InteractiveLoginManager:
                 detail = f"Authenticated via interactive browser login ({cookie_count} cookies)"
             else:
                 health_status = "unknown"
-                detail = (
-                    f"Saved via interactive login ({cookie_count} cookies); click Verify."
-                )
+                detail = f"Saved via interactive login ({cookie_count} cookies); click Verify."
 
             self.ledger.set_session_health(session.user_id, health_status, detail)
             self.ledger.add_audit_log(
@@ -594,9 +603,7 @@ class InteractiveLoginManager:
             with suppress(Exception):
                 await page.keyboard.insert_text(text)
 
-    async def run_websocket_session(
-        self, websocket: WebSocket, session: _ActiveSession
-    ) -> None:
+    async def run_websocket_session(self, websocket: WebSocket, session: _ActiveSession) -> None:
         """Run the live browser stream, input pump, and auto-auth monitor for a WebSocket."""
         session.websocket = websocket
         session.runner_task = asyncio.current_task()
@@ -820,6 +827,8 @@ class InteractiveLoginManager:
             session.done = True
             session.closed_event.set()
             session.websocket = None
+            session.active_page = None
+            await self._stop_cdp(session)
             async with self._lock:
                 if self._active is session:
                     self._active = None

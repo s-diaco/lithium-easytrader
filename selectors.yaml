@@ -85,6 +85,7 @@ submit_button:
 confirm_button: []
 
 # Post-submission outcome indicators [VERIFY_AGAINST_LIVE_SESSION]
+# Prefer contextual CSS selectors. Text-only error hits are ambiguous, not retry permission.
 success_indicators:
   - "[role='alert']:has-text('ثبت شد')"
   - ".toast-success"

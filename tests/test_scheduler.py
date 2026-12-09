@@ -1,19 +1,35 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
-from lithium_easytrader.adapter import PrewarmResult, SessionCheckResult, SubmitOutcome
+from lithium_easytrader.adapter import (
+    AttemptTiming,
+    ClickTiming,
+    PrewarmResult,
+    SessionCheckResult,
+    SubmitOutcome,
+)
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput, Settings
 from lithium_easytrader.ledger import Ledger
 from lithium_easytrader.scheduler import OrderScheduler
-from lithium_easytrader.timeutil import BrokerClockStatus, now_tehran
+from lithium_easytrader.timeutil import BrokerClockStatus, ClockSyncStatus, now_tehran
+
+
+@pytest.fixture(autouse=True)
+def healthy_host_clock(monkeypatch):
+    monkeypatch.setattr(
+        "lithium_easytrader.scheduler.check_clock_sync",
+        lambda _: ClockSyncStatus(True, 0.1, 0.0, "test-clock"),
+    )
 
 
 class FakeBrowser:
@@ -73,6 +89,7 @@ class FakeAdapter:
         return PrewarmResult(
             screenshot_name=f"u{order.user_id}__{order.order_key}_prewarm.png",
             submit_selector="button#submit-btn",
+            outcome_ready=True,
         )
 
     async def execute_prepared_order(
@@ -88,6 +105,7 @@ class FakeAdapter:
         acquire_submit_slot=None,
         should_continue=None,
         on_retry_rejection=None,
+        first_dispatch_guard=None,
     ) -> SubmitOutcome:
         _ = (
             page,
@@ -100,6 +118,10 @@ class FakeAdapter:
         )
         if not effective_dry_run and acquire_submit_slot is not None:
             async with acquire_submit_slot():
+                if first_dispatch_guard is not None and not await first_dispatch_guard():
+                    return SubmitOutcome("FAILED", "dispatch_aborted", None, 0)
+                if should_continue is not None and not await should_continue():
+                    return SubmitOutcome("FAILED", "dispatch_aborted", None, 0)
                 self.click_times[(order.user_id, order.order_key)] = time.perf_counter()
         else:
             self.click_times[(order.user_id, order.order_key)] = time.perf_counter()
@@ -502,9 +524,7 @@ async def test_scheduler_serializes_prewarm_per_user_without_blocking_other_user
     )
 
     adapter = _ConcurrencyTrackingAdapter()
-    scheduler = OrderScheduler(
-        settings, ledger, FakeBrowser(), adapter, RecordingUserNotifier()
-    )
+    scheduler = OrderScheduler(settings, ledger, FakeBrowser(), adapter, RecordingUserNotifier())
     scheduler.start()
     try:
         for _ in range(50):
@@ -522,3 +542,505 @@ async def test_scheduler_serializes_prewarm_per_user_without_blocking_other_user
         assert adapter.max_total >= 2
     finally:
         await scheduler.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_diagnostics", [False, True, "logger"])
+async def test_attempt_diagnostics_persist_after_finalization(
+    tmp_path: Path, monkeypatch, fail_diagnostics: bool | str
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        artifacts_dir=tmp_path / "artifacts",
+        force_dry_run=False,
+        broker_clock_sync_enabled=False,
+    )
+    ledger = Ledger(settings.db_path)
+    user = ledger.create_user("local", hash_password("LocalPass123!"))
+    target = now_tehran() + timedelta(seconds=0.2)
+    ledger.import_orders(
+        user.id,
+        [
+            OrderInput(
+                order_id="timed",
+                symbol="فولاد",
+                side="buy",
+                quantity=1,
+                price=1000,
+                execute_at=target,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=500_000_000,
+    )
+    captured_at = "2026-12-09T08:44:58.123456+03:30"
+    timing = AttemptTiming(1, captured_at, 350, 5000, 5000, outcome="SUBMITTED")
+    timing.phase_ms["outcome_poll"] = 5100
+    timing.click_calls.append(ClickTiming(captured_at, 0.0, None, captured_at, 1.0, "RETURNED"))
+
+    class TimedAdapter(FakeAdapter):
+        async def execute_prepared_order(self, *args, **kwargs):
+            result = await super().execute_prepared_order(*args, **kwargs)
+            return replace(result, attempt_timings=(timing,))
+
+    original_audit = ledger.add_audit_log
+    diagnostic_statuses = []
+
+    def record(event, **kwargs):
+        if event == "order_attempt_timing":
+            # Diagnostics must not run while the order is still SUBMITTING.
+            diagnostic_statuses.append(ledger.get_order(user.id, "timed").status)
+            if fail_diagnostics:
+                raise RuntimeError("diagnostic storage unavailable")
+        return original_audit(event, **kwargs)
+
+    monkeypatch.setattr(ledger, "add_audit_log", record)
+    if fail_diagnostics == "logger":
+
+        def broken_logger(*args, **kwargs):
+            raise RuntimeError("diagnostic logging unavailable")
+
+        monkeypatch.setattr("lithium_easytrader.scheduler.logger.exception", broken_logger)
+    notifier = RecordingUserNotifier()
+    scheduler = OrderScheduler(settings, ledger, FakeBrowser(), TimedAdapter(), notifier)
+    order = ledger.get_order(user.id, "timed")
+    assert order is not None
+    await scheduler._execute_order_lifecycle(order)
+    result = ledger.get_order(user.id, "timed")
+    assert result is not None
+    assert result.status == "SUBMITTED"
+    assert diagnostic_statuses == ["SUBMITTED"]
+    assert result.last_error is None
+    assert any("SUBMITTED" in ev[1] for ev in notifier.events)
+    logs = ledger.list_audit_logs(user_id=user.id)
+    diagnostics = [a for a in logs if a.event == "order_attempt_timing"]
+    if fail_diagnostics:
+        assert diagnostics == []
+    else:
+        assert len(diagnostics) == 1
+        details = json.loads(diagnostics[0].details_json)
+        assert details["started_at"] == captured_at
+        assert details["click_calls"][0]["started_at"] == captured_at
+        assert details["timestamp_kind"] == "playwright_call_not_network_send"
+        assert details["outcome_poll_overrun_ms"] == 100
+        final = next(a for a in logs if a.event == "order_submitted")
+        assert diagnostics[0].id > final.id
+
+
+@pytest.mark.asyncio
+async def test_independent_order_does_not_wait_for_previous_outcome(tmp_path):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        artifacts_dir=tmp_path / "artifacts",
+        force_dry_run=False,
+        broker_clock_sync_enabled=False,
+    )
+    ledger = Ledger(settings.db_path)
+    user = ledger.create_user("local", hash_password("LocalPass123!"))
+    target = now_tehran() + timedelta(seconds=0.15)
+    ledger.import_orders(
+        user.id,
+        [
+            OrderInput(
+                order_id=key,
+                symbol="فولاد",
+                side="buy",
+                quantity=1,
+                price=100,
+                execute_at=target,
+                dry_run=False,
+            )
+            for key in ("first", "second")
+        ],
+        default_max_order_value=500_000_000,
+    )
+    first_sent, second_sent, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class SlowOutcomeAdapter(FakeAdapter):
+        async def execute_prepared_order(self, page, order, **kwargs):
+            if order.order_key == "second":
+                await first_sent.wait()
+            result = await super().execute_prepared_order(page, order, **kwargs)
+            if order.order_key == "first":
+                first_sent.set()
+                await release.wait()
+            else:
+                second_sent.set()
+            return result
+
+    adapter = SlowOutcomeAdapter()
+    scheduler = OrderScheduler(settings, ledger, FakeBrowser(), adapter, RecordingUserNotifier())
+    tasks = [
+        asyncio.create_task(scheduler._execute_order_lifecycle(ledger.get_order(user.id, key)))
+        for key in ("first", "second")
+    ]
+    try:
+        await asyncio.wait_for(second_sent.wait(), 3)
+        assert ledger.get_order(user.id, "first").status == "SUBMITTING"
+        assert (
+            adapter.click_times[(user.id, "second")] - adapter.click_times[(user.id, "first")]
+            >= 0.34
+        )
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+        await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_pacer_retains_spacing_after_click_exception():
+    from lithium_easytrader.scheduler import SymbolOrderPacer
+
+    pacer = SymbolOrderPacer()
+    with pytest.raises(RuntimeError):
+        async with pacer.slot(1, "symbol", min_interval_ms=350):
+            first = time.perf_counter()
+            raise RuntimeError("click may have dispatched")
+    async with pacer.slot(1, "symbol", min_interval_ms=350):
+        assert time.perf_counter() - first >= 0.34
+
+
+def first_submit_fixture(tmp_path, *, dry_run=False):
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        artifacts_dir=tmp_path / "shots",
+        force_dry_run=False,
+        broker_clock_sync_enabled=False,
+    )
+    ledger = Ledger(settings.db_path)
+    user = ledger.create_user("local-first", hash_password("LocalFirst123!"))
+    ledger.import_orders(
+        user.id,
+        [
+            OrderInput(
+                order_id="first",
+                symbol="LOCAL",
+                side="buy",
+                quantity=1,
+                price=100,
+                execute_at=now_tehran() - timedelta(milliseconds=1),
+                dry_run=dry_run,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    adapter = FakeAdapter()
+    scheduler = OrderScheduler(settings, ledger, FakeBrowser(), adapter, RecordingUserNotifier())
+    return scheduler, ledger.get_order(user.id, "first")
+
+
+@pytest.mark.parametrize(
+    "offset,age,expected",
+    [
+        (5000, 0, 0),
+        (-5000, 0, 300),
+        (100, 0, 0),
+        (-100, 0, 100),
+        (-100, 1900, 0),
+        (-100, -120, 0),
+        (None, 0, 0),
+    ],
+)
+def test_effective_target_never_advances(tmp_path, offset, age, expected):
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 300
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(
+            offset,
+            10,
+            "local-http-date",
+            (now_tehran() - timedelta(seconds=age)).isoformat(),
+            None,
+        )
+    )
+    details = {}
+    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    assert target == order.execute_at_dt + timedelta(milliseconds=expected)
+    assert applied == -expected
+    if offset and offset > 0:
+        assert details["advance_suppressed"] is True
+        assert details["requested_ms"] == offset
+
+
+@pytest.mark.parametrize("mode", ["exact", "backward", "oversleep", "stop", "cancel"])
+async def test_precision_wait_wall_boundary(monkeypatch, mode):
+    from types import SimpleNamespace
+
+    import lithium_easytrader.scheduler as module
+
+    scheduler = OrderScheduler.__new__(OrderScheduler)
+    scheduler._stop_event = asyncio.Event()
+    target = now_tehran().replace(microsecond=123456)
+    wall = target - timedelta(microseconds=2500)
+    sleeps = []
+
+    async def sleep(delay):
+        nonlocal wall
+        sleeps.append(delay)
+        if mode == "cancel":
+            raise asyncio.CancelledError
+        wall += timedelta(seconds=delay)
+        if len(sleeps) == 1:
+            if mode == "backward":
+                wall -= timedelta(milliseconds=50)
+            elif mode == "oversleep":
+                wall += timedelta(milliseconds=20)
+            elif mode == "stop":
+                scheduler._stop_event.set()
+
+    monkeypatch.setattr(module, "now_tehran", lambda: wall)
+    monkeypatch.setattr(module, "asyncio", SimpleNamespace(sleep=sleep))
+    if mode == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await scheduler._precision_wait_until(target)
+    else:
+        await scheduler._precision_wait_until(target)
+        assert wall >= target or scheduler._stop_event.is_set()
+        assert sleeps
+        if mode == "backward":
+            assert sum(sleeps) >= 0.0525 - 1e-6
+        if mode == "exact":
+            assert wall == target
+            sleeps.clear()
+            await scheduler._precision_wait_until(target)
+            assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    "health",
+    [
+        ClockSyncStatus(False, 0.1, 0, "test", "unsynchronized"),
+        ClockSyncStatus(None, None, None, "unavailable", None),
+        ClockSyncStatus(True, 999, 0, "test", "error threshold exceeded"),
+        RuntimeError("inspection unavailable"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+async def test_clock_health_live_admission(tmp_path, monkeypatch, health, dry_run):
+    scheduler, order = first_submit_fixture(tmp_path, dry_run=dry_run)
+
+    def inspect(_):
+        if isinstance(health, Exception):
+            raise health
+        return health
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.check_clock_sync", inspect)
+    await scheduler._execute_order_lifecycle(order)
+    result = scheduler.ledger.get_order(order.user_id, order.order_key)
+    assert result.status == ("DRY_RUN_DONE" if dry_run else "FAILED")
+    if dry_run:
+        event = next(
+            a
+            for a in scheduler.ledger.list_audit_logs(user_id=order.user_id)
+            if a.event == "order_execution_summary"
+        )
+        assert json.loads(event.details_json)["clock_health"]["source"] in ("test", "unavailable")
+    else:
+        assert result.last_error.startswith("clock_health_unverified")
+        assert scheduler.adapter.exec_calls == []
+        assert scheduler.browser.leased_paths == []
+
+
+@pytest.mark.parametrize("change", ["kill_switch", "user", "order", "stop", "cancel"])
+async def test_first_gate_rechecks_policy_after_wait(tmp_path, monkeypatch, change):
+    scheduler, order = first_submit_fixture(tmp_path)
+    waits = 0
+
+    async def wait(_):
+        nonlocal waits
+        waits += 1
+        if waits != 2:
+            return
+        assert scheduler.ledger.get_order(order.user_id, order.order_key).status == "SUBMITTING"
+        if change == "kill_switch":
+            scheduler.ledger.set_kill_switch(order.user_id, True)
+        elif change == "user":
+            scheduler.ledger.set_user_enabled(order.user_id, False)
+        elif change == "order":
+            # UI toggles intentionally lock SUBMITTING; simulate an administrative
+            # flag change to exercise the final dispatch check independently.
+            with scheduler.ledger._connect() as conn:
+                conn.execute("UPDATE orders SET enabled = 0 WHERE id = ?", (order.id,))
+        elif change == "stop":
+            scheduler._stop_event.set()
+        else:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(scheduler, "_precision_wait_until", wait)
+    if change == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await scheduler._execute_order_lifecycle(order)
+    else:
+        await scheduler._execute_order_lifecycle(order)
+    assert waits == 2
+    assert scheduler.adapter.exec_calls == []
+    assert scheduler.adapter.click_times == {}
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("quantity", 2),
+        ("price", 200),
+        ("symbol", "OTHER"),
+        ("side", "sell"),
+        ("dry_run", True),
+        ("execute_at", "2026-12-09T12:00:00+03:30"),
+    ],
+)
+async def test_changed_claimed_ticket_is_not_submitted(tmp_path, monkeypatch, field, value):
+    scheduler, order = first_submit_fixture(tmp_path)
+    original = scheduler.ledger.try_claim_at_trigger
+
+    def claim(uid, key):
+        claimed, latest, code = original(uid, key)
+        return claimed, replace(latest, **{field: value}), code
+
+    monkeypatch.setattr(scheduler.ledger, "try_claim_at_trigger", claim)
+    await scheduler._execute_order_lifecycle(order)
+    result = scheduler.ledger.get_order(order.user_id, order.order_key)
+    assert result.status == "FAILED"
+    assert result.last_error.startswith("prewarmed_order_changed")
+    assert scheduler.adapter.exec_calls == []
+
+
+async def test_no_click_without_claim_or_preparation(tmp_path, monkeypatch):
+    scheduler, order = first_submit_fixture(tmp_path)
+    monkeypatch.setattr(
+        scheduler.ledger, "try_claim_at_trigger", lambda *_: (False, None, "not_claimable")
+    )
+    await scheduler._execute_order_lifecycle(order)
+    assert scheduler.adapter.exec_calls == []
+
+    async def incomplete(*_):
+        return PrewarmResult(None, "#submit", outcome_ready=False)
+
+    # Reset locally to test incomplete preparation independently of claim failure.
+    monkeypatch.setattr(scheduler.adapter, "prewarm_order", incomplete)
+    scheduler.ledger.finalize_execution(order.user_id, order.order_key, status="FAILED")
+    scheduler.ledger.reset_failed_or_cancelled(order.user_id, order.order_key)
+    await scheduler._execute_order_lifecycle(
+        scheduler.ledger.get_order(order.user_id, order.order_key)
+    )
+    result = scheduler.ledger.get_order(order.user_id, order.order_key)
+    assert result.status == "FAILED"
+    assert result.last_error.startswith("submit_preparation_incomplete")
+    assert scheduler.adapter.exec_calls == []
+
+
+async def test_first_submit_claim_and_audit_boundaries(tmp_path, monkeypatch):
+    scheduler, order = first_submit_fixture(tmp_path)
+    target = now_tehran() + timedelta(milliseconds=20)
+    # Seed a fractional future time in a real ledger, not just the OrderRecord.
+    with scheduler.ledger._connect() as conn:
+        conn.execute(
+            "UPDATE orders SET execute_at = ?, execute_at_ms = ? WHERE id = ?",
+            (target.isoformat(), int(target.timestamp() * 1000), order.id),
+        )
+    order = scheduler.ledger.get_order(order.user_id, order.order_key)
+    original = scheduler.ledger.try_claim_at_trigger
+
+    def claim(*args):
+        assert now_tehran() >= target
+        return original(*args)
+
+    monkeypatch.setattr(scheduler.ledger, "try_claim_at_trigger", claim)
+    await scheduler._execute_order_lifecycle(order)
+    event = next(
+        a
+        for a in scheduler.ledger.list_audit_logs(user_id=order.user_id)
+        if a.event == "order_execution_summary"
+    )
+    details = json.loads(event.details_json)
+    assert details["scheduled_not_before_at"] == target.isoformat()
+    assert details["claim_started_at"] >= target.isoformat()
+    assert details["claim_completed_at"] >= details["claim_started_at"]
+    assert details["final_gate_completed_at"] >= details["claim_completed_at"]
+    assert details["claim_duration_ms"] >= 0
+
+
+async def test_first_gate_rewaits_if_clock_steps_back_after_claim(tmp_path, monkeypatch):
+    import lithium_easytrader.scheduler as module
+
+    scheduler, order = first_submit_fixture(tmp_path)
+    target = order.execute_at_dt
+    wall = target
+    waits = 0
+    sleeps = []
+    real_sleep = asyncio.sleep
+    original_wait = scheduler._precision_wait_until
+
+    async def sleep(delay):
+        nonlocal wall
+        sleeps.append(delay)
+        wall += timedelta(seconds=delay)
+        await real_sleep(0)
+
+    async def wait(deadline):
+        nonlocal wall, waits
+        waits += 1
+        if waits == 2:
+            assert scheduler.ledger.get_order(order.user_id, order.order_key).status == "SUBMITTING"
+            wall = target - timedelta(milliseconds=50)
+        await original_wait(deadline)
+
+    monkeypatch.setattr(module, "now_tehran", lambda: wall)
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(scheduler, "_precision_wait_until", wait)
+    await scheduler._execute_order_lifecycle(order)
+    assert waits == 2
+    assert sum(sleeps) >= 0.05 - 1e-6
+    assert wall >= target
+    assert len(scheduler.adapter.exec_calls) == 1
+    event = next(
+        a
+        for a in scheduler.ledger.list_audit_logs(user_id=order.user_id)
+        if a.event == "order_execution_summary"
+    )
+    details = json.loads(event.details_json)
+    assert details["claim_started_at"] == target.isoformat()
+    assert details["final_gate_completed_at"] >= target.isoformat()
+
+
+async def test_retry_settings_reconciled_from_claim(tmp_path, monkeypatch):
+    scheduler, order = first_submit_fixture(tmp_path)
+    original = scheduler.ledger.try_claim_at_trigger
+    original_execute = scheduler.adapter.execute_prepared_order
+    received = {}
+
+    def claim(*args):
+        claimed, latest, code = original(*args)
+        return (
+            claimed,
+            replace(latest, retry_max_attempts=2, retry_window_ms=2000, retry_interval_ms=500),
+            code,
+        )
+
+    async def execute(*args, **kwargs):
+        received.update(kwargs)
+        return await original_execute(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler.ledger, "try_claim_at_trigger", claim)
+    monkeypatch.setattr(scheduler.adapter, "execute_prepared_order", execute)
+    await scheduler._execute_order_lifecycle(order)
+    assert received["retry_max_attempts"] == 2
+    assert received["retry_window_ms"] == 2000
+    assert received["retry_interval_ms"] == 500
+
+
+async def test_global_dry_run_cannot_turn_live_after_preparation(tmp_path, monkeypatch):
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.force_dry_run = True
+    original = scheduler.adapter.prewarm_order
+
+    async def prewarm(*args):
+        prepared = await original(*args)
+        scheduler.settings.force_dry_run = False
+        return prepared
+
+    monkeypatch.setattr(scheduler.adapter, "prewarm_order", prewarm)
+    await scheduler._execute_order_lifecycle(order)
+    result = scheduler.ledger.get_order(order.user_id, order.order_key)
+    assert result.status == "DRY_RUN_DONE"
+    assert scheduler.adapter.exec_calls == [(order.user_id, order.order_key, True)]

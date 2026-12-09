@@ -121,9 +121,20 @@ class BrowserManager:
         return target.exists() and target.stat().st_size > 2
 
     def _total_leases_locked(self) -> int:
-        return sum(slot.leases for slot in self._contexts.values()) + len(
-            self._ephemeral_contexts
-        )
+        return sum(slot.leases for slot in self._contexts.values()) + len(self._ephemeral_contexts)
+
+    def _log_resources(self, reason: str) -> None:
+        with suppress(Exception):
+            logger.info(
+                "browser_resources reason=%s headless=%s running=%s contexts=%s pages=%s leases=%s",
+                reason,
+                self.headless,
+                self.is_running,
+                len(self._contexts) + len(self._ephemeral_contexts),
+                sum(len(slot.context.pages) for slot in self._contexts.values())
+                + sum(len(ctx.pages) for ctx in self._ephemeral_contexts),
+                self._total_leases_locked(),
+            )
 
     def _build_context_kwargs(
         self,
@@ -163,7 +174,11 @@ class BrowserManager:
             launch_kwargs["executable_path"] = self.executable_path
         if self.proxy:
             launch_kwargs["proxy"] = dict(self.proxy)
-        self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+        try:
+            self._browser = await self._playwright.chromium.launch(**launch_kwargs)
+        except BaseException:
+            await self._close_locked()
+            raise
         return self._browser
 
     async def _get_context_locked(self, state_path: Path) -> _ContextSlot:
@@ -173,9 +188,7 @@ class BrowserManager:
             return existing
 
         storage_arg = (
-            str(state_path)
-            if state_path.exists() and state_path.stat().st_size > 2
-            else None
+            str(state_path) if state_path.exists() and state_path.stat().st_size > 2 else None
         )
         ctx = await browser.new_context(**self._build_context_kwargs(storage_state=storage_arg))
         slot = _ContextSlot(context=ctx)
@@ -189,9 +202,9 @@ class BrowserManager:
                 await slot.context.close()
 
     async def _close_locked(self) -> None:
-        if self._idle_task is not None and not self._idle_task.done():
-            self._idle_task.cancel()
-            self._idle_task = None
+        idle_task, self._idle_task = self._idle_task, None
+        if idle_task is not None and idle_task is not asyncio.current_task():
+            idle_task.cancel()
 
         had_resources = bool(
             self._contexts
@@ -293,9 +306,18 @@ class BrowserManager:
         """Acquire a dedicated Page inside the user's isolated BrowserContext."""
         state_path = self._resolve_state_path(storage_state_path)
         async with self._lock:
-            slot = await self._get_context_locked(state_path)
-            slot.leases += 1
-            page = await slot.context.new_page()
+            slot = None
+            try:
+                slot = await self._get_context_locked(state_path)
+                page = await slot.context.new_page()
+                slot.leases += 1
+                self._log_resources("page_acquired")
+            except BaseException:
+                if slot is not None and slot.leases == 0:
+                    await self._close_context_locked(state_path)
+                if self._total_leases_locked() == 0:
+                    await self._close_locked()
+                raise
 
         try:
             yield page
@@ -309,6 +331,7 @@ class BrowserManager:
                     if cur_slot.leases == 0 and (close_immediately or cur_slot.stale):
                         await self._close_context_locked(state_path)
 
+                self._log_resources("page_released")
                 if self._total_leases_locked() == 0:
                     if close_immediately:
                         await self._close_locked()
@@ -326,10 +349,21 @@ class BrowserManager:
     ) -> AsyncIterator[tuple[BrowserContext, Page]]:
         """Acquire a clean isolated BrowserContext and Page (no pre-loaded storage_state)."""
         async with self._lock:
-            browser = await self._ensure_browser_locked()
-            ctx = await browser.new_context(**self._build_context_kwargs(viewport=viewport))
-            self._ephemeral_contexts.add(ctx)
-            page = await ctx.new_page()
+            ctx = None
+            try:
+                browser = await self._ensure_browser_locked()
+                ctx = await browser.new_context(**self._build_context_kwargs(viewport=viewport))
+                self._ephemeral_contexts.add(ctx)
+                page = await ctx.new_page()
+                self._log_resources("ephemeral_acquired")
+            except BaseException:
+                if ctx is not None:
+                    self._ephemeral_contexts.discard(ctx)
+                    with suppress(Exception):
+                        await ctx.close()
+                if self._total_leases_locked() == 0:
+                    await self._close_locked()
+                raise
 
         try:
             yield ctx, page
@@ -340,6 +374,7 @@ class BrowserManager:
                 await ctx.close()
             async with self._lock:
                 self._ephemeral_contexts.discard(ctx)
+                self._log_resources("page_released")
                 if self._total_leases_locked() == 0:
                     if close_immediately:
                         await self._close_locked()

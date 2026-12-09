@@ -13,11 +13,11 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
-  - `T`: Monotonic-clock precision wait and pre-bound submit click, logging millisecond drift and capturing result screenshot.
+  - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) only on explicit `error_indicators` matches—never after `UNKNOWN`.
-  - Probes `d.easytrader.ir` HTTP `Date` headers (fast and second-edge modes) with optional clamped clock-offset compensation (`COMPENSATE_BROKER_CLOCK_OFFSET`).
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes); optional clamped compensation may delay dispatch but never advance it before `execute_at`.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -145,3 +145,104 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
    ```
 3. **Per-user EasyTrader session:** Each user signs into their own Dashboard account and clicks **Log in to EasyTrader** (no local Python or CLI install needed). If the VPS IP cannot reach `login.emofid.com` directly, configure `PLAYWRIGHT_PROXY_SERVER` in `.env` or fall back to uploading a locally captured `storage_state.json` via **Advanced**.
 4. **Alerts & passwords:** Each user can set or clear their own **Personal Telegram Chat ID** and update their password from **Account & Telegram Alerts** (`TELEGRAM_BOT_TOKEN` must still be set in `.env` for Telegram delivery).
+
+## Submission timing and outcome evidence
+
+### First scheduled submission: not before `execute_at`
+
+The first live click is gated by the timezone-aware **host clock**: `execute_at`
+is a not-before time, not a broker-arrival promise. Preparation binds the normal
+Playwright locator and prepares outcome evidence before waiting. The scheduler
+waits cooperatively without busy-spinning, rechecks wall time after each monotonic
+sleep (including after a backward clock step), and keeps the durable atomic claim
+at or after the deadline. After any same-symbol pacing, a final time/policy gate
+checks stop, kill switch, user/order enablement, and the prepared ticket again.
+Changed ticket fields at claiming fail closed instead of submitting stale inputs.
+Retries use the authoritative retry settings returned by the claim.
+
+Live schedules require a verified synchronized host clock with no warning from
+`check_clock_sync(MAX_CLOCK_DRIFT_MS)`. Inspection runs during prewarm, not at the
+trigger, and does not change the clock or NTP configuration. Unsynchronized,
+unavailable, or warning states fail with `clock_health_unverified`; dry runs still
+proceed and record clock health. This is an admission check at prewarm, not
+continuous monitoring or proof that the broker's clock agrees with the host.
+Reported clock errors are estimates, not guaranteed error bounds.
+
+HTTP `Date` is a web-server clock observation, **not an exchange admission clock**.
+With `COMPENSATE_BROKER_CLOCK_OFFSET=true`, offsets are still freshness-checked and
+clamped, but compensation that would advance dispatch is suppressed. Compensation
+that delays dispatch is retained. Neither average Playwright click latency nor
+network RTT is subtracted from `execute_at`: doing that could submit early.
+Playwright actionability, durable safety checks, OS scheduling, browser processing,
+and network transit still cause positive lateness. Exact broker receipt, acceptance,
+and queue position cannot be guaranteed by this implementation.
+
+`order_execution_summary` records `scheduled_not_before_at`, `effective_target_at`,
+clock health/source/observation time, requested/clamped/applied compensation and
+advance suppression, `claim_started_at`, `claim_completed_at`, `claim_duration_ms`,
+`final_gate_completed_at`, and `click_started_at`. `click_start_drift_ms` is relative
+to the original entered time, not a compensated deadline. `first_browser_event_ms`,
+when observed, is page-relative `performance.now()`, **not host time**. These
+non-authoritative diagnostics are persisted after finalization; their failure
+cannot change the finalized execution result.
+
+### Retry spacing and result detection
+
+`retry_interval_ms=350` is a **minimum spacing**, not a promise of one accepted
+order every 350 ms. Browser actionability, same-symbol contention, confirmation,
+and broker response time can delay a click. Independently scheduled orders run
+concurrently on separate pages; waiting for one result does not hold another
+order's response path. Same-user/symbol pacing still applies.
+
+Retries of one intended order require fresh rejection evidence and remaining
+attempt/time budget. The retry window is rechecked after pacing, immediately
+before dispatch. There are no catch-up bursts. A raised submit click is ambiguous:
+it may have dispatched, so it is not followed by a fallback click. `UNKNOWN` is
+never automatically retried. This application has no verified broker-side
+idempotency contract, and overlapping retries could create duplicate orders.
+
+The adapter arms a bounded DOM mutation journal during prewarm. The actual submit
+click starts a new evidence generation. Fresh notifications—including reused
+nodes and short-lived contextual CSS notifications—can be retained while the
+click/confirmation call is still running. Unchanged pre-existing messages are
+ignored. Native Playwright text selectors remain supported as a bounded fallback;
+a contextual `CSS:has-text('literal')` subset is also observed in-browser.
+Generic text-only error matches, conflicting evidence, and journal overflow stay
+`UNKNOWN`. Navigation/closed pages and missing signals are not proof of rejection.
+A message with no observable DOM change can still be missed. Selectors must still
+be verified against the actual broker UI; this is not broker response/history
+reconciliation. `SUBMITTED` means observed submission acceptance, **not a fill**.
+
+Inspect structured `order_attempt_timing` and `order_execution_summary` audit
+events through the existing audit log. They distinguish scheduler claim drift
+from first click-call drift and include phase durations, click-call gaps,
+retry-window remaining, matched selector, evidence source, and reason code.
+Examples include `fresh_indicator`, `no_fresh_signal`, `weak_error_indicator`,
+`conflicting_or_overflowed_evidence`, `observer_unavailable`,
+`click_call_exception`, `retry_aborted`, and `retry_window_expired`.
+
+Python wall-clock timestamps label application calls; monotonic offsets measure
+elapsed durations. Browser `performance.now()` values label DOM events in a
+separate clock domain. **None is a broker receipt or network-send timestamp.**
+Diagnostic audit records are persisted after order finalization, so their
+`observed_at`/captured timestamps—not the later audit creation time—describe the
+event. Buffered diagnostics may be lost on a process crash; durable ledger claims
+and UNKNOWN recovery remain the execution safeguards. Arbitrary broker message
+text and raw broker requests/responses are not included in timing logs.
+
+### Browser resources
+
+The server defaults to `PLAYWRIGHT_HEADLESS=true`: one shared on-demand Chromium
+browser instance, isolated per-user contexts, and one page per active order.
+Chromium can have multiple child processes even with one browser instance.
+Dashboard login is a CDP stream from the same headless browser, not another GUI
+browser. Only the optional local `login` CLI helper explicitly opens a headful
+browser. Do not launch that helper as a persistent production service.
+
+Order pages stay resident through prewarm and result detection for timing
+reliability, then close. Immediate cleanup never closes another active lease;
+otherwise `BROWSER_IDLE_CLOSE_SECONDS` bounds idle retention. Acquisition failures,
+cancellation, and idle shutdown release owned resources. `browser_resources` logs
+report context/page/lease counts at lifecycle boundaries. Container memory limits
+and idle defaults are unchanged; actual production RAM savings must be measured
+rather than inferred from local tests.
