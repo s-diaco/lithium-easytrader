@@ -1,3 +1,4 @@
+{% from "partials/icons.html" import icon %}
 {% if flash %}
 <div class="banner banner-{{ flash[0] }}" role="alert">
   {{ flash[1] }}
@@ -6,7 +7,10 @@
 
 <section class="status-ribbon" aria-label="{{ t.status_section_label }}">
   <article class="stat-tile">
-    <div class="stat-label">{{ t.status_clock_label }}</div>
+    <div class="stat-head">
+      <span class="stat-icon stat-icon-accent">{{ icon("clock", 15) }}</span>
+      <span class="stat-label">{{ t.status_clock_label }}</span>
+    </div>
     <div class="stat-value mono">
       <span
         id="live-tehran-clock"
@@ -18,43 +22,58 @@
   </article>
 
   <article class="stat-tile">
-    <div class="stat-label">{{ t.status_ntp_label }}</div>
-    {% if clock.synchronized is true and not clock.warning %}
-      <div class="stat-value"><span class="badge badge-success">{{ t.status_ntp_sync }}</span></div>
-    {% elif clock.warning %}
-      <div class="stat-value"><span class="badge badge-warning">{{ t.status_ntp_warn }}</span></div>
-    {% else %}
-      <div class="stat-value"><span class="badge badge-neutral">{{ t.status_ntp_unverified }}</span></div>
-    {% endif %}
-    <div class="stat-sub muted">
-      {% if clock_warning_display %}{{ clock_warning_display }}{% else %}{{ t.status_ntp_source.format(source=clock_source_display) }}{% endif %}
+    <div class="stat-head">
+      <span class="stat-icon stat-icon-info">{{ icon("activity", 15) }}</span>
+      <span class="stat-label">{{ t.status_ntp_label }}</span>
+      <form
+        action="/diagnostics/broker-clock"
+        method="POST"
+        hx-post="/diagnostics/broker-clock"
+        hx-target="#status-bar-region"
+        hx-swap="innerHTML"
+        class="stat-head-action"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button
+          type="submit"
+          class="btn btn-icon btn-xs btn-ghost"
+          aria-label="{{ t.probe_short_btn }}"
+          data-tooltip="{{ t.probe_short_btn }}"
+        >
+          {{ icon("radar", 14) }}
+        </button>
+      </form>
+    </div>
+    <div class="stat-value stat-badges">
+      {% if clock.synchronized is true and not clock.warning %}
+        <span class="badge badge-success">{{ t.status_ntp_sync }}</span>
+      {% elif clock.warning %}
+        <span class="badge badge-warning">{{ t.status_ntp_warn }}</span>
+      {% else %}
+        <span class="badge badge-neutral">{{ t.status_ntp_unverified }}</span>
+      {% endif %}
+      <span class="badge {% if settings.compensate_broker_clock_offset %}badge-info{% else %}badge-neutral{% endif %}">
+        {{ t.broker_clock_comp_on if settings.compensate_broker_clock_offset else t.broker_clock_comp_off }}
+      </span>
     </div>
     <div class="stat-sub muted">
       {{ t.broker_clock_label }}
       {% if broker_clock.offset_ms is not none %}
         <span class="ltr-isolate mono">{{ "%+.1f"|format(broker_clock.offset_ms) }}ms</span>
-        <span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
+        (<span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
       {% else %}
         {{ t.broker_clock_unset }}
       {% endif %}
-      · <span class="badge {% if settings.compensate_broker_clock_offset %}badge-info{% else %}badge-neutral{% endif %}">{{ t.broker_clock_comp_on if settings.compensate_broker_clock_offset else t.broker_clock_comp_off }}</span>
+      {% if clock_warning_display %} · {{ clock_warning_display }}{% endif %}
     </div>
-    <form
-      action="/diagnostics/broker-clock"
-      method="POST"
-      hx-post="/diagnostics/broker-clock"
-      hx-target="#status-bar-region"
-      hx-swap="innerHTML"
-      class="stat-actions"
-    >
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button type="submit" class="btn btn-sm btn-secondary">{{ t.probe_short_btn }}</button>
-    </form>
   </article>
 
   <article class="stat-tile">
-    <div class="stat-label">{{ t.status_session_label }}</div>
-    <div class="stat-value">
+    <div class="stat-head">
+      <span class="stat-icon {% if session_health.status == 'valid' %}stat-icon-success{% elif session_health.status == 'expired' %}stat-icon-danger{% else %}stat-icon-warning{% endif %}">{{ icon("globe", 15) }}</span>
+      <span class="stat-label">{{ t.status_session_label }}</span>
+    </div>
+    <div class="stat-value stat-badges">
       {% if session_health.status == "valid" %}
         <span class="badge badge-success">{{ session_health.status_display }}</span>
       {% elif session_health.status == "expired" %}
@@ -74,13 +93,17 @@
   </article>
 
   <article class="stat-tile">
-    <div class="stat-label">{{ t.status_next_order_label }}</div>
+    <div class="stat-head">
+      <span class="stat-icon stat-icon-accent">{{ icon("timer", 15) }}</span>
+      <span class="stat-label">{{ t.status_next_order_label }}</span>
+    </div>
     {% if next_order %}
       <div class="stat-value mono">
-        <span class="ltr-isolate">{{ next_order.order_key }}</span> ({{ next_order.symbol }})
+        <span class="ltr-isolate">{{ next_order.order_key }}</span>
+        <span class="stat-symbol">{{ next_order.symbol }}</span>
       </div>
       <div
-        class="stat-sub"
+        class="stat-sub stat-countdown"
         id="next-order-countdown"
         data-target-epoch-ms="{{ next_order_ms }}"
         data-active-text="{{ t.countdown_active }}"
@@ -93,39 +116,50 @@
     {% endif %}
   </article>
 
-  <article class="stat-tile {% if kill_switch %}stat-tile-danger{% endif %}">
-    <div class="stat-label">{{ t.status_kill_switch_label }}</div>
-    <div class="stat-value">
+  <article class="stat-tile stat-tile-kill {% if kill_switch %}stat-tile-danger{% endif %}">
+    <div class="stat-head">
+      <span class="stat-icon {% if kill_switch %}stat-icon-danger{% else %}stat-icon-success{% endif %}">
+        {{ icon("shield-alert" if kill_switch else "shield-check", 15) }}
+      </span>
+      <span class="stat-label">{{ t.status_kill_switch_label }}</span>
+    </div>
+    <div class="stat-kill-row">
       {% if kill_switch %}
         <span class="badge badge-danger">{{ t.status_kill_active }}</span>
       {% else %}
         <span class="badge badge-success">{{ t.status_kill_disarmed }}</span>
       {% endif %}
+      <form
+        action="/kill-switch"
+        method="POST"
+        hx-post="/kill-switch"
+        hx-target="#status-bar-region"
+        hx-swap="innerHTML"
+      >
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% if kill_switch %}
+          <input type="hidden" name="action" value="release">
+          <button
+            type="submit"
+            class="btn btn-sm btn-secondary"
+            data-confirm="{{ t.status_kill_release_confirm }}"
+            data-tooltip="{{ t.status_kill_release_btn }}"
+          >
+            {{ icon("play", 14) }}
+            <span>{{ t.status_kill_release_btn }}</span>
+          </button>
+        {% else %}
+          <input type="hidden" name="action" value="activate">
+          <button
+            type="submit"
+            class="btn btn-sm btn-danger"
+            data-tooltip="{{ t.status_kill_activate_btn }}"
+          >
+            {{ icon("pause", 14) }}
+            <span>{{ t.status_kill_activate_btn }}</span>
+          </button>
+        {% endif %}
+      </form>
     </div>
-    <form
-      action="/kill-switch"
-      method="POST"
-      hx-post="/kill-switch"
-      hx-target="#status-bar-region"
-      hx-swap="innerHTML"
-      class="stat-actions"
-    >
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      {% if kill_switch %}
-        <input type="hidden" name="action" value="release">
-        <button
-          type="submit"
-          class="btn btn-secondary"
-          data-confirm="{{ t.status_kill_release_confirm }}"
-        >
-          {{ t.status_kill_release_btn }}
-        </button>
-      {% else %}
-        <input type="hidden" name="action" value="activate">
-        <button type="submit" class="btn btn-danger">
-          {{ t.status_kill_activate_btn }}
-        </button>
-      {% endif %}
-    </form>
   </article>
 </section>

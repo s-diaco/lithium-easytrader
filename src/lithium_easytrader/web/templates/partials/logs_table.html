@@ -1,5 +1,9 @@
+{% from "partials/icons.html" import icon %}
 {% if not logs %}
-<p class="muted">{{ t.logs_empty }}</p>
+<div class="empty-state">
+  <span class="empty-state-icon">{{ icon("scroll-text", 26) }}</span>
+  <p class="muted">{{ t.logs_empty }}</p>
+</div>
 {% else %}
 <div tabindex="0" role="region" aria-label="{{ t.logs_region_label }}" class="table-wrapper logs-wrapper">
   <table class="logs-table">
