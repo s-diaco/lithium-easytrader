@@ -4,15 +4,12 @@
 </div>
 {% endif %}
 
-<div class="section-header" data-orders-count="{{ orders | length }}">
-  <h2 id="orders-table-caption">{{ t.orders_heading }}</h2>
-  <span class="muted">{{ t.orders_total.format(count=orders | length) }}</span>
-</div>
+<span data-orders-count="{{ orders | length }}" hidden></span>
 
 {% if not orders %}
 <p class="muted">{{ t.orders_empty_1 }} <code>orders.yaml</code> {{ t.orders_empty_2 }}</p>
 {% else %}
-<div tabindex="0" role="region" aria-labelledby="orders-table-caption" class="table-wrapper">
+<div tabindex="0" role="region" aria-labelledby="orders-heading" class="table-wrapper">
   <table class="orders-table">
     <caption class="visually-hidden">{{ t.orders_table_caption }}</caption>
     <thead>

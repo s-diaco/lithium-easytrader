@@ -15,31 +15,28 @@
       {% endif %}
     </div>
     <nav aria-label="{{ t.nav_account_label }}" class="topbar-actions">
-      <div class="theme-group" role="group" aria-label="{{ t.theme_group_label }}">
-        <button
-          type="button"
-          class="theme-btn"
-          data-theme-choice="light"
-          aria-pressed="{{ 'true' if (theme | default('light')) == 'light' else 'false' }}"
-        >
-          <svg class="theme-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-            <circle cx="12" cy="12" r="4" fill="currentColor"></circle>
-            <path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"></path>
-          </svg>
-          {{ t.theme_light }}
-        </button>
-        <button
-          type="button"
-          class="theme-btn"
-          data-theme-choice="dark"
-          aria-pressed="{{ 'true' if (theme | default('light')) == 'dark' else 'false' }}"
-        >
-          <svg class="theme-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
-            <path d="M19.5 13.5A7.5 7.5 0 1 1 10.5 4.5 6 6 0 0 0 19.5 13.5z" fill="currentColor"></path>
-          </svg>
-          {{ t.theme_dark }}
-        </button>
-      </div>
+      {% set current_theme = theme | default('light') %}
+      {% set theme_target = 'light' if current_theme == 'dark' else 'dark' %}
+      <button
+        type="button"
+        class="theme-btn theme-toggle"
+        data-theme-toggle
+        data-theme-target="{{ theme_target }}"
+        data-label-light="{{ t.theme_toggle_to_light }}"
+        data-label-dark="{{ t.theme_toggle_to_dark }}"
+        aria-pressed="{{ 'true' if current_theme == 'dark' else 'false' }}"
+        aria-label="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
+        title="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
+      >
+        <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"{% if theme_target != 'light' %} hidden{% endif %}>
+          <circle cx="12" cy="12" r="4" fill="currentColor"></circle>
+          <path d="M12 2v2.5M12 19.5V22M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2 12h2.5M19.5 12H22M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"></path>
+        </svg>
+        <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"{% if theme_target != 'dark' %} hidden{% endif %}>
+          <path d="M19.5 13.5A7.5 7.5 0 1 1 10.5 4.5 6 6 0 0 0 19.5 13.5z" fill="currentColor"></path>
+        </svg>
+        <span data-theme-toggle-label>{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}</span>
+      </button>
       {% include "partials/language_select.html" %}
       <span class="muted">
         {{ t.signed_in_as }} <strong dir="ltr">{{ user.username }}</strong>
@@ -145,26 +142,36 @@
         aria-labelledby="tab-orders"
         data-tab="orders"
       >
-        <div class="tab-panel-inner stack">
-          <div class="panel-toolbar">
+        <div class="tab-panel-inner stack orders-panel">
+          <header class="orders-heading-row">
+            <div class="orders-heading">
+              <h2 id="orders-heading">{{ t.orders_heading }}</h2>
+              <span
+                id="orders-visible-count"
+                class="muted"
+                data-orders-total-template="{{ t.orders_total }}"
+              >{{ t.orders_total.format(count=orders | length) }}</span>
+            </div>
+            <div class="orders-heading-actions">
+              <a href="/orders/export" class="btn btn-secondary">{{ t.export_yaml }}</a>
+              <button type="button" class="btn btn-primary" data-switch-tab="sending">{{ t.btn_sending_orders }}</button>
+            </div>
+          </header>
+          <div class="orders-toolbar">
+            <label class="visually-hidden" for="orders-search">{{ t.search_orders_placeholder }}</label>
+            <input
+              type="search"
+              id="orders-search"
+              class="orders-search"
+              dir="auto"
+              placeholder="{{ t.search_orders_placeholder }}"
+              autocomplete="off"
+            >
             <div class="filter-pills" role="group" aria-label="{{ t.tab_orders }}" data-order-filter-group>
               <button type="button" class="filter-pill" data-order-filter="all" aria-pressed="true">{{ t.filter_all }}</button>
               <button type="button" class="filter-pill" data-order-filter="queued" aria-pressed="false">{{ t.filter_queued }}</button>
               <button type="button" class="filter-pill" data-order-filter="done" aria-pressed="false">{{ t.filter_done }}</button>
               <button type="button" class="filter-pill" data-order-filter="issues" aria-pressed="false">{{ t.filter_issues }}</button>
-            </div>
-            <div class="panel-toolbar-actions">
-              <label class="visually-hidden" for="orders-search">{{ t.search_orders_placeholder }}</label>
-              <input
-                type="search"
-                id="orders-search"
-                class="orders-search"
-                dir="auto"
-                placeholder="{{ t.search_orders_placeholder }}"
-                autocomplete="off"
-              >
-              <a href="/orders/export" class="btn btn-secondary">{{ t.export_yaml }}</a>
-              <button type="button" class="btn btn-primary" data-switch-tab="sending">{{ t.btn_sending_orders }}</button>
             </div>
           </div>
           <p id="orders-filter-empty" class="muted" hidden>{{ t.filter_no_matches }}</p>

@@ -323,9 +323,9 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         assert 'id="main-content"' in html
         assert 'class="skip-link visually-hidden"' in html
         assert 'data-theme="light"' in html
-        assert 'data-theme-choice="light"' in html
-        assert 'data-theme-choice="dark"' in html
-        assert 'data-theme-choice="system"' not in html
+        assert 'class="theme-btn theme-toggle"' in html
+        assert 'data-theme-target="dark"' in html
+        assert 'data-theme-choice=' not in html
         assert TRANSLATIONS["fa"]["tab_sending_orders"] == "ارسال سفارش"
 
         assert 'id="tab-users"' in html
@@ -336,6 +336,7 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         client.cookies.set("le_theme", "dark")
         dark = client.get("/")
         assert 'data-theme="dark"' in dark.text
+        assert 'data-theme-target="light"' in dark.text
         client.cookies.set("le_theme", "system")
         system = client.get("/")
         assert 'data-theme="light"' in system.text
@@ -1043,6 +1044,78 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             await page.wait_for_url(f"http://127.0.0.1:{port}/")
             await page.wait_for_selector("#orders-table-region .table-wrapper")
 
+            initial_chrome = await page.evaluate(
+                """() => {
+                  const region = document.getElementById("orders-table-region");
+                  const heading = document.querySelector(".orders-heading-row");
+                  const toolbar = document.querySelector(".orders-toolbar");
+                  const search = document.getElementById("orders-search");
+                  const filters = document.querySelector("[data-order-filter-group]");
+                  const row = region.querySelector("tbody tr");
+                  const cell = row.querySelector("td");
+                  const actions = row.querySelector(".row-actions");
+                  const headingBox = heading.getBoundingClientRect();
+                  const toolbarBox = toolbar.getBoundingClientRect();
+                  const searchBox = search.getBoundingClientRect();
+                  const filtersBox = filters.getBoundingClientRect();
+                  return {
+                    headingOutsideRegion: !region.contains(heading),
+                    toolbarOutsideRegion: !region.contains(toolbar),
+                    headingBeforeToolbar: headingBox.bottom <= toolbarBox.top + 1,
+                    controlsAligned:
+                      Math.abs(
+                        searchBox.top + searchBox.height / 2 -
+                          (filtersBox.top + filtersBox.height / 2)
+                      ) <= 1,
+                    exportInHeading: Boolean(
+                      heading.querySelector('a[href="/orders/export"]')
+                    ),
+                    sendInHeading: Boolean(
+                      heading.querySelector('[data-switch-tab="sending"]')
+                    ),
+                    searchInToolbar: toolbar.contains(search),
+                    filtersInToolbar: toolbar.contains(filters),
+                    cellPaddingBlock: parseFloat(getComputedStyle(cell).paddingTop),
+                    actionWrap: getComputedStyle(actions).flexWrap,
+                    actionMinHeight: parseFloat(
+                      getComputedStyle(actions.querySelector(".btn")).minHeight
+                    ),
+                  };
+                }"""
+            )
+            assert initial_chrome["headingOutsideRegion"] is True
+            assert initial_chrome["toolbarOutsideRegion"] is True
+            assert initial_chrome["headingBeforeToolbar"] is True
+            assert initial_chrome["controlsAligned"] is True
+            assert initial_chrome["exportInHeading"] is True
+            assert initial_chrome["sendInHeading"] is True
+            assert initial_chrome["searchInToolbar"] is True
+            assert initial_chrome["filtersInToolbar"] is True
+            assert initial_chrome["cellPaddingBlock"] <= 8
+            assert initial_chrome["actionWrap"] == "nowrap"
+            assert initial_chrome["actionMinHeight"] >= 36
+            theme_toggle = page.locator("[data-theme-toggle]")
+            assert await theme_toggle.count() == 1
+            assert await theme_toggle.get_attribute("data-theme-target") == "dark"
+            assert await theme_toggle.inner_text() == "Switch to dark theme"
+
+            search = page.locator("#orders-search")
+            await search.fill("scroll-ord")
+            await page.click('[data-order-filter="queued"]')
+            async with page.expect_response(
+                lambda r: r.url.endswith("/partials/orders") and r.status == 200,
+                timeout=8000,
+            ):
+                pass
+            await page.wait_for_timeout(100)
+            assert await search.input_value() == "scroll-ord"
+            assert await page.get_attribute(
+                '[data-order-filter-group] .filter-pill[aria-pressed="true"]',
+                "data-order-filter",
+            ) == "queued"
+            await search.fill("")
+            await page.click('[data-order-filter="all"]')
+
             # Verify orders wrapper overflows and scroll down using mouse wheel while focused
             wrapper = page.locator("#orders-table-region .table-wrapper")
             await wrapper.focus()
@@ -1155,9 +1228,7 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
                   );
                   const wr = w.getBoundingClientRect();
                   const ar = anchorRow.getBoundingClientRect();
-                  const countEl = document.querySelector(
-                    '#orders-table-region .section-header .muted'
-                  );
+                  const countEl = document.querySelector("#orders-visible-count");
                   return {
                     scrollTop: w.scrollTop,
                     hasNewTop: Boolean(newTop),
@@ -1212,15 +1283,42 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             assert logs_box is not None
             await logs_wrapper.evaluate("el => { el.scrollTop = 250; }")
             await page.wait_for_timeout(200)
-            pre_logs_top = await logs_wrapper.evaluate("el => el.scrollTop")
-            assert pre_logs_top > 150
+            logs_baseline = await page.evaluate(
+                """() => {
+                  const wrapper = document.querySelector('#logs-table-region .table-wrapper');
+                  const wrapperRect = wrapper.getBoundingClientRect();
+                  const thead = wrapper.querySelector('thead');
+                  const visibleTop = thead ? thead.getBoundingClientRect().bottom : wrapperRect.top;
+                  const anchor = Array.from(wrapper.querySelectorAll('tbody > tr')).find(
+                    (row) => row.getBoundingClientRect().bottom > visibleTop + 1
+                  );
+                  return {
+                    scrollTop: wrapper.scrollTop,
+                    anchorKey: anchor.getAttribute('data-row-key'),
+                    anchorOffset: anchor.getBoundingClientRect().top - wrapperRect.top,
+                  };
+                }"""
+            )
+            assert logs_baseline["scrollTop"] > 150
             async with page.expect_response(
                 lambda r: r.url.endswith("/partials/logs") and r.status == 200
             ):
                 await page.click('#panel-logs button[hx-get="/partials/logs"]')
             await page.wait_for_timeout(100)
-            post_logs_top = await logs_wrapper.evaluate("el => el.scrollTop")
-            assert post_logs_top == pre_logs_top
+            logs_after_refresh = await page.evaluate(
+                """(key) => {
+                  const wrapper = document.querySelector('#logs-table-region .table-wrapper');
+                  const anchor = wrapper.querySelector(`tr[data-row-key="${key}"]`);
+                  return {
+                    scrollTop: wrapper.scrollTop,
+                    anchorOffset:
+                      anchor.getBoundingClientRect().top - wrapper.getBoundingClientRect().top,
+                  };
+                }""",
+                logs_baseline["anchorKey"],
+            )
+            assert logs_after_refresh["scrollTop"] >= logs_baseline["scrollTop"]
+            assert abs(logs_after_refresh["anchorOffset"] - logs_baseline["anchorOffset"]) <= 2.0
 
             # 5. The shared visual layout must fit every tab in both reading directions.
             for lang in ("en", "fa"):
@@ -1232,8 +1330,13 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
                     "rtl" if lang == "fa" else "ltr"
                 )
                 for theme in ("light", "dark"):
-                    await page.click(f'[data-theme-choice="{theme}"]')
+                    toggle = page.locator("[data-theme-toggle]")
+                    if await page.get_attribute("html", "data-theme") != theme:
+                        await toggle.click()
                     assert await page.get_attribute("html", "data-theme") == theme
+                    assert await toggle.get_attribute("data-theme-target") == (
+                        "light" if theme == "dark" else "dark"
+                    )
                     for width in (1440, 768, 375):
                         await page.set_viewport_size({"width": width, "height": 900})
                         for tab in ("orders", "sending", "session", "logs", "account", "users"):
