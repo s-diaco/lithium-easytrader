@@ -1,3 +1,4 @@
+{% from "partials/icons.html" import icon %}
 {% if account_flash %}
 <div class="banner banner-{{ account_flash[0] }}" role="alert">
   {{ account_flash[1] }}
@@ -46,12 +47,12 @@
       </div>
     </div>
     <div class="actions-row">
-      <button type="submit" class="btn btn-secondary">{{ t.account_tg_save }}</button>
+      <button type="submit" class="btn btn-primary">{{ icon("check", 15) }} <span>{{ t.account_tg_save }}</span></button>
     </div>
   </form>
 
   <details class="inline-details">
-    <summary class="btn btn-secondary btn-sm">{{ t.account_pw_toggle }}</summary>
+    <summary class="btn btn-secondary btn-sm">{{ icon("key", 14) }} <span>{{ t.account_pw_toggle }}</span></summary>
     <form
       action="/account/password"
       method="POST"
@@ -65,7 +66,7 @@
       <input type="hidden" name="username_hint" value="{{ user.username }}" autocomplete="username">
 
       <div class="field">
-        <label for="cur-password">{{ t.account_cur_pw }} <span aria-hidden="true">*</span></label>
+        <label for="cur-password">{{ t.account_cur_pw }} <span class="req" aria-hidden="true">*</span></label>
         <div class="password-row">
           <input
             type="password"
@@ -79,16 +80,16 @@
           >
           <button
             type="button"
-            class="btn btn-secondary"
+            class="btn btn-icon btn-secondary"
             aria-pressed="false"
             aria-label="{{ t.login_show_aria }}"
+            data-tooltip="{{ t.login_show_aria }}"
             data-toggle-password="cur-password"
-            data-label-show="{{ t.login_show }}"
-            data-label-hide="{{ t.login_hide }}"
             data-aria-show="{{ t.login_show_aria }}"
             data-aria-hide="{{ t.login_hide_aria }}"
           >
-            {{ t.login_show }}
+            <span data-pw-icon="show">{{ icon("eye", 16) }}</span>
+            <span data-pw-icon="hide" hidden>{{ icon("eye-off", 16) }}</span>
           </button>
         </div>
         <div id="cur-password-err" class="error-msg">
@@ -97,7 +98,7 @@
       </div>
 
       <div class="field">
-        <label for="new-own-password">{{ t.account_new_pw }} <span aria-hidden="true">*</span></label>
+        <label for="new-own-password">{{ t.account_new_pw }} <span class="req" aria-hidden="true">*</span></label>
         <span id="new-own-pw-hint" class="hint">{{ t.account_new_pw_hint }}</span>
         <div class="password-row">
           <input
@@ -114,16 +115,16 @@
           >
           <button
             type="button"
-            class="btn btn-secondary"
+            class="btn btn-icon btn-secondary"
             aria-pressed="false"
             aria-label="{{ t.login_show_aria }}"
+            data-tooltip="{{ t.login_show_aria }}"
             data-toggle-password="new-own-password"
-            data-label-show="{{ t.login_show }}"
-            data-label-hide="{{ t.login_hide }}"
             data-aria-show="{{ t.login_show_aria }}"
             data-aria-hide="{{ t.login_hide_aria }}"
           >
-            {{ t.login_show }}
+            <span data-pw-icon="show">{{ icon("eye", 16) }}</span>
+            <span data-pw-icon="hide" hidden>{{ icon("eye-off", 16) }}</span>
           </button>
         </div>
         <div id="new-own-pw-err" class="error-msg">
@@ -132,7 +133,7 @@
       </div>
 
       <div class="field">
-        <label for="confirm-own-password">{{ t.account_confirm_pw }} <span aria-hidden="true">*</span></label>
+        <label for="confirm-own-password">{{ t.account_confirm_pw }} <span class="req" aria-hidden="true">*</span></label>
         <div class="password-row">
           <input
             type="password"
@@ -147,16 +148,16 @@
           >
           <button
             type="button"
-            class="btn btn-secondary"
+            class="btn btn-icon btn-secondary"
             aria-pressed="false"
             aria-label="{{ t.login_show_aria }}"
+            data-tooltip="{{ t.login_show_aria }}"
             data-toggle-password="confirm-own-password"
-            data-label-show="{{ t.login_show }}"
-            data-label-hide="{{ t.login_hide }}"
             data-aria-show="{{ t.login_show_aria }}"
             data-aria-hide="{{ t.login_hide_aria }}"
           >
-            {{ t.login_show }}
+            <span data-pw-icon="show">{{ icon("eye", 16) }}</span>
+            <span data-pw-icon="hide" hidden>{{ icon("eye-off", 16) }}</span>
           </button>
         </div>
         <div id="confirm-own-pw-err" class="error-msg">

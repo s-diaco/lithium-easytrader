@@ -23,7 +23,7 @@
           {% if p.matched_selector %}
           <span class="ltr-isolate">{{ p.matched_selector }}</span>
           {% else %}
-          {{ t.sel_no_match }}
+          <span class="badge badge-danger">{{ t.sel_no_match }}</span>
           {% endif %}
         </td>
         <td class="mono"><span class="ltr-isolate">{{ p.count }}</span></td>

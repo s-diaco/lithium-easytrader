@@ -1,3 +1,4 @@
+{% from "partials/icons.html" import icon %}
 {% if admin_flash %}
 <div class="banner banner-{{ admin_flash[0] }}" role="alert">
   {{ admin_flash[1] }}
@@ -80,8 +81,13 @@
               hx-swap="innerHTML"
             >
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button type="submit" class="btn btn-sm btn-secondary">
-                {{ t.btn_disable if u.enabled else t.btn_enable }}
+              <button
+                type="submit"
+                class="btn btn-icon btn-sm btn-ghost"
+                aria-label="{{ t.btn_disable if u.enabled else t.btn_enable }}"
+                data-tooltip="{{ t.btn_disable if u.enabled else t.btn_enable }}"
+              >
+                {{ icon("user-x" if u.enabled else "user-check", 15) }}
               </button>
             </form>
 
@@ -95,16 +101,24 @@
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button
                 type="submit"
-                class="btn btn-sm btn-secondary"
+                class="btn btn-icon btn-sm btn-ghost"
                 data-confirm="{{ t.confirm_role_change.format(username=u.username, role=('user' if u.is_admin else 'admin')) }}"
+                aria-label="{{ t.btn_make_user if u.is_admin else t.btn_make_admin }}"
+                data-tooltip="{{ t.btn_make_user if u.is_admin else t.btn_make_admin }}"
               >
-                {{ t.btn_make_user if u.is_admin else t.btn_make_admin }}
+                {{ icon("user" if u.is_admin else "shield", 15) }}
               </button>
             </form>
             {% endif %}
 
-            <details class="inline-details">
-              <summary class="btn btn-sm btn-secondary">{{ t.btn_reset_pw }}</summary>
+            <details class="inline-details inline-details-compact">
+              <summary
+                class="btn btn-icon btn-sm btn-ghost"
+                aria-label="{{ t.btn_reset_pw }}"
+                data-tooltip="{{ t.btn_reset_pw }}"
+              >
+                {{ icon("key", 15) }}
+              </summary>
               <form
                 action="/admin/users/{{ u.id }}/reset-password"
                 method="POST"
@@ -141,10 +155,12 @@
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button
                 type="submit"
-                class="btn btn-sm btn-danger"
+                class="btn btn-icon btn-sm btn-ghost icon-danger"
                 data-confirm="{{ t.confirm_delete_user.format(username=u.username) }}"
+                aria-label="{{ t.btn_delete }}"
+                data-tooltip="{{ t.btn_delete }}"
               >
-                {{ t.btn_delete }}
+                {{ icon("trash", 15) }}
               </button>
             </form>
             {% endif %}

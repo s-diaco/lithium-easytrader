@@ -28,20 +28,20 @@
   // 1c. Explicit Light/Dark theme toggle (cookie le_theme; no System mode)
   const themeMeta = document.querySelector('meta[name="color-scheme"]');
   const updateThemeToggle = (theme) => {
-    const toggle = document.querySelector("[data-theme-toggle]");
-    if (!toggle) return;
-    const target = theme === "dark" ? "light" : "dark";
-    const label = target === "dark" ? toggle.dataset.labelDark : toggle.dataset.labelLight;
-    toggle.dataset.themeTarget = target;
-    toggle.setAttribute("aria-pressed", String(theme === "dark"));
-    if (label) {
-      toggle.setAttribute("aria-label", label);
-      toggle.title = label;
-      const labelEl = toggle.querySelector("[data-theme-toggle-label]");
-      if (labelEl) labelEl.textContent = label;
-    }
-    toggle.querySelectorAll("[data-theme-icon]").forEach((icon) => {
-      icon.hidden = icon.getAttribute("data-theme-icon") !== target;
+    document.querySelectorAll("[data-theme-toggle]").forEach((toggle) => {
+      const target = theme === "dark" ? "light" : "dark";
+      const label = target === "dark" ? toggle.dataset.labelDark : toggle.dataset.labelLight;
+      toggle.dataset.themeTarget = target;
+      toggle.setAttribute("aria-pressed", String(theme === "dark"));
+      if (label) {
+        toggle.setAttribute("aria-label", label);
+        toggle.setAttribute("data-tooltip", label);
+        const labelEl = toggle.querySelector("[data-theme-toggle-label]");
+        if (labelEl) labelEl.textContent = label;
+      }
+      toggle.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+        icon.hidden = icon.getAttribute("data-theme-icon") !== target;
+      });
     });
   };
   const setTheme = (theme) => {
@@ -58,7 +58,139 @@
     setTheme(btn.dataset.themeTarget);
   });
 
-  // 2. Password show/hide toggle
+  // 1d. Shared top-layer tooltip controller (WCAG 1.4.13 compliant, zero DOM bloat)
+  const tooltipEl = document.getElementById("ui-tooltip");
+  if (tooltipEl) {
+    const hasPopover = typeof tooltipEl.showPopover === "function";
+    if (!hasPopover) tooltipEl.hidden = true;
+    let activeTrigger = null;
+    let showTimer = null;
+    let hideTimer = null;
+
+    const positionTooltip = (trigger) => {
+      const rect = trigger.getBoundingClientRect();
+      const tipRect = tooltipEl.getBoundingClientRect();
+      const gap = 8;
+      const pad = 8;
+      let top = rect.top - tipRect.height - gap;
+      if (top < pad) {
+        top = rect.bottom + gap;
+      }
+      let left = rect.left + (rect.width - tipRect.width) / 2;
+      left = Math.max(pad, Math.min(left, window.innerWidth - tipRect.width - pad));
+      tooltipEl.style.top = `${Math.round(top)}px`;
+      tooltipEl.style.left = `${Math.round(left)}px`;
+    };
+
+    const hideTooltip = () => {
+      clearTimeout(showTimer);
+      clearTimeout(hideTimer);
+      activeTrigger = null;
+      if (hasPopover) {
+        try {
+          if (tooltipEl.matches(":popover-open")) tooltipEl.hidePopover();
+        } catch (_err) {
+          /* ignore */
+        }
+      } else {
+        tooltipEl.hidden = true;
+      }
+    };
+
+    const showTooltip = (trigger) => {
+      const text = trigger?.getAttribute("data-tooltip");
+      if (!text || !trigger.isConnected) return;
+      clearTimeout(hideTimer);
+      activeTrigger = trigger;
+      tooltipEl.textContent = text;
+      if (hasPopover) {
+        try {
+          if (!tooltipEl.matches(":popover-open")) tooltipEl.showPopover();
+        } catch (_err) {
+          /* ignore */
+        }
+      } else {
+        tooltipEl.hidden = false;
+      }
+      positionTooltip(trigger);
+    };
+
+    const scheduleHide = () => {
+      clearTimeout(showTimer);
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(hideTooltip, 120);
+    };
+
+    document.addEventListener(
+      "pointerenter",
+      (event) => {
+        const trigger = event.target?.closest?.("[data-tooltip]");
+        if (!trigger) return;
+        clearTimeout(hideTimer);
+        clearTimeout(showTimer);
+        showTimer = setTimeout(() => showTooltip(trigger), 180);
+      },
+      true
+    );
+
+    document.addEventListener(
+      "pointerleave",
+      (event) => {
+        const trigger = event.target?.closest?.("[data-tooltip]");
+        if (trigger && trigger === activeTrigger) {
+          scheduleHide();
+        } else if (trigger) {
+          clearTimeout(showTimer);
+        }
+      },
+      true
+    );
+
+    tooltipEl.addEventListener("pointerenter", () => clearTimeout(hideTimer));
+    tooltipEl.addEventListener("pointerleave", scheduleHide);
+
+    document.addEventListener("focusin", (event) => {
+      const trigger = event.target?.closest?.("[data-tooltip]");
+      if (!trigger) return;
+      if (trigger.matches(":focus-visible")) {
+        showTooltip(trigger);
+      }
+    });
+
+    document.addEventListener("focusout", (event) => {
+      if (activeTrigger && event.target === activeTrigger) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && activeTrigger) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener("click", (event) => {
+      if (activeTrigger && event.target?.closest?.("[data-tooltip]") === activeTrigger) {
+        // Update text if button toggled its tooltip (e.g., theme/password toggle)
+        requestAnimationFrame(() => {
+          if (activeTrigger && activeTrigger.isConnected) {
+            const nextText = activeTrigger.getAttribute("data-tooltip");
+            if (nextText) {
+              tooltipEl.textContent = nextText;
+              positionTooltip(activeTrigger);
+            }
+          } else {
+            hideTooltip();
+          }
+        });
+      }
+    });
+
+    window.addEventListener("scroll", hideTooltip, true);
+    document.body.addEventListener("htmx:beforeSwap", hideTooltip);
+  }
+
+  // 2. Password show/hide toggle (supports both icon and text buttons)
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-toggle-password]");
     if (!toggle) return;
@@ -67,14 +199,23 @@
     if (!input) return;
     const showing = input.type === "text";
     const isFa = getLang() === "fa";
-    const showText = toggle.dataset.labelShow || (isFa ? "نمایش" : "Show");
-    const hideText = toggle.dataset.labelHide || (isFa ? "پنهان" : "Hide");
     const showAria = toggle.dataset.ariaShow || (isFa ? "نمایش رمز عبور" : "Show password");
     const hideAria = toggle.dataset.ariaHide || (isFa ? "پنهان کردن رمز عبور" : "Hide password");
+    const nextAria = showing ? showAria : hideAria;
     input.type = showing ? "password" : "text";
     toggle.setAttribute("aria-pressed", String(!showing));
-    toggle.setAttribute("aria-label", showing ? showAria : hideAria);
-    toggle.textContent = showing ? showText : hideText;
+    toggle.setAttribute("aria-label", nextAria);
+    toggle.setAttribute("data-tooltip", nextAria);
+    const showIcon = toggle.querySelector('[data-pw-icon="show"]');
+    const hideIcon = toggle.querySelector('[data-pw-icon="hide"]');
+    if (showIcon && hideIcon) {
+      showIcon.hidden = !showing;
+      hideIcon.hidden = showing;
+    } else {
+      const showText = toggle.dataset.labelShow || (isFa ? "نمایش" : "Show");
+      const hideText = toggle.dataset.labelHide || (isFa ? "مخفی" : "Hide");
+      toggle.textContent = showing ? showText : hideText;
+    }
   });
 
   // 3. Native <dialog> confirmation for HTMX requests & regular forms

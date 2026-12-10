@@ -19,5 +19,6 @@
   <div id="a11y-announcer" class="visually-hidden" aria-live="polite"></div>
   <a href="#main-content" class="skip-link visually-hidden">{{ t.skip_to_content if t else 'Skip to main content' }}</a>
   {% block body %}{% endblock %}
+  <div id="ui-tooltip" class="ui-tooltip" popover="hint" role="tooltip"></div>
 </body>
 </html>

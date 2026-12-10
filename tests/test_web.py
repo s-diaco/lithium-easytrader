@@ -323,7 +323,7 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         assert 'id="main-content"' in html
         assert 'class="skip-link visually-hidden"' in html
         assert 'data-theme="light"' in html
-        assert 'class="theme-btn theme-toggle"' in html
+        assert 'class="btn btn-icon btn-ghost theme-btn theme-toggle"' in html
         assert 'data-theme-target="dark"' in html
         assert 'data-theme-choice=' not in html
         assert TRANSLATIONS["fa"]["tab_sending_orders"] == "ارسال سفارش"
@@ -1097,7 +1097,14 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             theme_toggle = page.locator("[data-theme-toggle]")
             assert await theme_toggle.count() == 1
             assert await theme_toggle.get_attribute("data-theme-target") == "dark"
-            assert await theme_toggle.inner_text() == "Switch to dark theme"
+            assert await theme_toggle.get_attribute("aria-label") == "Switch to dark theme"
+            assert await theme_toggle.get_attribute("data-tooltip") == "Switch to dark theme"
+            await theme_toggle.hover()
+            await page.wait_for_function(
+                "() => document.getElementById('ui-tooltip')?.textContent"
+                " === 'Switch to dark theme'"
+            )
+            await page.mouse.move(0, 0)
 
             search = page.locator("#orders-search")
             await search.fill("scroll-ord")
@@ -1266,14 +1273,16 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
                   return {
                     scrollTop: w.scrollTop,
                     sameWrapper: w === window.__origOrdersWrapper,
-                    btnText: btn ? btn.textContent.trim() : '',
+                    btnLabel: btn ? (btn.getAttribute('aria-label') || '').trim() : '',
+                    btnTooltip: btn ? (btn.getAttribute('data-tooltip') || '').trim() : '',
                   };
                 }""",
                 btn_sel,
             )
             assert post_click["sameWrapper"] is True
             assert abs(post_click["scrollTop"] - pre_click_top) <= 2.0
-            assert post_click["btnText"] == "Enable"
+            assert post_click["btnLabel"] == "Enable"
+            assert post_click["btnTooltip"] == "Enable"
 
             # 4. Also verify logs-table-region preserves scroll on /partials/logs refresh
             await page.click("#tab-logs")
