@@ -25,25 +25,37 @@
     }
   });
 
-  // 1c. Explicit Light/Dark theme control (cookie le_theme; no System mode)
+  // 1c. Explicit Light/Dark theme toggle (cookie le_theme; no System mode)
   const themeMeta = document.querySelector('meta[name="color-scheme"]');
+  const updateThemeToggle = (theme) => {
+    const toggle = document.querySelector("[data-theme-toggle]");
+    if (!toggle) return;
+    const target = theme === "dark" ? "light" : "dark";
+    const label = target === "dark" ? toggle.dataset.labelDark : toggle.dataset.labelLight;
+    toggle.dataset.themeTarget = target;
+    toggle.setAttribute("aria-pressed", String(theme === "dark"));
+    if (label) {
+      toggle.setAttribute("aria-label", label);
+      toggle.title = label;
+      const labelEl = toggle.querySelector("[data-theme-toggle-label]");
+      if (labelEl) labelEl.textContent = label;
+    }
+    toggle.querySelectorAll("[data-theme-icon]").forEach((icon) => {
+      icon.hidden = icon.getAttribute("data-theme-icon") !== target;
+    });
+  };
   const setTheme = (theme) => {
     const next = theme === "dark" ? "dark" : "light";
     document.documentElement.dataset.theme = next;
     if (themeMeta) themeMeta.setAttribute("content", next);
     const secure = window.location.protocol === "https:" ? "; Secure" : "";
     document.cookie = `le_theme=${next}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
-    document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
-      btn.setAttribute(
-        "aria-pressed",
-        String(btn.getAttribute("data-theme-choice") === next)
-      );
-    });
+    updateThemeToggle(next);
   };
   document.addEventListener("click", (event) => {
-    const btn = event.target.closest?.("[data-theme-choice]");
+    const btn = event.target.closest?.("[data-theme-toggle]");
     if (!btn) return;
-    setTheme(btn.getAttribute("data-theme-choice"));
+    setTheme(btn.dataset.themeTarget);
   });
 
   // 2. Password show/hide toggle
@@ -896,9 +908,13 @@
 
   syncOrdersTabCount = () => {
     const countEl = document.querySelector("#orders-table-region [data-orders-count]");
+    if (!countEl) return;
+    const count = countEl.getAttribute("data-orders-count") || "0";
     const badge = document.getElementById("orders-tab-count");
-    if (!badge) return;
-    if (countEl) badge.textContent = countEl.getAttribute("data-orders-count") || "0";
+    if (badge) badge.textContent = count;
+    const visibleCount = document.getElementById("orders-visible-count");
+    const template = visibleCount?.dataset.ordersTotalTemplate;
+    if (visibleCount && template) visibleCount.textContent = template.replace("{count}", count);
   };
 
   applyOrderFilters = () => {
