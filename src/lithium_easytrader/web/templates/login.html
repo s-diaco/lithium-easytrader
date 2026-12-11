@@ -1,115 +1,112 @@
 {% extends "base.html" %}
-{% from "partials/icons.html" import icon %}
 {% block title %}{{ t.login_page_title }}{% endblock %}
-
-{% block body %}
-<main id="main-content" class="auth-shell">
-  <section class="card auth-card" aria-labelledby="login-heading">
-    <div class="auth-header">
-      <div class="brand">
-        <div class="brand-mark">
-          <img src="/static/lithium.png" alt="" class="app-logo app-logo-lg" width="32" height="32">
-        </div>
-        <div class="brand-text">
-          <h1 id="login-heading" dir="ltr">{{ t.app_name }}</h1>
-          <p class="auth-subtitle">{{ t.login_subtitle_before }} <code dir="ltr">d.easytrader.ir</code>{{ t.login_subtitle_after }}</p>
-        </div>
-      </div>
-      <div class="auth-controls">
-        {% set current_theme = theme | default('light') %}
-        {% set theme_target = 'light' if current_theme == 'dark' else 'dark' %}
-        <button
-          type="button"
-          class="btn btn-icon theme-btn theme-toggle"
-          data-theme-toggle
-          data-theme-target="{{ theme_target }}"
-          data-label-light="{{ t.theme_toggle_to_light }}"
-          data-label-dark="{{ t.theme_toggle_to_dark }}"
-          aria-pressed="{{ 'true' if current_theme == 'dark' else 'false' }}"
-          aria-label="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
-          data-tooltip="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
-        >
-          <span class="theme-icon-wrap" data-theme-icon="light"{% if theme_target != 'light' %} hidden{% endif %}>{{ icon("sun", 17) }}</span>
-          <span class="theme-icon-wrap" data-theme-icon="dark"{% if theme_target != 'dark' %} hidden{% endif %}>{{ icon("moon", 17) }}</span>
-        </button>
-        {% include "partials/language_select.html" %}
-      </div>
+{% block body_attrs %} class="page-login"{% endblock %}
+{% block content %}
+<div class="auth-shell">
+  <header class="auth-topbar">
+    <div class="brand-lockup">
+      <img src="/static/lithium.png" alt="{{ t.app_name }}" class="brand-mark" width="32" height="32">
+      <span class="brand-title">{{ t.app_name }}</span>
     </div>
-
-    {% if not credentials_configured %}
-    <div class="banner banner-warning" role="alert">
-      <strong>{{ t.login_setup_title }}</strong> {{ t.login_setup_before_var }} <code>DASHBOARD_PASSWORD_HASH</code> {{ t.login_setup_before_env }}
-      <code>.env</code> {{ t.login_setup_before_cmd }} <code>lithium-easytrader hash-password</code>{{ t.login_setup_after_cmd }}
-    </div>
-    {% endif %}
-
-    {% if error %}
-    <div class="banner banner-error" role="alert">
-      {{ icon("alert", 16) }}
-      <span>{{ error }}</span>
-    </div>
-    {% endif %}
-
-    <form action="/login" method="POST" class="stack" aria-labelledby="login-heading">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-
-      <div class="field">
-        <label for="login-username">{{ t.login_username }} <span class="req" aria-hidden="true">*</span></label>
-        <input
-          type="text"
-          id="login-username"
-          name="username"
-          dir="ltr"
-          autocomplete="username"
-          autocorrect="off"
-          autocapitalize="none"
-          spellcheck="false"
-          enterkeyhint="next"
-          required
-          data-error="login-username-err"
-        >
-        <div id="login-username-err" class="error-msg">
-          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.login_username_err }}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="login-password">{{ t.login_password }} <span class="req" aria-hidden="true">*</span></label>
-        <div class="password-row">
-          <input
-            type="password"
-            id="login-password"
-            name="password"
-            dir="ltr"
-            autocomplete="current-password"
-            enterkeyhint="done"
-            required
-            data-error="login-password-err"
-          >
-          <button
-            type="button"
-            class="btn btn-icon btn-secondary"
-            id="toggle-login-password"
-            aria-pressed="false"
-            aria-label="{{ t.login_show_aria }}"
-            data-tooltip="{{ t.login_show_aria }}"
-            data-toggle-password="login-password"
-            data-aria-show="{{ t.login_show_aria }}"
-            data-aria-hide="{{ t.login_hide_aria }}"
-          >
-            <span data-pw-icon="show">{{ icon("eye", 16) }}</span>
-            <span data-pw-icon="hide" hidden>{{ icon("eye-off", 16) }}</span>
-          </button>
-        </div>
-        <div id="login-password-err" class="error-msg">
-          <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.login_password_err }}
-        </div>
-      </div>
-
-      <button type="submit" class="btn btn-primary btn-block" {% if not credentials_configured %}disabled{% endif %}>
-        {{ t.login_submit }}
+    <div class="auth-controls">
+      {% include "partials/language_select.html" %}
+      <button
+        type="button"
+        class="btn btn-icon btn-ghost theme-btn theme-toggle"
+        data-theme-toggle
+        data-theme-target="{{ 'light' if theme == 'dark' else 'dark' }}"
+        data-label-to-dark="{{ t.theme_toggle_to_dark }}"
+        data-label-to-light="{{ t.theme_toggle_to_light }}"
+        aria-label="{{ t.theme_toggle_to_light if theme == 'dark' else t.theme_toggle_to_dark }}"
+        data-tooltip="{{ t.theme_toggle_to_light if theme == 'dark' else t.theme_toggle_to_dark }}"
+      >
+        <svg class="icon icon-moon" aria-hidden="true"><use href="#ic-moon"/></svg>
+        <svg class="icon icon-sun" aria-hidden="true"><use href="#ic-sun"/></svg>
       </button>
-    </form>
-  </section>
-</main>
+    </div>
+  </header>
+
+  <main class="auth-main">
+    <section class="auth-card" aria-labelledby="login-heading">
+      <div class="auth-hero">
+        <div class="auth-logo-ring">
+          <img src="/static/lithium.png" alt="" class="auth-logo-img" width="44" height="44">
+        </div>
+        <h1 id="login-heading" class="auth-title">{{ t.app_name }}</h1>
+        <p class="auth-subtitle">
+          {{ t.login_subtitle_before }}
+          <span class="ltr-isolate mono-accent">d.easytrader.ir</span>
+          {{ t.login_subtitle_after }}
+        </p>
+      </div>
+
+      {% if not credentials_configured %}
+      <div class="banner banner-warning" role="alert">
+        <svg class="icon" aria-hidden="true"><use href="#ic-alert"/></svg>
+        <div>
+          <strong>{{ t.login_setup_title }}</strong>
+          {{ t.login_setup_before_var }} <code class="ltr-isolate">DASHBOARD_PASSWORD_HASH</code>
+          {{ t.login_setup_before_env }} <code class="ltr-isolate">.env</code>
+          {{ t.login_setup_before_cmd }} <code class="ltr-isolate">lithium-easytrader hash-password</code>{{ t.login_setup_after_cmd }}
+        </div>
+      </div>
+      {% endif %}
+
+      {% if error %}
+      <div class="banner banner-error" role="alert">
+        <svg class="icon" aria-hidden="true"><use href="#ic-alert"/></svg>
+        <span>{{ error }}</span>
+      </div>
+      {% endif %}
+
+      <form method="post" action="/login" class="auth-form" novalidate>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+        <div class="field">
+          <label for="login-username" class="field-label">{{ t.login_username }}</label>
+          <input
+            id="login-username"
+            name="username"
+            type="text"
+            class="input"
+            autocomplete="username"
+            required
+            autofocus
+          >
+        </div>
+
+        <div class="field">
+          <label for="login-password" class="field-label">{{ t.login_password }}</label>
+          <div class="password-wrap">
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              class="input"
+              autocomplete="current-password"
+              required
+            >
+            <button
+              type="button"
+              class="btn btn-icon btn-ghost password-toggle"
+              data-password-toggle="login-password"
+              data-show-label="{{ t.login_show_aria }}"
+              data-hide-label="{{ t.login_hide_aria }}"
+              aria-label="{{ t.login_show_aria }}"
+              data-tooltip="{{ t.login_show_aria }}"
+              aria-pressed="false"
+            >
+              <svg class="icon icon-eye" aria-hidden="true"><use href="#ic-eye"/></svg>
+              <svg class="icon icon-eye-off" aria-hidden="true"><use href="#ic-eye-off"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-lg auth-submit">
+          <span>{{ t.login_submit }}</span>
+        </button>
+      </form>
+    </section>
+  </main>
+</div>
 {% endblock %}

@@ -1,12 +1,13 @@
-{% from "partials/icons.html" import icon %}
 {% if not logs %}
 <div class="empty-state">
-  <span class="empty-state-icon">{{ icon("scroll-text", 26) }}</span>
-  <p class="muted">{{ t.logs_empty }}</p>
+  <div class="empty-icon" aria-hidden="true">
+    <svg class="icon icon-xl"><use href="#ic-activity"/></svg>
+  </div>
+  <p class="empty-text">{{ t.logs_empty }}</p>
 </div>
 {% else %}
-<div tabindex="0" role="region" aria-label="{{ t.logs_region_label }}" class="table-wrapper logs-wrapper">
-  <table class="logs-table">
+<div class="table-wrapper" tabindex="0">
+  <table class="data-table logs-table">
     <caption class="visually-hidden">{{ t.logs_caption }}</caption>
     <thead>
       <tr>
@@ -18,17 +19,18 @@
       </tr>
     </thead>
     <tbody>
-      {% for entry in logs %}
-      <tr data-row-key="{{ entry.id }}" data-log-level="{{ entry.level }}">
-        <th scope="row" class="mono"><span class="ltr-isolate">{{ entry.created_at }}</span></th>
+      {% for log in logs %}
+      {% set lvl = (log.level or 'info')|lower %}
+      <tr data-row-key="{{ log.id }}" data-log-level="{{ lvl }}">
+        <td class="mono tabular-nums"><span class="ltr-isolate">{{ log.created_at }}</span></td>
         <td>
-          <span class="badge {% if entry.level == 'ERROR' %}badge-danger{% elif entry.level == 'WARNING' %}badge-warning{% else %}badge-neutral{% endif %}">
-            {{ entry.level }}
+          <span class="pill pill-xs pill-{% if lvl == 'error' %}danger{% elif lvl == 'warning' %}warning{% else %}indigo{% endif %}">
+            {{ log.level|upper }}
           </span>
         </td>
-        <td class="mono"><span class="ltr-isolate">{{ entry.order_key or "-" }}</span></td>
-        <td class="mono"><span class="ltr-isolate">{{ entry.event }}</span></td>
-        <td class="mono"><span class="ltr-isolate">{{ entry.details_json or "" }}</span></td>
+        <td class="mono"><span class="ltr-isolate">{{ log.order_key or '—' }}</span></td>
+        <td class="mono"><span class="ltr-isolate">{{ log.event }}</span></td>
+        <td class="mono cell-details"><span class="ltr-isolate">{{ log.details_json or '—' }}</span></td>
       </tr>
       {% endfor %}
     </tbody>

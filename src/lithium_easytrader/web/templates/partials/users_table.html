@@ -1,17 +1,12 @@
-{% from "partials/icons.html" import icon %}
 {% if admin_flash %}
 <div class="banner banner-{{ admin_flash[0] }}" role="alert">
-  {{ admin_flash[1] }}
+  <svg class="icon" aria-hidden="true"><use href="#ic-{% if admin_flash[0] == 'success' %}check{% else %}alert{% endif %}"/></svg>
+  <span>{{ admin_flash[1] }}</span>
 </div>
 {% endif %}
 
-<div class="section-header" data-users-count="{{ users_list | length }}">
-  <h3 id="users-table-caption">{{ t.users_table_heading }}</h3>
-  <span class="muted">{{ t.users_total.format(count=users_list | length) }}</span>
-</div>
-
-<div tabindex="0" role="region" aria-label="{{ t.users_region_label }}" class="table-wrapper">
-  <table class="users-table">
+<div class="table-wrapper" tabindex="0">
+  <table class="data-table users-table">
     <caption class="visually-hidden">{{ t.users_table_caption }}</caption>
     <thead>
       <tr>
@@ -22,147 +17,138 @@
         <th scope="col">{{ t.col_kill_switch }}</th>
         <th scope="col">{{ t.col_orders_count }}</th>
         <th scope="col">{{ t.col_telegram_id }}</th>
-        <th scope="col">{{ t.col_user_actions }}</th>
+        <th scope="col" class="col-actions">{{ t.col_user_actions }}</th>
       </tr>
     </thead>
     <tbody>
       {% for u in users_list %}
+      {% set is_self = (u.id == user.id) %}
       <tr data-row-key="{{ u.id }}">
         <th scope="row" class="mono">
           <span class="ltr-isolate">{{ u.username }}</span>
-          {% if u.id == user.id %}
-            <div class="cell-sub"><span class="badge badge-info">{{ t.badge_you }}</span></div>
+          {% if is_self %}
+            <span class="pill pill-xs pill-indigo">{{ t.badge_you }}</span>
           {% endif %}
         </th>
         <td>
-          {% if u.is_admin %}
-            <span class="badge badge-info">{{ t.badge_admin }}</span>
-          {% else %}
-            <span class="badge badge-neutral">{{ t.badge_user }}</span>
-          {% endif %}
+          <span class="pill pill-xs pill-{% if u.is_admin %}indigo{% else %}neutral{% endif %}">
+            {{ t.badge_admin if u.is_admin else t.badge_user }}
+          </span>
         </td>
         <td>
-          {% if u.enabled %}
-            <span class="badge badge-success">{{ t.badge_active }}</span>
-          {% else %}
-            <span class="badge badge-danger">{{ t.badge_disabled }}</span>
-          {% endif %}
+          <span class="pill pill-xs pill-{% if u.enabled %}success{% else %}danger{% endif %}">
+            {{ t.badge_active if u.enabled else t.badge_disabled }}
+          </span>
         </td>
         <td>
-          {% set has_file = user_sessions.get(u.id, False) %}
-          {% set sess_label = user_session_displays.get(u.id, u.session_status | upper) %}
-          {% if u.session_status == "valid" and has_file %}
-            <span class="badge badge-success">{{ sess_label }}</span>
-          {% elif u.session_status == "expired" %}
-            <span class="badge badge-danger">{{ sess_label }}</span>
-          {% elif not has_file %}
-            <span class="badge badge-warning">{{ t.badge_no_file }}</span>
-          {% else %}
-            <span class="badge badge-neutral">{{ sess_label }}</span>
-          {% endif %}
+          <span class="pill pill-xs pill-{% if user_sessions.get(u.id) and u.session_status == 'valid' %}success{% elif not user_sessions.get(u.id) %}neutral{% else %}warning{% endif %}">
+            {{ user_session_displays.get(u.id, t.badge_no_file) }}
+          </span>
         </td>
         <td>
-          {% if u.kill_switch %}
-            <span class="badge badge-danger">{{ t.badge_paused }}</span>
-          {% else %}
-            <span class="badge badge-success">{{ t.badge_disarmed }}</span>
-          {% endif %}
+          <span class="pill pill-xs pill-{% if u.kill_switch %}danger{% else %}success{% endif %}">
+            {{ t.badge_paused if u.kill_switch else t.badge_disarmed }}
+          </span>
         </td>
-        <td class="mono"><span class="ltr-isolate">{{ user_order_counts.get(u.id, 0) }}</span></td>
-        <td class="mono"><span class="ltr-isolate">{{ u.telegram_chat_id or "-" }}</span></td>
-        <td>
+        <td class="mono tabular-nums">{{ user_order_counts.get(u.id, 0) }}</td>
+        <td class="mono"><span class="ltr-isolate">{{ u.telegram_chat_id or '—' }}</span></td>
+        <td class="col-actions">
           <div class="row-actions">
-            {% if u.id != user.id %}
-            <form
-              action="/admin/users/{{ u.id }}/toggle-enabled"
-              method="POST"
-              hx-post="/admin/users/{{ u.id }}/toggle-enabled"
-              hx-target="#users-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost"
-                aria-label="{{ t.btn_disable if u.enabled else t.btn_enable }}"
-                data-tooltip="{{ t.btn_disable if u.enabled else t.btn_enable }}"
+            {% if not is_self %}
+              <form
+                method="post"
+                action="/admin/users/{{ u.id }}/toggle-enabled"
+                hx-post="/admin/users/{{ u.id }}/toggle-enabled"
+                hx-target="#users-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
               >
-                {{ icon("user-x" if u.enabled else "user-check", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% set u_toggle_lbl = t.btn_disable if u.enabled else t.btn_enable %}
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm"
+                  aria-label="{{ u_toggle_lbl }}"
+                  data-tooltip="{{ u_toggle_lbl }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-{% if u.enabled %}pause{% else %}play{% endif %}"/></svg>
+                </button>
+              </form>
 
-            <form
-              action="/admin/users/{{ u.id }}/toggle-role"
-              method="POST"
-              hx-post="/admin/users/{{ u.id }}/toggle-role"
-              hx-target="#users-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost"
+              <form
+                method="post"
+                action="/admin/users/{{ u.id }}/toggle-role"
+                hx-post="/admin/users/{{ u.id }}/toggle-role"
+                hx-target="#users-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
                 data-confirm="{{ t.confirm_role_change.format(username=u.username, role=('user' if u.is_admin else 'admin')) }}"
-                aria-label="{{ t.btn_make_user if u.is_admin else t.btn_make_admin }}"
-                data-tooltip="{{ t.btn_make_user if u.is_admin else t.btn_make_admin }}"
               >
-                {{ icon("user" if u.is_admin else "shield", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% set role_lbl = t.btn_make_user if u.is_admin else t.btn_make_admin %}
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm"
+                  aria-label="{{ role_lbl }}"
+                  data-tooltip="{{ role_lbl }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-crown"/></svg>
+                </button>
+              </form>
             {% endif %}
 
-            <details class="inline-details inline-details-compact">
+            <details class="inline-disclosure">
               <summary
-                class="btn btn-icon btn-sm btn-ghost"
+                class="btn btn-icon btn-ghost btn-sm"
                 aria-label="{{ t.btn_reset_pw }}"
                 data-tooltip="{{ t.btn_reset_pw }}"
               >
-                {{ icon("key", 15) }}
+                <svg class="icon" aria-hidden="true"><use href="#ic-key"/></svg>
               </summary>
               <form
+                method="post"
                 action="/admin/users/{{ u.id }}/reset-password"
-                method="POST"
                 hx-post="/admin/users/{{ u.id }}/reset-password"
                 hx-target="#users-table-region"
                 hx-swap="innerHTML"
-                class="inline-reset-form"
+                class="reset-pw-popover"
                 aria-label="{{ t.reset_pw_form_label.format(username=u.username) }}"
               >
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <label class="visually-hidden" for="reset-pw-{{ u.id }}">{{ t.reset_pw_label.format(username=u.username) }}</label>
                 <input
-                  type="password"
                   id="reset-pw-{{ u.id }}"
                   name="new_password"
-                  dir="ltr"
+                  type="password"
+                  class="input input-sm"
                   minlength="8"
-                  autocomplete="new-password"
-                  placeholder="{{ t.reset_pw_placeholder }}"
                   required
+                  placeholder="{{ t.reset_pw_placeholder }}"
                 >
-                <button type="submit" class="btn btn-sm btn-primary">{{ t.btn_save }}</button>
+                <button type="submit" class="btn btn-primary btn-sm">{{ t.btn_save }}</button>
               </form>
             </details>
 
-            {% if u.id != user.id %}
-            <form
-              action="/admin/users/{{ u.id }}/delete"
-              method="POST"
-              hx-post="/admin/users/{{ u.id }}/delete"
-              hx-target="#users-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost icon-danger"
+            {% if not is_self %}
+              <form
+                method="post"
+                action="/admin/users/{{ u.id }}/delete"
+                hx-post="/admin/users/{{ u.id }}/delete"
+                hx-target="#users-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
                 data-confirm="{{ t.confirm_delete_user.format(username=u.username) }}"
-                aria-label="{{ t.btn_delete }}"
-                data-tooltip="{{ t.btn_delete }}"
               >
-                {{ icon("trash", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm btn-tint-danger"
+                  aria-label="{{ t.btn_delete }}"
+                  data-tooltip="{{ t.btn_delete }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-trash"/></svg>
+                </button>
+              </form>
             {% endif %}
           </div>
         </td>

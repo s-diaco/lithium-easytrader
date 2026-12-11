@@ -1,19 +1,23 @@
-{% from "partials/icons.html" import icon %}
 {% if flash %}
 <div class="banner banner-{{ flash[0] }}" role="alert">
-  {{ flash[1] }}
+  <svg class="icon" aria-hidden="true"><use href="#ic-{% if flash[0] == 'success' %}check{% else %}alert{% endif %}"/></svg>
+  <span>{{ flash[1] }}</span>
 </div>
 {% endif %}
 
-<span data-orders-count="{{ orders | length }}" hidden></span>
+<div class="data-meta-sync" data-total-orders="{{ orders|length }}" hidden></div>
 
 {% if not orders %}
 <div class="empty-state">
-  <span class="empty-state-icon">{{ icon("list-ordered", 26) }}</span>
-  <p class="muted">{{ t.orders_empty_1 }} <code>orders.yaml</code> {{ t.orders_empty_2 }}</p>
+  <div class="empty-icon" aria-hidden="true">
+    <svg class="icon icon-xl"><use href="#ic-orders"/></svg>
+  </div>
+  <p class="empty-text">
+    {{ t.orders_empty_1 }} <code class="ltr-isolate">orders.yaml</code> {{ t.orders_empty_2 }}
+  </p>
 </div>
 {% else %}
-<div tabindex="0" role="region" aria-labelledby="orders-heading" class="table-wrapper">
+<div class="table-wrapper" tabindex="0">
   <table class="orders-table">
     <caption class="visually-hidden">{{ t.orders_table_caption }}</caption>
     <thead>
@@ -25,188 +29,203 @@
         <th scope="col">{{ t.col_execute_at }}</th>
         <th scope="col">{{ t.col_mode_enabled }}</th>
         <th scope="col">{{ t.col_status_drift }}</th>
-        <th scope="col">{{ t.col_actions }}</th>
+        <th scope="col" class="col-actions">{{ t.col_actions }}</th>
       </tr>
     </thead>
     <tbody>
       {% for o in orders %}
+      {% set status_group = 'queued' if o.status in ('PENDING', 'PREWARMING', 'PREWARMED', 'SUBMITTING') else ('done' if o.status in ('SUBMITTED', 'DRY_RUN_DONE') else 'issues') %}
+      {% set is_locked = o.status in ('SUBMITTING', 'SUBMITTED', 'DRY_RUN_DONE', 'UNKNOWN') %}
       <tr
         data-row-key="{{ o.order_key }}"
-        data-order-status="{{ o.status }}"
-        data-order-search="{{ o.order_key }} {{ o.symbol }} {{ o.notes or '' }}"
+        data-order-group="{{ status_group }}"
+        data-search-text="{{ (o.order_key ~ ' ' ~ o.symbol ~ ' ' ~ (o.notes or ''))|lower }}"
       >
         <th scope="row" class="mono">
           <span class="ltr-isolate">{{ o.order_key }}</span>
           {% if o.notes %}
-          <div class="cell-sub muted">{{ o.notes }}</div>
+            <div class="cell-sub truncate" title="{{ o.notes }}">{{ o.notes }}</div>
           {% endif %}
         </th>
-        <td class="cell-symbol">{{ o.symbol }}</td>
         <td>
-          <span class="badge {% if o.side == 'buy' %}badge-buy{% else %}badge-sell{% endif %}">
+          <span class="symbol-chip">{{ o.symbol }}</span>
+        </td>
+        <td>
+          <span class="pill pill-{% if o.side == 'buy' %}success{% else %}danger{% endif %}">
             {{ t.badge_buy if o.side == 'buy' else t.badge_sell }}
           </span>
         </td>
-        <td class="mono">
-          <span class="ltr-isolate">{{ "{:,}".format(o.quantity) }} &times; {{ "{:,}".format(o.price) }}</span>
-          <div class="cell-sub muted"><span class="ltr-isolate">= {{ "{:,}".format(o.total_value) }}</span> {{ t.currency_irr }}</div>
+        <td class="mono tabular-nums nowrap-cell">
+          <div class="ltr-isolate">{{ "{:,}".format(o.quantity) }} × {{ "{:,}".format(o.price) }}</div>
+          <div class="cell-sub ltr-isolate">{{ "{:,}".format(o.total_value) }} {{ t.currency_irr }}</div>
         </td>
-        <td class="mono"><span class="ltr-isolate">{{ o.execute_at }}</span></td>
+        <td class="mono tabular-nums nowrap-cell">
+          <div class="ltr-isolate">{{ o.execute_at }}</div>
+          {% if o.retry_max_attempts > 1 and o.retry_window_ms > 0 %}
+            <div class="cell-sub">
+              <span class="pill pill-xs pill-indigo">
+                {{ t.badge_retry.format(attempts=o.retry_max_attempts, window=o.retry_window_ms, interval=o.retry_interval_ms) }}
+              </span>
+            </div>
+          {% endif %}
+        </td>
         <td>
           <div class="badge-stack">
-            {% if settings.force_dry_run or o.dry_run %}
-              <span class="badge badge-warning">{{ t.badge_dry_run }}</span>
-            {% else %}
-              <span class="badge badge-danger">{{ t.badge_live }}</span>
-            {% endif %}
-            {% if o.enabled %}
-              <span class="badge badge-success">{{ t.badge_enabled }}</span>
-            {% else %}
-              <span class="badge badge-neutral">{{ t.badge_disabled }}</span>
-            {% endif %}
-            {% if o.retry_max_attempts > 1 and o.retry_window_ms > 0 %}
-              <span class="badge badge-info">{{ t.badge_retry.format(attempts=o.retry_max_attempts, window=o.retry_window_ms, interval=o.retry_interval_ms) }}</span>
-            {% endif %}
+            <span class="pill pill-xs pill-{% if o.dry_run %}warning{% else %}indigo{% endif %}">
+              {{ t.badge_dry_run if o.dry_run else t.badge_live }}
+            </span>
+            <span class="pill pill-xs pill-{% if o.enabled %}success{% else %}neutral{% endif %}">
+              {{ t.badge_enabled if o.enabled else t.badge_disabled }}
+            </span>
           </div>
         </td>
         <td>
-          <span class="badge status-{{ o.status | lower }}">{{ t_order_status(o.status) }}</span>
-          {% if o.trigger_drift_ms is not none %}
-          <div class="cell-sub mono">{{ t.drift_label }} <span class="ltr-isolate">{{ "%+.2f"|format(o.trigger_drift_ms) }}ms / {{ "%.0f"|format(o.exec_duration_ms or 0) }}ms</span>{% if o.submit_attempts > 0 %} · <span class="ltr-isolate">{{ o.submit_attempts }}</span> {{ t.attempts_label }}{% endif %}</div>
-          {% endif %}
-          {% if o.last_error %}
-          <div class="cell-sub text-danger">{{ o.last_error }}</div>
-          {% endif %}
+          <div class="status-cell">
+            <span class="pill pill-xs pill-{% if o.status in ('SUBMITTED', 'DRY_RUN_DONE') %}success{% elif o.status in ('FAILED', 'CANCELLED', 'UNKNOWN') %}danger{% elif o.status in ('PREWARMING', 'PREWARMED', 'SUBMITTING') %}indigo{% else %}neutral{% endif %}">
+              {{ t_order_status(o.status) }}
+            </span>
+            {% if o.trigger_drift_ms is not none %}
+              <span class="cell-sub mono ltr-isolate">{{ t.drift_label }}: {{ "%+.1f"|format(o.trigger_drift_ms) }}ms</span>
+            {% endif %}
+            {% if o.submit_attempts and o.submit_attempts > 0 %}
+              <span class="cell-sub mono">{{ o.submit_attempts }} {{ t.attempts_label }}</span>
+            {% endif %}
+            {% if o.last_error %}
+              <div class="cell-error truncate" title="{{ o.last_error }}">{{ o.last_error }}</div>
+            {% endif %}
+          </div>
         </td>
-        <td>
+        <td class="col-actions">
           <div class="row-actions">
             {% if o.prewarm_screenshot %}
-            <button
-              type="button"
-              class="btn btn-icon btn-sm btn-ghost"
-              data-screenshot="/artifacts/{{ o.prewarm_screenshot }}"
-              data-screenshot-title="{{ t.title_prewarm_shot.format(key=o.order_key) }}"
-              aria-label="{{ t.btn_prewarm_shot }}"
-              data-tooltip="{{ t.btn_prewarm_shot }}"
-            >
-              {{ icon("image", 15) }}
-            </button>
+              <button
+                type="button"
+                class="btn btn-icon btn-ghost btn-sm"
+                data-shot-src="/artifacts/{{ o.prewarm_screenshot }}"
+                data-shot-title="{{ t.title_prewarm_shot.format(key=o.order_key) }}"
+                aria-label="{{ t.btn_prewarm_shot }}"
+                data-tooltip="{{ t.btn_prewarm_shot }}"
+              >
+                <svg class="icon" aria-hidden="true"><use href="#ic-camera"/></svg>
+              </button>
             {% endif %}
+
             {% if o.result_screenshot %}
-            <button
-              type="button"
-              class="btn btn-icon btn-sm btn-ghost"
-              data-screenshot="/artifacts/{{ o.result_screenshot }}"
-              data-screenshot-title="{{ t.title_result_shot.format(status=t_order_status(o.status), key=o.order_key) }}"
-              aria-label="{{ t.btn_result_shot }}"
-              data-tooltip="{{ t.btn_result_shot }}"
-            >
-              {{ icon("camera", 15) }}
-            </button>
-            {% endif %}
-
-            {% if o.status in ("PENDING", "PREWARMED", "FAILED", "CANCELLED") %}
-            <form
-              action="/orders/{{ o.order_key }}/toggle-enabled"
-              method="POST"
-              hx-post="/orders/{{ o.order_key }}/toggle-enabled"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost"
-                aria-label="{{ t.btn_disable if o.enabled else t.btn_enable }}"
-                data-tooltip="{{ t.btn_disable if o.enabled else t.btn_enable }}"
+                type="button"
+                class="btn btn-icon btn-ghost btn-sm"
+                data-shot-src="/artifacts/{{ o.result_screenshot }}"
+                data-shot-title="{{ t.title_result_shot.format(status=t_order_status(o.status), key=o.order_key) }}"
+                aria-label="{{ t.btn_result_shot }}"
+                data-tooltip="{{ t.btn_result_shot }}"
               >
-                {{ icon("pause" if o.enabled else "play", 15) }}
+                <svg class="icon" aria-hidden="true"><use href="#ic-image"/></svg>
               </button>
-            </form>
             {% endif %}
 
-            {% if o.status in ("PENDING", "FAILED", "CANCELLED") %}
-            <form
-              action="/orders/{{ o.order_key }}/toggle-dry-run"
-              method="POST"
-              hx-post="/orders/{{ o.order_key }}/toggle-dry-run"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost {% if o.dry_run %}icon-accent{% else %}icon-warning{% endif %}"
-                {% if o.dry_run %}
-                data-confirm="{{ t.confirm_go_live.format(key=o.order_key) }}"
-                {% endif %}
-                aria-label="{{ t.btn_go_live if o.dry_run else t.btn_set_dry_run }}"
-                data-tooltip="{{ t.btn_go_live if o.dry_run else t.btn_set_dry_run }}"
+            {% if not is_locked %}
+              <form
+                method="post"
+                action="/orders/{{ o.order_key }}/toggle-enabled"
+                hx-post="/orders/{{ o.order_key }}/toggle-enabled"
+                hx-target="#orders-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
               >
-                {{ icon("zap" if o.dry_run else "flask", 15) }}
-              </button>
-            </form>
-            {% endif %}
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% set toggle_label = t.btn_disable if o.enabled else t.btn_enable %}
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm"
+                  aria-label="{{ toggle_label }}"
+                  data-tooltip="{{ toggle_label }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-{% if o.enabled %}pause{% else %}play{% endif %}"/></svg>
+                </button>
+              </form>
 
-            {% if o.status in ("PENDING", "PREWARMING", "PREWARMED") %}
-            <form
-              action="/orders/{{ o.order_key }}/cancel"
-              method="POST"
-              hx-post="/orders/{{ o.order_key }}/cancel"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost icon-warning"
-                aria-label="{{ t.btn_cancel }}"
-                data-tooltip="{{ t.btn_cancel }}"
+              <form
+                method="post"
+                action="/orders/{{ o.order_key }}/toggle-dry-run"
+                hx-post="/orders/{{ o.order_key }}/toggle-dry-run"
+                hx-target="#orders-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
+                {% if o.dry_run %}data-confirm="{{ t.confirm_go_live.format(key=o.order_key) }}"{% endif %}
               >
-                {{ icon("ban", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                {% set mode_label = t.btn_go_live if o.dry_run else t.btn_set_dry_run %}
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm {% if o.dry_run %}btn-tint-indigo{% else %}btn-tint-amber{% endif %}"
+                  aria-label="{{ mode_label }}"
+                  data-tooltip="{{ mode_label }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-{% if o.dry_run %}bolt{% else %}flask{% endif %}"/></svg>
+                </button>
+              </form>
             {% endif %}
 
-            {% if o.status in ("FAILED", "CANCELLED") %}
-            <form
-              action="/orders/{{ o.order_key }}/reset"
-              method="POST"
-              hx-post="/orders/{{ o.order_key }}/reset"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost"
-                aria-label="{{ t.btn_rearm }}"
-                data-tooltip="{{ t.btn_rearm }}"
+            {% if o.status in ('PENDING', 'PREWARMING', 'PREWARMED') %}
+              <form
+                method="post"
+                action="/orders/{{ o.order_key }}/cancel"
+                hx-post="/orders/{{ o.order_key }}/cancel"
+                hx-target="#orders-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
               >
-                {{ icon("rotate-ccw", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm"
+                  aria-label="{{ t.btn_cancel }}"
+                  data-tooltip="{{ t.btn_cancel }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-ban"/></svg>
+                </button>
+              </form>
+            {% elif o.status in ('FAILED', 'CANCELLED') %}
+              <form
+                method="post"
+                action="/orders/{{ o.order_key }}/reset"
+                hx-post="/orders/{{ o.order_key }}/reset"
+                hx-target="#orders-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
+              >
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm"
+                  aria-label="{{ t.btn_rearm }}"
+                  data-tooltip="{{ t.btn_rearm }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-refresh"/></svg>
+                </button>
+              </form>
             {% endif %}
 
-            {% if o.status not in ("SUBMITTING", "SUBMITTED", "UNKNOWN") %}
-            <form
-              action="/orders/{{ o.order_key }}/delete"
-              method="POST"
-              hx-post="/orders/{{ o.order_key }}/delete"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <button
-                type="submit"
-                class="btn btn-icon btn-sm btn-ghost icon-danger"
+            {% if not is_locked %}
+              <form
+                method="post"
+                action="/orders/{{ o.order_key }}/delete"
+                hx-post="/orders/{{ o.order_key }}/delete"
+                hx-target="#orders-table-region"
+                hx-swap="innerHTML"
+                class="inline-form"
                 data-confirm="{{ t.confirm_delete.format(key=o.order_key) }}"
-                aria-label="{{ t.btn_delete }}"
-                data-tooltip="{{ t.btn_delete }}"
               >
-                {{ icon("trash", 15) }}
-              </button>
-            </form>
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button
+                  type="submit"
+                  class="btn btn-icon btn-ghost btn-sm btn-tint-danger"
+                  aria-label="{{ t.btn_delete }}"
+                  data-tooltip="{{ t.btn_delete }}"
+                >
+                  <svg class="icon" aria-hidden="true"><use href="#ic-trash"/></svg>
+                </button>
+              </form>
             {% endif %}
           </div>
         </td>
@@ -214,5 +233,8 @@
       {% endfor %}
     </tbody>
   </table>
+</div>
+<div id="orders-filter-empty" class="empty-state empty-state-compact" hidden>
+  <p class="empty-text">{{ t.filter_no_matches }}</p>
 </div>
 {% endif %}

@@ -1,24 +1,19 @@
-<!DOCTYPE html>
-<html lang="{{ lang | default('en') }}" dir="{{ dir | default('ltr') }}" data-theme="{{ theme | default('light') }}">
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}" data-theme="{{ theme }}">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="{{ theme | default('light') }}">
-  <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
-  {% if csrf_token %}
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="{{ theme }}">
   <meta name="csrf-token" content="{{ csrf_token }}">
-  {% endif %}
-  <title>{% block title %}{{ t.app_name if t else 'lithium-easytrader' }}{% endblock %}</title>
+  <title>{% block title %}{{ t.app_name }}{% endblock %}</title>
   <link rel="icon" type="image/png" href="/static/lithium.png">
-  <link rel="apple-touch-icon" href="/static/lithium.png">
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/vendor/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body hx-ext="preserve-scroll">
-  <div id="a11y-announcer" class="visually-hidden" aria-live="polite"></div>
-  <a href="#main-content" class="skip-link visually-hidden">{{ t.skip_to_content if t else 'Skip to main content' }}</a>
-  {% block body %}{% endblock %}
-  <div id="ui-tooltip" class="ui-tooltip" popover="hint" role="tooltip"></div>
+<body{% block body_attrs %}{% endblock %}>
+  {% include "partials/icons.html" %}
+  {% block content %}{% endblock %}
+  <div id="ui-tooltip" class="ui-tooltip" role="tooltip" hidden></div>
 </body>
 </html>

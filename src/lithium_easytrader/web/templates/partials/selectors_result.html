@@ -1,12 +1,13 @@
 {% if flash %}
 <div class="banner banner-{{ flash[0] }}" role="alert">
-  {{ flash[1] }}
+  <svg class="icon" aria-hidden="true"><use href="#ic-{% if flash[0] == 'success' %}check{% else %}alert{% endif %}"/></svg>
+  <span>{{ flash[1] }}</span>
 </div>
 {% endif %}
 
 {% if probe_results %}
-<div tabindex="0" role="region" aria-label="{{ t.diag_region_label }}" class="table-wrapper">
-  <table class="logs-table">
+<div class="table-wrapper table-wrapper-compact" tabindex="0">
+  <table class="data-table">
     <caption class="visually-hidden">{{ t.diag_caption }}</caption>
     <thead>
       <tr>
@@ -21,12 +22,12 @@
         <th scope="row" class="mono"><span class="ltr-isolate">{{ p.group }}</span></th>
         <td class="mono">
           {% if p.matched_selector %}
-          <span class="ltr-isolate">{{ p.matched_selector }}</span>
+            <code class="ltr-isolate">{{ p.matched_selector }}</code>
           {% else %}
-          <span class="badge badge-danger">{{ t.sel_no_match }}</span>
+            <span class="pill pill-xs pill-danger">{{ t.sel_no_match }}</span>
           {% endif %}
         </td>
-        <td class="mono"><span class="ltr-isolate">{{ p.count }}</span></td>
+        <td class="mono tabular-nums">{{ p.count }}</td>
       </tr>
       {% endfor %}
     </tbody>
