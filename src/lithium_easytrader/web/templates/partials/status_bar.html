@@ -1,165 +1,152 @@
-{% from "partials/icons.html" import icon %}
 {% if flash %}
 <div class="banner banner-{{ flash[0] }}" role="alert">
-  {{ flash[1] }}
+  <svg class="icon" aria-hidden="true"><use href="#ic-{% if flash[0] == 'success' %}check{% else %}alert{% endif %}"/></svg>
+  <span>{{ flash[1] }}</span>
 </div>
 {% endif %}
 
-<section class="status-ribbon" aria-label="{{ t.status_section_label }}">
-  <article class="stat-tile">
-    <div class="stat-head">
-      <span class="stat-icon stat-icon-accent">{{ icon("clock", 15) }}</span>
-      <span class="stat-label">{{ t.status_clock_label }}</span>
+<div
+  class="telemetry-grid"
+  data-server-epoch-ms="{{ server_epoch_ms }}"
+  data-next-order-ms="{{ next_order_ms if next_order_ms is not none else '' }}"
+  data-countdown-active="{{ t.countdown_active }}"
+>
+  {# 1. Server Clock #}
+  <article class="metric-card">
+    <div class="metric-head">
+      <span class="metric-label">{{ t.status_clock_label }}</span>
+      <span class="metric-icon-badge metric-icon-indigo" aria-hidden="true">
+        <svg class="icon"><use href="#ic-clock"/></svg>
+      </span>
     </div>
-    <div class="stat-value mono">
-      <span
-        id="live-tehran-clock"
-        class="ltr-isolate"
-        data-server-epoch-ms="{{ server_epoch_ms }}"
-      >{{ now_tehran_str }}</span>
-    </div>
-    <div class="stat-sub muted"><span class="ltr-isolate">{{ now_utc_str }}</span></div>
+    <div class="metric-value mono tabular-nums ltr-isolate" id="live-tehran-clock">{{ now_tehran_str }}</div>
+    <div class="metric-sub mono tabular-nums ltr-isolate" id="live-utc-clock">{{ now_utc_str }}</div>
   </article>
 
-  <article class="stat-tile">
-    <div class="stat-head">
-      <span class="stat-icon stat-icon-info">{{ icon("activity", 15) }}</span>
-      <span class="stat-label">{{ t.status_ntp_label }}</span>
+  {# 2. NTP & Broker Clock #}
+  <article class="metric-card">
+    <div class="metric-head">
+      <span class="metric-label">{{ t.status_ntp_label }}</span>
       <form
+        method="post"
         action="/diagnostics/broker-clock"
-        method="POST"
         hx-post="/diagnostics/broker-clock"
         hx-target="#status-bar-region"
         hx-swap="innerHTML"
-        class="stat-head-action"
+        class="inline-form"
       >
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button
           type="submit"
-          class="btn btn-icon btn-xs btn-ghost"
-          aria-label="{{ t.probe_short_btn }}"
-          data-tooltip="{{ t.probe_short_btn }}"
+          class="btn btn-icon btn-ghost btn-xs"
+          aria-label="{{ t.probe_broker_clock_btn }}"
+          data-tooltip="{{ t.probe_broker_clock_btn }}"
         >
-          {{ icon("radar", 14) }}
+          <svg class="icon" aria-hidden="true"><use href="#ic-radio"/></svg>
         </button>
       </form>
     </div>
-    <div class="stat-value stat-badges">
-      {% if clock.synchronized is true and not clock.warning %}
-        <span class="badge badge-success">{{ t.status_ntp_sync }}</span>
-      {% elif clock.warning %}
-        <span class="badge badge-warning">{{ t.status_ntp_warn }}</span>
+    <div class="metric-row">
+      {% if clock.synchronized is true %}
+        <span class="pill pill-success"><span class="dot"></span>{{ t.status_ntp_sync }}</span>
+      {% elif clock.synchronized is false %}
+        <span class="pill pill-warning"><span class="dot"></span>{{ t.status_ntp_warn }}</span>
       {% else %}
-        <span class="badge badge-neutral">{{ t.status_ntp_unverified }}</span>
+        <span class="pill pill-neutral"><span class="dot"></span>{{ t.status_ntp_unverified }}</span>
       {% endif %}
-      <span class="badge {% if settings.compensate_broker_clock_offset %}badge-info{% else %}badge-neutral{% endif %}">
-        {{ t.broker_clock_comp_on if settings.compensate_broker_clock_offset else t.broker_clock_comp_off }}
+      {% if clock.offset_ms is not none %}
+        <span class="metric-inline-meta mono ltr-isolate">{{ "%.1f"|format(clock.offset_ms) }}ms</span>
+      {% endif %}
+    </div>
+    <div class="metric-sub">
+      <span>{{ t.broker_clock_label }}</span>
+      {% if broker_clock.offset_ms is not none %}
+        <span class="mono ltr-isolate">{{ "%+.1f"|format(broker_clock.offset_ms) }}ms</span>
+        <span class="muted-sep">·</span>
+        <span class="mono ltr-isolate">{{ broker_clock_source_display }}</span>
+      {% else %}
+        <span>{{ t.broker_clock_unset }}</span>
+      {% endif %}
+      {% if settings.broker_clock_compensation_enabled %}
+        <span class="pill pill-xs pill-indigo">{{ t.broker_clock_comp_on }}</span>
+      {% else %}
+        <span class="pill pill-xs pill-neutral">{{ t.broker_clock_comp_off }}</span>
+      {% endif %}
+    </div>
+  </article>
+
+  {# 3. EasyTrader Session #}
+  <article class="metric-card">
+    <div class="metric-head">
+      <span class="metric-label">{{ t.status_session_label }}</span>
+      <span class="metric-icon-badge metric-icon-{% if session_health.status == 'valid' %}emerald{% elif session_health.status in ('expired', 'missing') %}rose{% else %}amber{% endif %}" aria-hidden="true">
+        <svg class="icon"><use href="#ic-shield"/></svg>
       </span>
     </div>
-    <div class="stat-sub muted">
-      {{ t.broker_clock_label }}
-      {% if broker_clock.offset_ms is not none %}
-        <span class="ltr-isolate mono">{{ "%+.1f"|format(broker_clock.offset_ms) }}ms</span>
-        (<span class="ltr-isolate">RTT {{ "%.0f"|format(broker_clock.rtt_ms or 0) }}ms</span>, {{ broker_clock_source_display }})
-      {% else %}
-        {{ t.broker_clock_unset }}
-      {% endif %}
-      {% if clock_warning_display %} · {{ clock_warning_display }}{% endif %}
+    <div class="metric-row">
+      <span class="pill pill-{% if session_health.status == 'valid' %}success{% elif session_health.status in ('expired', 'missing') %}danger{% else %}warning{% endif %}">
+        <span class="dot"></span>{{ session_health.status_display }}
+      </span>
+      <span class="pill pill-xs pill-{% if browser_running %}indigo{% else %}neutral{% endif %}">
+        {{ t.status_browser_active if browser_running else t.status_browser_idle }}
+      </span>
+    </div>
+    <div class="metric-sub truncate" title="{{ session_health.detail_display }}">
+      {{ session_health.detail_display }}
     </div>
   </article>
 
-  <article class="stat-tile">
-    <div class="stat-head">
-      <span class="stat-icon {% if session_health.status == 'valid' %}stat-icon-success{% elif session_health.status == 'expired' %}stat-icon-danger{% else %}stat-icon-warning{% endif %}">{{ icon("globe", 15) }}</span>
-      <span class="stat-label">{{ t.status_session_label }}</span>
-    </div>
-    <div class="stat-value stat-badges">
-      {% if session_health.status == "valid" %}
-        <span class="badge badge-success">{{ session_health.status_display }}</span>
-      {% elif session_health.status == "expired" %}
-        <span class="badge badge-danger">{{ session_health.status_display }}</span>
-      {% elif session_health.status == "missing" %}
-        <span class="badge badge-warning">{{ session_health.status_display }}</span>
-      {% else %}
-        <span class="badge badge-neutral">{{ session_health.status_display }}</span>
-      {% endif %}
-      {% if browser_running %}
-        <span class="badge badge-info">{{ t.status_browser_active }}</span>
-      {% else %}
-        <span class="badge badge-neutral">{{ t.status_browser_idle }}</span>
-      {% endif %}
-    </div>
-    <div class="stat-sub muted">{{ session_health.detail_display }}</div>
-  </article>
-
-  <article class="stat-tile">
-    <div class="stat-head">
-      <span class="stat-icon stat-icon-accent">{{ icon("timer", 15) }}</span>
-      <span class="stat-label">{{ t.status_next_order_label }}</span>
+  {# 4. Next Scheduled Order #}
+  <article class="metric-card">
+    <div class="metric-head">
+      <span class="metric-label">{{ t.status_next_order_label }}</span>
+      <span class="metric-icon-badge metric-icon-amber" aria-hidden="true">
+        <svg class="icon"><use href="#ic-bolt"/></svg>
+      </span>
     </div>
     {% if next_order %}
-      <div class="stat-value mono">
+      <div class="metric-value mono tabular-nums ltr-isolate" id="next-order-countdown">--:--:--</div>
+      <div class="metric-sub mono">
         <span class="ltr-isolate">{{ next_order.order_key }}</span>
-        <span class="stat-symbol">{{ next_order.symbol }}</span>
-      </div>
-      <div
-        class="stat-sub stat-countdown"
-        id="next-order-countdown"
-        data-target-epoch-ms="{{ next_order_ms }}"
-        data-active-text="{{ t.countdown_active }}"
-      >
-        <span class="ltr-isolate">{{ next_order.execute_at }}</span>
+        <span class="muted-sep">·</span>
+        <strong>{{ next_order.symbol }}</strong>
+        <span class="pill pill-xs pill-{% if next_order.side == 'buy' %}success{% else %}danger{% endif %}">
+          {{ t.badge_buy if next_order.side == 'buy' else t.badge_sell }}
+        </span>
       </div>
     {% else %}
-      <div class="stat-value muted">{{ t.status_none_queued }}</div>
-      <div class="stat-sub muted">{{ t.status_add_or_enable }}</div>
+      <div class="metric-value metric-value-muted">{{ t.status_none_queued }}</div>
+      <div class="metric-sub">{{ t.status_add_or_enable }}</div>
     {% endif %}
   </article>
 
-  <article class="stat-tile stat-tile-kill {% if kill_switch %}stat-tile-danger{% endif %}">
-    <div class="stat-head">
-      <span class="stat-icon {% if kill_switch %}stat-icon-danger{% else %}stat-icon-success{% endif %}">
-        {{ icon("shield-alert" if kill_switch else "shield-check", 15) }}
+  {# 5. Emergency Kill Switch #}
+  <article class="metric-card metric-card-kill {% if kill_switch %}is-paused{% else %}is-armed{% endif %}">
+    <div class="metric-head">
+      <span class="metric-label">{{ t.status_kill_switch_label }}</span>
+      <span class="pill pill-xs pill-{% if kill_switch %}danger{% else %}success{% endif %}">
+        <span class="dot"></span>{{ t.status_kill_active if kill_switch else t.status_kill_disarmed }}
       </span>
-      <span class="stat-label">{{ t.status_kill_switch_label }}</span>
     </div>
-    <div class="stat-kill-row">
-      {% if kill_switch %}
-        <span class="badge badge-danger">{{ t.status_kill_active }}</span>
-      {% else %}
-        <span class="badge badge-success">{{ t.status_kill_disarmed }}</span>
-      {% endif %}
-      <form
-        action="/kill-switch"
-        method="POST"
-        hx-post="/kill-switch"
-        hx-target="#status-bar-region"
-        hx-swap="innerHTML"
+    <form
+      method="post"
+      action="/kill-switch"
+      hx-post="/kill-switch"
+      hx-target="#status-bar-region"
+      hx-swap="innerHTML"
+      class="kill-form"
+      {% if kill_switch %}data-confirm="{{ t.status_kill_release_confirm }}"{% endif %}
+    >
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="action" value="{{ 'release' if kill_switch else 'activate' }}">
+      <button
+        type="submit"
+        class="btn btn-sm kill-btn {% if kill_switch %}btn-success{% else %}btn-danger{% endif %}"
+        data-tooltip="{{ t.status_kill_release_btn if kill_switch else t.status_kill_activate_btn }}"
       >
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        {% if kill_switch %}
-          <input type="hidden" name="action" value="release">
-          <button
-            type="submit"
-            class="btn btn-sm btn-secondary"
-            data-confirm="{{ t.status_kill_release_confirm }}"
-            data-tooltip="{{ t.status_kill_release_btn }}"
-          >
-            {{ icon("play", 14) }}
-            <span>{{ t.status_kill_release_btn }}</span>
-          </button>
-        {% else %}
-          <input type="hidden" name="action" value="activate">
-          <button
-            type="submit"
-            class="btn btn-sm btn-danger"
-            data-tooltip="{{ t.status_kill_activate_btn }}"
-          >
-            {{ icon("pause", 14) }}
-            <span>{{ t.status_kill_activate_btn }}</span>
-          </button>
-        {% endif %}
-      </form>
-    </div>
+        <svg class="icon" aria-hidden="true"><use href="#ic-{% if kill_switch %}play{% else %}pause{% endif %}"/></svg>
+        <span>{{ t.status_kill_release_btn if kill_switch else t.status_kill_activate_btn }}</span>
+      </button>
+    </form>
   </article>
-</section>
+</div>
