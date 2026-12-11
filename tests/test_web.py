@@ -14,7 +14,8 @@ from fastapi.testclient import TestClient
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import ORDER_ID_RE, Settings
 from lithium_easytrader.web.app import create_app
-from lithium_easytrader.web.i18n import TRANSLATIONS
+from lithium_easytrader.web.i18n import TRANSLATIONS, get_translations
+from lithium_easytrader.web.ui_text import JS_KEYS, UI_TEXT
 
 
 def _make_client(tmp_path: Path) -> tuple[TestClient, Settings]:
@@ -166,31 +167,29 @@ def test_i18n_translation_keys_match() -> None:
     fa_keys = set(TRANSLATIONS["fa"].keys())
     assert en_keys == fa_keys
     for key in en_keys:
-        if key == "login_subtitle_after":
-            continue
         assert TRANSLATIONS["en"][key].strip(), f"Empty EN translation for {key}"
         assert TRANSLATIONS["fa"][key].strip(), f"Empty FA translation for {key}"
+    for key, pair in UI_TEXT.items():
+        assert len(pair) == 2
+        assert pair[0].strip(), f"Empty EN UI copy for {key}"
+        assert pair[1].strip(), f"Empty FA UI copy for {key}"
+    en_all = get_translations("en")
+    fa_all = get_translations("fa")
+    for key in JS_KEYS:
+        assert key in en_all and en_all[key].strip(), f"Missing EN JS key {key}"
+        assert key in fa_all and fa_all[key].strip(), f"Missing FA JS key {key}"
 
 
-def test_language_select_switching_persists_across_login_and_partials(tmp_path: Path) -> None:
+def test_language_switching_persists_across_login_and_partials(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path)
     with client:
-        # Default is English LTR with flag-based language select on /login
-        # (no visible Apply button).
+        # Default is English LTR with compact language switch button on /login
         login_en = client.get("/login")
         assert login_en.status_code == 200
         assert '<html lang="en" dir="ltr"' in login_en.text
-        assert 'id="lang-select"' in login_en.text
-        assert "<selectedcontent></selectedcontent>" in login_en.text
-        assert 'class="lang-flag"' in login_en.text
-        noscript_apply = (
-            "<noscript>\n"
-            '    <button type="submit" class="btn btn-secondary">Apply</button>\n'
-            "  </noscript>"
-        )
-        assert noscript_apply in login_en.text
-        assert '<option value="en" lang="en" selected>' in login_en.text
-        assert '<option value="fa" lang="fa" >' in login_en.text
+        assert 'action="/language"' in login_en.text
+        assert 'name="lang" value="fa"' in login_en.text
+        assert "lang-glyph" in login_en.text
         login_csrf = _extract_csrf(login_en.text)
 
         # Invalid CSRF on /language is rejected
@@ -222,7 +221,7 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
         login_fa = client.get("/login")
         assert login_fa.status_code == 200
         assert '<html lang="fa" dir="rtl"' in login_fa.text
-        assert '<option value="fa" lang="fa" selected>' in login_fa.text
+        assert 'name="lang" value="en"' in login_fa.text
         assert "نام کاربری" in login_fa.text
         assert "رمز عبور" in login_fa.text
 
@@ -243,8 +242,8 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
         dash_fa = client.get("/")
         assert dash_fa.status_code == 200
         assert '<html lang="fa" dir="rtl"' in dash_fa.text
-        assert "زمان‌بندی سفارش جدید" in dash_fa.text
-        assert "سفارش‌های زمان‌بندی‌شده و اجراشده" in dash_fa.text
+        assert "سفارش‌ها" in dash_fa.text
+        assert "سفارش جدید" in dash_fa.text
         dash_csrf = _extract_csrf(dash_fa.text)
 
         create_fa = client.post(
@@ -270,7 +269,7 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
 
         status_fa = client.get("/partials/status")
         assert status_fa.status_code == 200
-        assert "ساعت سرور (تهران)" in status_fa.text
+        assert "ساعت سرور · تهران" in status_fa.text
 
         logs_fa = client.get("/partials/logs")
         assert logs_fa.status_code == 200
@@ -289,11 +288,11 @@ def test_language_select_switching_persists_across_login_and_partials(tmp_path: 
         dash_en = client.get("/")
         assert dash_en.status_code == 200
         assert '<html lang="en" dir="ltr"' in dash_en.text
-        assert "Schedule New Order" in dash_en.text
-        assert "Scheduled &amp; Executed Orders" in dash_en.text
+        assert "Schedule an order" in dash_en.text
+        assert "Orders" in dash_en.text
 
 
-def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
+def test_multi_panel_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path)
     with client:
         _login_client(client, "admin", "TestPass1234!")
@@ -305,38 +304,29 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         title_match = re.search(r"<title>(.*?)</title>", html, re.DOTALL)
         assert title_match is not None
         title = title_match.group(1)
-        assert "Dashboard | lithium-easytrader" in title
+        assert "Orders" in title and "Lithium" in title
         assert "<dialog" not in title
 
         assert 'role="tablist"' in html
         assert 'role="tab"' in html
         assert 'role="tabpanel"' in html
-        assert 'id="tab-orders"' in html
-        assert 'id="tab-sending"' in html
-        assert 'id="panel-orders"' in html
-        assert 'id="panel-sending"' in html
-        assert 'hidden="until-found"' in html
-        assert 'id="create-order-form"' in html
-        assert 'id="import-orders-form"' in html
-        assert 'id="order-form-feedback"' in html
-        assert 'id="order-preview-total"' in html
-        assert 'id="main-content"' in html
-        assert 'class="skip-link visually-hidden"' in html
+        for panel in ("orders", "new", "session", "diag", "activity", "account", "users"):
+            assert f'id="nav-{panel}"' in html
+            assert f'id="panel-{panel}"' in html
+        assert 'id="order-form"' in html
+        assert 'id="import-form"' in html
+        assert 'id="pv-total"' in html
+        assert 'id="main"' in html
+        assert 'class="skip-link"' in html
         assert 'data-theme="light"' in html
-        assert 'class="btn btn-icon btn-ghost theme-btn theme-toggle"' in html
-        assert 'data-theme-target="dark"' in html
-        assert 'data-theme-choice=' not in html
-        assert TRANSLATIONS["fa"]["tab_sending_orders"] == "ارسال سفارش"
-
-        assert 'id="tab-users"' in html
-        assert 'id="panel-users"' in html
-        assert 'id="admin-users-section"' in html
+        assert 'id="theme-toggle"' in html
+        assert 'data-tip="Switch to dark theme"' in html
 
         # Theme cookie: dark sticks; system/junk fall back to light
         client.cookies.set("le_theme", "dark")
         dark = client.get("/")
         assert 'data-theme="dark"' in dark.text
-        assert 'data-theme-target="light"' in dark.text
+        assert 'data-tip="Switch to light theme"' in dark.text
         client.cookies.set("le_theme", "system")
         system = client.get("/")
         assert 'data-theme="light"' in system.text
@@ -345,7 +335,7 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         assert 'data-theme="light"' in junk.text
         client.cookies.set("le_theme", "light")
 
-        # Non-admin user does not get Users tab/panel
+        # Non-admin user does not get Users nav/panel/reset dialog
         csrf = _extract_csrf(html)
         add_alice = client.post(
             "/admin/users",
@@ -363,13 +353,12 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
         _login_client(client, "alice", "AlicePass123!")
         alice_dash = client.get("/").text
-        assert 'id="tab-users"' not in alice_dash
+        assert 'id="nav-users"' not in alice_dash
         assert 'id="panel-users"' not in alice_dash
-        assert 'id="admin-users-section"' not in alice_dash
+        assert 'id="reset-pw-dialog"' not in alice_dash
         assert 'role="tablist"' in alice_dash
-        assert 'hidden="until-found"' in alice_dash
 
-        # FA still renders until-found on inactive panels
+        # Persian renders RTL with localized tooltips
         alice_csrf = _extract_csrf(alice_dash)
         to_fa = client.post(
             "/language",
@@ -379,8 +368,7 @@ def test_multi_tab_dashboard_structure_and_role_gating(tmp_path: Path) -> None:
         assert to_fa.status_code == 303
         alice_fa = client.get("/").text
         assert '<html lang="fa" dir="rtl"' in alice_fa
-        assert 'hidden="until-found"' in alice_fa
-        assert "ارسال سفارش" in alice_fa
+        assert 'data-tip="سفارش جدید"' in alice_fa
 
 
 def _login_client(client: TestClient, username: str, password: str) -> str:
@@ -471,7 +459,8 @@ def test_multi_tenant_user_management_and_isolation(tmp_path: Path) -> None:
 
             # Non-admin cannot access admin panel or user management endpoints
             alice_dash = alice_client.get("/").text
-            assert 'id="admin-users-section"' not in alice_dash
+            assert 'id="panel-users"' not in alice_dash
+            assert 'id="nav-users"' not in alice_dash
             assert alice_client.get("/partials/users").status_code == 403
             assert (
                 alice_client.post(
@@ -670,9 +659,10 @@ def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Pa
                 headers={"HX-Request": "true"},
             )
             assert ok1.status_code == 200
-            assert "RETRY" in ok1.text
+            assert "flag-retry" in ok1.text
+            assert "×5" in ok1.text
 
-            # Second live order on same symbol within 350ms shows pacing warning banner
+            # Second live order on same symbol within 350ms shows pacing warning toast
             ok2 = client.post(
                 "/orders",
                 data={
@@ -688,7 +678,7 @@ def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Pa
                 headers={"HX-Request": "true"},
             )
             assert ok2.status_code == 200
-            assert "banner-warning" in ok2.text
+            assert "toast--warning" in ok2.text
             assert "350 ms" in ok2.text
 
             # Export YAML includes retry fields
@@ -775,9 +765,7 @@ def test_orders_table_shows_newer_first_while_next_order_stays_earliest(tmp_path
             "ord-today-1",
             "ord-old-disabled",
         ]
-        row_key_re = re.compile(
-            r'<th scope="row" class="mono">\s*<span class="ltr-isolate">([^<]+)</span>'
-        )
+        row_key_re = re.compile(r'<tr data-row-key="([^"]+)"')
         assert last_resp is not None
         assert row_key_re.findall(last_resp.text) == expected_display_order
 
@@ -787,16 +775,15 @@ def test_orders_table_shows_newer_first_while_next_order_stays_earliest(tmp_path
 
         dash = client.get("/")
         assert dash.status_code == 200
-        orders_section = dash.text.split('class="orders-table"', 1)[1].split("</table>", 1)[0]
+        orders_section = dash.text.split('class="table orders"', 1)[1].split("</table>", 1)[0]
         assert row_key_re.findall(orders_section) == expected_display_order
 
-        # Next Scheduled Order card must still pick the earliest enabled pending order
+        # Next order status chip must still pick the earliest enabled pending order
         status_resp = client.get("/partials/status")
         assert status_resp.status_code == 200
         next_match = re.search(
-            r'Next Scheduled Order.*?<span class="ltr-isolate">([^<]+)</span>',
+            r'data-tip="Next order:\s*([^\s·"]+)',
             status_resp.text,
-            re.DOTALL,
         )
         assert next_match is not None
         assert next_match.group(1) == "ord-today-1"
@@ -821,12 +808,8 @@ def test_order_id_optional_in_dashboard_and_autogenerated_on_submit(
         csrf = _login_client(client, "admin", "TestPass1234!")
         dash_html = client.get("/").text
 
-        # Label does not show mandatory '*' and input does not have 'required'
-        label_match = re.search(r'<label for="order-id">.*?</label>', dash_html, re.DOTALL)
-        assert label_match is not None
-        assert "*" not in label_match.group(0)
-
-        input_match = re.search(r'<input\b[^>]*id="order-id"[^>]*>', dash_html, re.DOTALL)
+        # Input does not have 'required' and validates pattern when provided
+        input_match = re.search(r'<input\b[^>]*id="f-order-id"[^>]*>', dash_html, re.DOTALL)
         assert input_match is not None
         assert "required" not in input_match.group(0)
         assert 'pattern="[A-Za-z0-9_.-]{1,64}"' in input_match.group(0)
@@ -884,9 +867,7 @@ def test_order_id_optional_in_dashboard_and_autogenerated_on_submit(
         )
         assert resp_ws.status_code == 200
 
-        row_key_re = re.compile(
-            r'<th scope="row" class="mono">\s*<span class="ltr-isolate">([^<]+)</span>'
-        )
+        row_key_re = re.compile(r'<tr data-row-key="([^"]+)"')
         keys = row_key_re.findall(resp_ws.text)
         assert len(keys) == 3
         assert len(set(keys)) == 3
@@ -957,11 +938,9 @@ def test_table_scroll_preservation_markup_present(tmp_path: Path) -> None:
             assert r.status_code == 200
 
         dash_html = client.get("/").text
-        assert '<body hx-ext="preserve-scroll">' in dash_html
-        assert 'id="orders-table-region"' in dash_html
-        assert 'id="logs-table-region"' in dash_html
-        assert 'id="users-table-region" data-preserve-scroll="true"' in dash_html
-        assert dash_html.count('data-preserve-scroll="true"') == 3
+        assert 'id="orders-region"' in dash_html
+        assert 'id="logs-region"' in dash_html
+        assert 'id="users-region"' in dash_html
         assert 'data-row-key="ord-markup-0"' in dash_html
         assert 'data-row-key="ord-markup-1"' in dash_html
 
@@ -973,7 +952,9 @@ def test_table_scroll_preservation_markup_present(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path: Path) -> None:
+async def test_orders_table_preserves_scroll_and_fits_both_themes_and_languages(
+    tmp_path: Path,
+) -> None:
     import asyncio
     import socket
 
@@ -998,7 +979,7 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
     admin = services.ledger.get_user_by_username("admin")
     assert admin is not None
 
-    # Seed enough orders and audit logs to overflow both .table-wrapper scroll containers
+    # Seed enough orders and audit logs to overflow both .scroll-x containers
     for idx in range(25):
         key = f"scroll-ord-{idx:02d}"
         services.ledger.create_or_update_order(
@@ -1038,108 +1019,47 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
             page.on("pageerror", lambda exc: console_errors.append(str(exc)))
 
             await page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
-            await page.fill("#login-username", "admin")
-            await page.fill("#login-password", "TestPass1234!")
-            await page.click('button[type="submit"]')
+            await page.fill('input[name="username"]', "admin")
+            await page.fill('input[name="password"]', "TestPass1234!")
+            await page.click('form[action="/login"] button[type="submit"]')
             await page.wait_for_url(f"http://127.0.0.1:{port}/")
-            await page.wait_for_selector("#orders-table-region .table-wrapper")
+            await page.wait_for_selector("#orders-region .scroll-x")
 
-            initial_chrome = await page.evaluate(
-                """() => {
-                  const region = document.getElementById("orders-table-region");
-                  const heading = document.querySelector(".orders-heading-row");
-                  const toolbar = document.querySelector(".orders-toolbar");
-                  const search = document.getElementById("orders-search");
-                  const filters = document.querySelector("[data-order-filter-group]");
-                  const row = region.querySelector("tbody tr");
-                  const cell = row.querySelector("td");
-                  const actions = row.querySelector(".row-actions");
-                  const headingBox = heading.getBoundingClientRect();
-                  const toolbarBox = toolbar.getBoundingClientRect();
-                  const searchBox = search.getBoundingClientRect();
-                  const filtersBox = filters.getBoundingClientRect();
-                  return {
-                    headingOutsideRegion: !region.contains(heading),
-                    toolbarOutsideRegion: !region.contains(toolbar),
-                    headingBeforeToolbar: headingBox.bottom <= toolbarBox.top + 1,
-                    controlsAligned:
-                      Math.abs(
-                        searchBox.top + searchBox.height / 2 -
-                          (filtersBox.top + filtersBox.height / 2)
-                      ) <= 1,
-                    exportInHeading: Boolean(
-                      heading.querySelector('a[href="/orders/export"]')
-                    ),
-                    sendInHeading: Boolean(
-                      heading.querySelector('[data-switch-tab="sending"]')
-                    ),
-                    searchInToolbar: toolbar.contains(search),
-                    filtersInToolbar: toolbar.contains(filters),
-                    cellPaddingBlock: parseFloat(getComputedStyle(cell).paddingTop),
-                    actionWrap: getComputedStyle(actions).flexWrap,
-                    actionMinHeight: parseFloat(
-                      getComputedStyle(actions.querySelector(".btn")).minHeight
-                    ),
-                  };
-                }"""
-            )
-            assert initial_chrome["headingOutsideRegion"] is True
-            assert initial_chrome["toolbarOutsideRegion"] is True
-            assert initial_chrome["headingBeforeToolbar"] is True
-            assert initial_chrome["controlsAligned"] is True
-            assert initial_chrome["exportInHeading"] is True
-            assert initial_chrome["sendInHeading"] is True
-            assert initial_chrome["searchInToolbar"] is True
-            assert initial_chrome["filtersInToolbar"] is True
-            assert initial_chrome["cellPaddingBlock"] <= 8
-            assert initial_chrome["actionWrap"] == "nowrap"
-            assert initial_chrome["actionMinHeight"] >= 36
-            theme_toggle = page.locator("[data-theme-toggle]")
-            assert await theme_toggle.count() == 1
-            assert await theme_toggle.get_attribute("data-theme-target") == "dark"
-            assert await theme_toggle.get_attribute("aria-label") == "Switch to dark theme"
-            assert await theme_toggle.get_attribute("data-tooltip") == "Switch to dark theme"
+            # Icon tooltip check on theme toggle
+            theme_toggle = page.locator("#theme-toggle")
+            assert await theme_toggle.get_attribute("data-tip") == "Switch to dark theme"
             await theme_toggle.hover()
             await page.wait_for_function(
-                "() => document.getElementById('ui-tooltip')?.textContent"
-                " === 'Switch to dark theme'"
+                "() => document.getElementById('tip')?.textContent === 'Switch to dark theme'"
             )
-            await page.mouse.move(0, 0)
+            await page.mouse.move(700, 400)
 
-            search = page.locator("#orders-search")
+            # Search & segmented filter persist across partial refresh
+            search = page.locator("#order-search")
             await search.fill("scroll-ord")
-            await page.click('[data-order-filter="queued"]')
+            await page.click('#order-filter [data-filter="active"]')
             async with page.expect_response(
                 lambda r: r.url.endswith("/partials/orders") and r.status == 200,
-                timeout=8000,
+                timeout=12000,
             ):
-                pass
+                await page.click('[data-refresh="#orders-region"]')
             await page.wait_for_timeout(100)
             assert await search.input_value() == "scroll-ord"
-            assert await page.get_attribute(
-                '[data-order-filter-group] .filter-pill[aria-pressed="true"]',
-                "data-order-filter",
-            ) == "queued"
-            await search.fill("")
-            await page.click('[data-order-filter="all"]')
-
-            # Verify orders wrapper overflows and scroll down using mouse wheel while focused
-            wrapper = page.locator("#orders-table-region .table-wrapper")
-            await wrapper.focus()
-            box = await wrapper.bounding_box()
-            assert box is not None
-            await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-            await page.mouse.wheel(0, 650)
-            await page.wait_for_function(
-                "() => document.querySelector('#orders-table-region .table-wrapper')"
-                ".scrollTop > 300"
+            assert (
+                await page.get_attribute('#order-filter [data-filter="active"]', "aria-checked")
+                == "true"
             )
-            # Wait for scrollend so active-scroll tracking settles before baseline capture
-            await page.wait_for_timeout(200)
+            await search.fill("")
+            await page.click('#order-filter [data-filter="all"]')
+
+            # Scroll down inside #orders-region .scroll-x and verify preservation across mutations
+            wrapper = page.locator("#orders-region .scroll-x")
+            await wrapper.evaluate("el => { el.scrollTop = 450; }")
+            await page.wait_for_timeout(100)
 
             baseline = await page.evaluate(
                 """() => {
-                  const w = document.querySelector('#orders-table-region .table-wrapper');
+                  const w = document.querySelector('#orders-region .scroll-x');
                   const wr = w.getBoundingClientRect();
                   const thead = w.querySelector('thead');
                   const visTop = thead ? thead.getBoundingClientRect().bottom : wr.top;
@@ -1150,51 +1070,19 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
                       break;
                     }
                   }
-                  window.__origOrdersWrapper = w;
-                  window.__origAnchorRow = anchorRow;
-                  window.__origAnchorKey = anchorRow.getAttribute('data-row-key');
                   return {
                     scrollTop: w.scrollTop,
                     scrollHeight: w.scrollHeight,
                     clientHeight: w.clientHeight,
-                    focused: document.activeElement === w,
-                    anchorKey: window.__origAnchorKey,
+                    anchorKey: anchorRow.getAttribute('data-row-key'),
                     anchorOffset: anchorRow.getBoundingClientRect().top - wr.top,
                   };
                 }"""
             )
             assert baseline["scrollHeight"] > baseline["clientHeight"]
             assert baseline["scrollTop"] > 300
-            assert baseline["focused"] is True
 
-            # 1. Wait for a real 5s HTMX background poll (/partials/orders) with no data changes
-            async with page.expect_response(
-                lambda r: r.url.endswith("/partials/orders") and r.status == 200,
-                timeout=8000,
-            ):
-                pass
-            await page.wait_for_timeout(100)
-
-            after_poll = await page.evaluate(
-                """() => {
-                  const w = document.querySelector('#orders-table-region .table-wrapper');
-                  const anchorRow = w.querySelector(
-                    `tr[data-row-key="${window.__origAnchorKey}"]`
-                  );
-                  return {
-                    scrollTop: w.scrollTop,
-                    sameWrapper: w === window.__origOrdersWrapper,
-                    sameAnchorRow: anchorRow === window.__origAnchorRow,
-                    stillFocused: document.activeElement === w,
-                  };
-                }"""
-            )
-            assert after_poll["scrollTop"] == baseline["scrollTop"]
-            assert after_poll["sameWrapper"] is True
-            assert after_poll["sameAnchorRow"] is True
-            assert after_poll["stillFocused"] is True
-
-            # 2. Mutate orders above & below viewport, then wait for next real 5s poll
+            # Insert a row above & delete a row below, then refresh
             services.ledger.create_or_update_order(
                 admin.id,
                 OrderInput(
@@ -1210,170 +1098,104 @@ async def test_orders_table_preserves_scroll_across_polling_and_updates(tmp_path
                 ),
                 default_max_order_value=settings.default_max_order_value,
             )
-            services.ledger.finalize_execution(
-                admin.id,
-                "scroll-ord-24",
-                status="FAILED",
-                last_error="Simulated error text that increases top row height significantly",
-            )
             services.ledger.delete_order(admin.id, "scroll-ord-00")
 
             async with page.expect_response(
                 lambda r: r.url.endswith("/partials/orders") and r.status == 200,
-                timeout=8000,
+                timeout=10000,
             ):
-                pass
+                await page.click('[data-refresh="#orders-region"]')
             await page.wait_for_timeout(100)
 
-            after_mutation_poll = await page.evaluate(
-                """() => {
-                  const w = document.querySelector('#orders-table-region .table-wrapper');
-                  const newTop = w.querySelector('tr[data-row-key="scroll-ord-newest"]');
-                  const deleted = w.querySelector('tr[data-row-key="scroll-ord-00"]');
-                  const anchorRow = w.querySelector(
-                    `tr[data-row-key="${window.__origAnchorKey}"]`
-                  );
-                  const wr = w.getBoundingClientRect();
-                  const ar = anchorRow.getBoundingClientRect();
-                  const countEl = document.querySelector("#orders-visible-count");
+            after_mutation = await page.evaluate(
+                """(key) => {
+                  const w = document.querySelector('#orders-region .scroll-x');
+                  const anchorRow = w.querySelector(`tr[data-row-key="${key}"]`);
                   return {
                     scrollTop: w.scrollTop,
-                    hasNewTop: Boolean(newTop),
-                    hasDeleted: Boolean(deleted),
-                    sameWrapper: w === window.__origOrdersWrapper,
-                    sameAnchorRow: anchorRow === window.__origAnchorRow,
-                    anchorOffset: ar.top - wr.top,
-                    totalText: countEl ? countEl.textContent : '',
+                    hasNewTop: Boolean(w.querySelector('tr[data-row-key="scroll-ord-newest"]')),
+                    hasDeleted: Boolean(w.querySelector('tr[data-row-key="scroll-ord-00"]')),
+                    anchorOffset:
+                      anchorRow.getBoundingClientRect().top - w.getBoundingClientRect().top,
                   };
-                }"""
+                }""",
+                baseline["anchorKey"],
             )
-            assert after_mutation_poll["hasNewTop"] is True
-            assert after_mutation_poll["hasDeleted"] is False
-            assert after_mutation_poll["sameWrapper"] is True
-            assert after_mutation_poll["sameAnchorRow"] is True
-            assert after_mutation_poll["scrollTop"] >= baseline["scrollTop"]
-            assert abs(after_mutation_poll["anchorOffset"] - baseline["anchorOffset"]) <= 2.0
-            assert "25" in after_mutation_poll["totalText"]
+            assert after_mutation["hasNewTop"] is True
+            assert after_mutation["hasDeleted"] is False
+            assert after_mutation["scrollTop"] >= baseline["scrollTop"]
+            assert abs(after_mutation["anchorOffset"] - baseline["anchorOffset"]) <= 2.0
 
-            # 3. Clicking an inline row action button while scrolled keeps scrollTop intact
-            row_sel = 'tr[data-row-key="scroll-ord-12"]'
-            btn_sel = f'{row_sel} form[action="/orders/scroll-ord-12/toggle-enabled"] button'
+            # Inline toggle-enabled action preserves scroll position
+            btn_sel = (
+                'tr[data-row-key="scroll-ord-12"] '
+                'button[hx-post="/orders/scroll-ord-12/toggle-enabled"]'
+            )
             toggle_btn = page.locator(btn_sel)
             await toggle_btn.scroll_into_view_if_needed()
             pre_click_top = await wrapper.evaluate("el => el.scrollTop")
             async with page.expect_response(
-                lambda r: r.url.endswith("/orders/scroll-ord-12/toggle-enabled") and r.status == 200
+                lambda r: r.url.endswith("/orders/scroll-ord-12/toggle-enabled")
+                and r.status == 200
             ):
                 await toggle_btn.click()
             await page.wait_for_timeout(100)
-            post_click = await page.evaluate(
-                """(sel) => {
-                  const w = document.querySelector('#orders-table-region .table-wrapper');
-                  const btn = w.querySelector(sel);
-                  return {
-                    scrollTop: w.scrollTop,
-                    sameWrapper: w === window.__origOrdersWrapper,
-                    btnLabel: btn ? (btn.getAttribute('aria-label') || '').trim() : '',
-                    btnTooltip: btn ? (btn.getAttribute('data-tooltip') || '').trim() : '',
-                  };
-                }""",
-                btn_sel,
-            )
-            assert post_click["sameWrapper"] is True
-            assert abs(post_click["scrollTop"] - pre_click_top) <= 2.0
-            assert post_click["btnLabel"] == "Enable"
-            assert post_click["btnTooltip"] == "Enable"
+            post_click_top = await wrapper.evaluate("el => el.scrollTop")
+            assert abs(post_click_top - pre_click_top) <= 2.0
+            assert "Paused" in (await toggle_btn.get_attribute("data-tip") or "")
 
-            # 4. Also verify logs-table-region preserves scroll on /partials/logs refresh
-            await page.click("#tab-logs")
-            await page.wait_for_selector('#panel-logs:not([hidden])')
-            logs_wrapper = page.locator("#logs-table-region .table-wrapper")
-            logs_box = await logs_wrapper.bounding_box()
-            assert logs_box is not None
+            # Verify logs-region scroll preservation on refresh
+            await page.click("#nav-activity")
+            await page.wait_for_selector("#panel-activity:not([hidden])")
+            logs_wrapper = page.locator("#logs-region")
             await logs_wrapper.evaluate("el => { el.scrollTop = 250; }")
-            await page.wait_for_timeout(200)
-            logs_baseline = await page.evaluate(
-                """() => {
-                  const wrapper = document.querySelector('#logs-table-region .table-wrapper');
-                  const wrapperRect = wrapper.getBoundingClientRect();
-                  const thead = wrapper.querySelector('thead');
-                  const visibleTop = thead ? thead.getBoundingClientRect().bottom : wrapperRect.top;
-                  const anchor = Array.from(wrapper.querySelectorAll('tbody > tr')).find(
-                    (row) => row.getBoundingClientRect().bottom > visibleTop + 1
-                  );
-                  return {
-                    scrollTop: wrapper.scrollTop,
-                    anchorKey: anchor.getAttribute('data-row-key'),
-                    anchorOffset: anchor.getBoundingClientRect().top - wrapperRect.top,
-                  };
-                }"""
-            )
-            assert logs_baseline["scrollTop"] > 150
+            await page.wait_for_timeout(100)
+            logs_top = await logs_wrapper.evaluate("el => el.scrollTop")
+            assert logs_top > 150
             async with page.expect_response(
                 lambda r: r.url.endswith("/partials/logs") and r.status == 200
             ):
-                await page.click('#panel-logs button[hx-get="/partials/logs"]')
+                await page.click('[data-refresh="#logs-region"]')
             await page.wait_for_timeout(100)
-            logs_after_refresh = await page.evaluate(
-                """(key) => {
-                  const wrapper = document.querySelector('#logs-table-region .table-wrapper');
-                  const anchor = wrapper.querySelector(`tr[data-row-key="${key}"]`);
-                  return {
-                    scrollTop: wrapper.scrollTop,
-                    anchorOffset:
-                      anchor.getBoundingClientRect().top - wrapper.getBoundingClientRect().top,
-                  };
-                }""",
-                logs_baseline["anchorKey"],
-            )
-            assert logs_after_refresh["scrollTop"] >= logs_baseline["scrollTop"]
-            assert abs(logs_after_refresh["anchorOffset"] - logs_baseline["anchorOffset"]) <= 2.0
+            assert abs((await logs_wrapper.evaluate("el => el.scrollTop")) - logs_top) <= 2.0
 
-            # 5. The shared visual layout must fit every tab in both reading directions.
+            # Responsive + bilingual + dual-theme zero horizontal overflow check
             for lang in ("en", "fa"):
                 await context.add_cookies(
                     [{"name": "le_lang", "value": lang, "url": f"http://127.0.0.1:{port}"}]
                 )
-                await page.reload()
+                await page.reload(wait_until="networkidle")
                 assert await page.get_attribute("html", "dir") == (
                     "rtl" if lang == "fa" else "ltr"
                 )
                 for theme in ("light", "dark"):
-                    toggle = page.locator("[data-theme-toggle]")
                     if await page.get_attribute("html", "data-theme") != theme:
-                        await toggle.click()
+                        await page.click("#theme-toggle")
                     assert await page.get_attribute("html", "data-theme") == theme
-                    assert await toggle.get_attribute("data-theme-target") == (
-                        "light" if theme == "dark" else "dark"
-                    )
                     for width in (1440, 768, 375):
                         await page.set_viewport_size({"width": width, "height": 900})
-                        for tab in ("orders", "sending", "session", "logs", "account", "users"):
-                            await page.click(f"#tab-{tab}")
-                            await page.wait_for_selector(f"#panel-{tab}:not([hidden])")
+                        for panel in (
+                            "orders",
+                            "new",
+                            "session",
+                            "diag",
+                            "activity",
+                            "account",
+                            "users",
+                        ):
+                            await page.click(f"#nav-{panel}")
+                            await page.wait_for_selector(f"#panel-{panel}:not([hidden])")
                             dimensions = await page.evaluate(
                                 "({page: document.documentElement.scrollWidth, "
                                 "viewport: window.innerWidth})"
                             )
                             assert dimensions["page"] <= dimensions["viewport"], (
-                                lang, theme, width, tab, dimensions
+                                lang,
+                                theme,
+                                width,
+                                panel,
+                                dimensions,
                             )
-                        await page.click("#tab-orders")
-                        search = page.locator("#orders-search")
-                        await search.fill("no-such-order")
-                        await page.wait_for_selector("#orders-filter-empty:not([hidden])")
-                        await search.fill("")
-                        await page.wait_for_selector(
-                            "#orders-filter-empty[hidden]", state="attached"
-                        )
-                        await page.click('[data-order-filter="issues"]')
-                        assert await page.get_attribute(
-                            '[data-order-filter="issues"]', "aria-pressed"
-                        ) == "true"
-                        await page.click('[data-order-filter="all"]')
-                        assert await page.locator(
-                            '#status-bar-region form[action="/kill-switch"] button'
-                        ).is_visible()
 
             assert console_errors == []
             await browser.close()

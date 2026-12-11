@@ -1,9 +1,12 @@
 """FastAPI application factory, multi-tenant security middleware, and HTMX dashboard routes."""
 
+import json
 import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime
+from html import escape as html_escape
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
@@ -56,6 +59,7 @@ from .i18n import (
     translate_order_status,
     translate_session_status,
 )
+from .ui_text import JS_KEYS
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +162,58 @@ def _request_theme(request: Request) -> str:
     return "dark" if value == "dark" else "light"
 
 
+def _parse_iso(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _ts_date(value: object) -> str:
+    """ISO timestamp -> 'YYYY-MM-DD' (wall clock as stored, Asia/Tehran)."""
+    dt = _parse_iso(value)
+    return dt.strftime("%Y-%m-%d") if dt else "—"
+
+
+def _ts_time(value: object) -> str:
+    """ISO timestamp -> 'HH:MM:SS' with '.mmm' only when milliseconds are set."""
+    dt = _parse_iso(value)
+    if dt is None:
+        return "—"
+    base = dt.strftime("%H:%M:%S")
+    return f"{base}.{dt.microsecond // 1000:03d}" if dt.microsecond else base
+
+
+def _ts_input(value: object) -> str:
+    """ISO timestamp -> naive value for <input type=datetime-local step=0.001>."""
+    dt = _parse_iso(value)
+    if dt is None:
+        return ""
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    out = dt.strftime(fmt)
+    return f"{out}.{dt.microsecond // 1000:03d}" if dt.microsecond else out
+
+
+def _num(value: object) -> str:
+    """Thousands-separated integer (or '—')."""
+    if value is None or value == "":
+        return "—"
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _js_strings(t: dict[str, str]) -> str:
+    """JSON blob of the strings the browser script needs (safe inside <script>)."""
+    payload = {key: t.get(key, key) for key in JS_KEYS}
+    return json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -194,6 +250,13 @@ def create_app(
         directory=str(TEMPLATES_DIR),
         context_processors=[inject_theme],
     )
+    templates.env.filters.update(
+        ts_date=_ts_date,
+        ts_time=_ts_time,
+        ts_input=_ts_input,
+        num=_num,
+    )
+    templates.env.globals["js_strings"] = _js_strings
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:
@@ -369,7 +432,7 @@ def create_app(
             return RedirectResponse(url="/login", status_code=303)
         if _is_htmx(request):
             return HTMLResponse(
-                f'<div class="banner banner-error" role="alert">{detail}</div>',
+                f'<div class="toast toast--error" role="alert">{html_escape(detail)}</div>',
                 status_code=exc.status_code,
             )
         return JSONResponse({"detail": detail}, status_code=exc.status_code)
@@ -561,7 +624,7 @@ def create_app(
     async def partial_orders(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
-            "partials/orders_table.html",
+            "partials/orders.html",
             dashboard_context(request, user),
         )
 
@@ -569,7 +632,7 @@ def create_app(
     async def partial_status(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
-            "partials/status_bar.html",
+            "partials/status.html",
             dashboard_context(request, user),
         )
 
@@ -577,7 +640,7 @@ def create_app(
     async def partial_logs(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
-            "partials/logs_table.html",
+            "partials/logs.html",
             dashboard_context(request, user),
         )
 
@@ -585,7 +648,7 @@ def create_app(
     async def partial_users(request: Request, user: AdminUser) -> Response:
         return templates.TemplateResponse(
             request,
-            "partials/users_table.html",
+            "partials/users.html",
             dashboard_context(request, user),
         )
 
@@ -593,7 +656,7 @@ def create_app(
     async def partial_account(request: Request, user: CurrentUser) -> Response:
         return templates.TemplateResponse(
             request,
-            "partials/account_settings.html",
+            "partials/account.html",
             dashboard_context(request, user),
         )
 
@@ -607,7 +670,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/orders_table.html",
+                "partials/orders.html",
                 dashboard_context(request, user, flash=flash),
                 status_code=status_code,
             )
@@ -623,7 +686,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/users_table.html",
+                "partials/users.html",
                 dashboard_context(request, user, admin_flash=admin_flash),
                 status_code=status_code,
             )
@@ -639,7 +702,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/account_settings.html",
+                "partials/account.html",
                 dashboard_context(request, user, account_flash=account_flash),
                 status_code=status_code,
             )
@@ -658,7 +721,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/status_bar.html",
+                "partials/status.html",
                 dashboard_context(
                     request,
                     user,
@@ -1057,7 +1120,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/status_bar.html",
+                "partials/status.html",
                 dashboard_context(request, user, flash=flash),
                 status_code=code,
             )
@@ -1087,7 +1150,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/status_bar.html",
+                "partials/status.html",
                 dashboard_context(request, user, flash=flash),
             )
         return RedirectResponse(url="/", status_code=303)
@@ -1122,7 +1185,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/status_bar.html",
+                "partials/status.html",
                 dashboard_context(request, user, flash=flash),
             )
         return RedirectResponse(url="/", status_code=303)
@@ -1162,7 +1225,7 @@ def create_app(
         if _is_htmx(request):
             return templates.TemplateResponse(
                 request,
-                "partials/selectors_result.html",
+                "partials/probes.html",
                 dashboard_context(request, user, flash=flash, probe_results=probes),
             )
         return RedirectResponse(url="/", status_code=303)

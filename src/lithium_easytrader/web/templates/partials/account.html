@@ -1,0 +1,33 @@
+{% from "_macros.html" import icon, toast %}
+<div class="cards-3" data-partial="account">
+  <div class="card profile">
+    <div class="profile-art">
+      <span class="avatar avatar-lg">{{ user.username[:1] | upper }}</span>
+    </div>
+    <strong class="profile-name" dir="ltr">{{ user.username }}</strong>
+    <span class="pill {{ 'tone-accent' if user.is_admin else 'tone-mute' }}">{{ icon('crown' if user.is_admin else 'user') }}{{ t.role_admin if user.is_admin else t.role_user }}</span>
+    <p class="muted small">{{ t.acc_member_since }} <bdi class="mono">{{ user.created_at | ts_date }}</bdi></p>
+  </div>
+
+  <form class="card" method="post" action="/account/telegram" hx-post="/account/telegram" hx-target="#account-region">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="card-head"><span class="badge-ic tone-info">{{ icon('send') }}</span><h2>{{ t.acc_tg }}</h2></div>
+    {% if not telegram_bot_configured %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ t.acc_tg_no_bot }}</span></p>{% endif %}
+    <label class="field">
+      <span class="field-label">{{ t.acc_tg_id }}</span>
+      <input type="text" name="telegram_chat_id" value="{{ user.telegram_chat_id }}" inputmode="numeric" dir="ltr">
+    </label>
+    <p class="hint">{{ t.acc_tg_hint }}</p>
+    <div class="form-foot"><button type="submit" class="btn btn-soft">{{ icon('save') }}<span>{{ t.save }}</span></button></div>
+  </form>
+
+  <form class="card" method="post" action="/account/password" hx-post="/account/password" hx-target="#account-region">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="card-head"><span class="badge-ic tone-accent">{{ icon('lock') }}</span><h2>{{ t.acc_pw }}</h2></div>
+    <label class="field"><span class="field-label">{{ t.cur_pw }}</span><input type="password" name="current_password" required autocomplete="current-password" dir="ltr"></label>
+    <label class="field"><span class="field-label">{{ t.new_pw }}</span><input type="password" name="new_password" required autocomplete="new-password" dir="ltr"></label>
+    <label class="field"><span class="field-label">{{ t.confirm_pw }}</span><input type="password" name="confirm_password" required autocomplete="new-password" dir="ltr"></label>
+    <div class="form-foot"><button type="submit" class="btn btn-soft">{{ icon('check') }}<span>{{ t.update_pw }}</span></button></div>
+  </form>
+</div>
+{% if request.headers.get('hx-request') %}{{ toast(account_flash) }}{% endif %}

@@ -1,0 +1,117 @@
+{% from "_macros.html" import icon, toast, status_tone %}
+{% set active_s = ['PENDING', 'PREWARMING', 'PREWARMED', 'SUBMITTING'] %}
+{% set done_s = ['SUBMITTED', 'DRY_RUN_DONE'] %}
+{% set issue_s = ['FAILED', 'UNKNOWN'] %}
+{% set n_active = orders | selectattr('status', 'in', active_s) | list | length %}
+{% set n_done = orders | selectattr('status', 'in', done_s) | list | length %}
+{% set n_issue = orders | selectattr('status', 'in', issue_s) | list | length %}
+<div data-partial="orders">
+<div class="stats">
+  <button type="button" class="stat tone-info" data-stat-filter="active"><span class="badge-ic">{{ icon('timer') }}</span><div><b class="mono">{{ n_active }}</b><small>{{ t.stat_scheduled }}</small></div></button>
+  <button type="button" class="stat tone-ok" data-stat-filter="done"><span class="badge-ic">{{ icon('check-circle') }}</span><div><b class="mono">{{ n_done }}</b><small>{{ t.stat_done }}</small></div></button>
+  <button type="button" class="stat tone-bad" data-stat-filter="issues"><span class="badge-ic">{{ icon('alert') }}</span><div><b class="mono">{{ n_issue }}</b><small>{{ t.stat_attention }}</small></div></button>
+  <button type="button" class="stat tone-accent" data-stat-filter="all"><span class="badge-ic">{{ icon('layers') }}</span><div><b class="mono">{{ orders | length }}</b><small>{{ t.stat_total }}</small></div></button>
+</div>
+
+{% if orders %}
+<div class="card card-flush">
+<div class="scroll-x">
+<table class="table orders">
+  <thead>
+    <tr>
+      <th scope="col">{{ t.col_status }}</th>
+      <th scope="col">{{ t.col_symbol }}</th>
+      <th scope="col">{{ t.col_side }}</th>
+      <th scope="col" class="num">{{ t.col_qty }}</th>
+      <th scope="col" class="num">{{ t.col_price }}</th>
+      <th scope="col" class="num">{{ t.col_total }}</th>
+      <th scope="col">{{ t.col_when }}</th>
+      <th scope="col">{{ t.col_flags }}</th>
+      <th scope="col" class="end">{{ t.col_actions }}</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for o in orders %}
+    {% set grp = 'active' if o.status in active_s else ('done' if o.status in done_s else ('issues' if o.status in issue_s else 'other')) %}
+    {% set editable = o.status in ['PENDING', 'FAILED', 'CANCELLED'] %}
+    {% set timing = [] %}
+    {% if o.trigger_drift_ms is not none %}{% set _ = timing.append(t.timing_drift ~ ': ' ~ ('%.1f' | format(o.trigger_drift_ms)) ~ ' ms') %}{% endif %}
+    {% if o.exec_duration_ms is not none %}{% set _ = timing.append(t.timing_exec ~ ': ' ~ ('%.0f' | format(o.exec_duration_ms)) ~ ' ms') %}{% endif %}
+    {% if o.submit_attempts %}{% set _ = timing.append(t.timing_attempts ~ ': ' ~ o.submit_attempts) %}{% endif %}
+    <tr data-row-key="{{ o.order_key }}" data-group="{{ grp }}" data-search="{{ (o.symbol ~ ' ' ~ o.order_key ~ ' ' ~ o.notes) | lower }}" class="{{ '' if o.enabled else 'is-paused' }}">
+      <td>
+        <span class="pill tone-{{ status_tone(o.status) }}{% if o.status in ['PREWARMING', 'SUBMITTING'] %} is-live{% endif %}" {% if timing %}data-tip="{{ timing | join(' · ') }}" tabindex="0"{% endif %}>
+          <span class="dot"></span>{{ t_order_status(o.status) }}
+        </span>
+      </td>
+      <td>
+        <div class="sym">
+          <strong><bdi>{{ o.symbol }}</bdi></strong>
+          <small class="mono muted"><bdi>{{ o.order_key }}</bdi></small>
+        </div>
+      </td>
+      <td>
+        <span class="side-tag side-tag--{{ o.side }}">{{ icon('up' if o.side == 'buy' else 'down') }}{{ t.side_buy if o.side == 'buy' else t.side_sell }}</span>
+      </td>
+      <td class="num mono">{{ o.quantity | num }}</td>
+      <td class="num mono">{{ o.price | num }}</td>
+      <td class="num mono strong">{{ (o.quantity * o.price) | num }}</td>
+      <td>
+        <div class="when" dir="ltr">
+          <b class="mono">{{ o.execute_at | ts_time }}</b>
+          <small class="mono muted">{{ o.execute_at | ts_date }}</small>
+        </div>
+      </td>
+      <td>
+        <div class="flags">
+          {% if o.dry_run %}
+          <span class="flag flag-dry" data-tip="{{ t.f_dry }}" tabindex="0">{{ icon('flask') }}</span>
+          {% else %}
+          <span class="flag flag-live" data-tip="{{ t.act_dry_off }}" tabindex="0">{{ icon('zap') }}</span>
+          {% endif %}
+          {% if o.retry_max_attempts > 1 %}
+          <span class="flag flag-retry" data-tip="{{ t.retry_tip | replace('{n}', o.retry_max_attempts|string) | replace('{w}', o.retry_window_ms|string) | replace('{i}', o.retry_interval_ms|string) }}" tabindex="0">{{ icon('repeat') }}<span class="mono" dir="ltr">×{{ o.retry_max_attempts }}</span></span>
+          {% endif %}
+          {% if o.notes %}<span class="flag" data-tip="{{ t.notes }}: {{ o.notes }}" tabindex="0">{{ icon('note') }}</span>{% endif %}
+          {% if o.last_error %}<span class="flag flag-err" data-tip="{{ t.last_error }}: {{ o.last_error }}" tabindex="0">{{ icon('alert') }}</span>{% endif %}
+        </div>
+      </td>
+      <td class="end">
+        <div class="row-actions">
+          {% if o.prewarm_screenshot %}<a class="ib ib-sm" href="/artifacts/{{ o.prewarm_screenshot }}" target="_blank" rel="noopener" data-tip="{{ t.shot_prewarm }}" aria-label="{{ t.shot_prewarm }}">{{ icon('image') }}</a>{% endif %}
+          {% if o.result_screenshot %}<a class="ib ib-sm" href="/artifacts/{{ o.result_screenshot }}" target="_blank" rel="noopener" data-tip="{{ t.shot_result }}" aria-label="{{ t.shot_result }}">{{ icon('eye') }}</a>{% endif %}
+          {% if o.status in ['PENDING', 'PREWARMED', 'FAILED', 'CANCELLED'] %}
+          <button type="button" class="ib ib-sm {{ 'is-on' if o.enabled }}" hx-post="/orders/{{ o.order_key }}/toggle-enabled" hx-target="#orders-region" data-tip="{{ t.act_enabled if o.enabled else t.act_paused }}" aria-label="{{ t.act_enabled if o.enabled else t.act_paused }}">{{ icon('toggle-on' if o.enabled else 'toggle-off') }}</button>
+          {% endif %}
+          {% if editable %}
+          <button type="button" class="ib ib-sm" hx-post="/orders/{{ o.order_key }}/toggle-dry-run" hx-target="#orders-region" data-tip="{{ t.act_dry_on if o.dry_run else t.act_dry_off }}" aria-label="{{ t.act_dry_on if o.dry_run else t.act_dry_off }}">{{ icon('zap' if o.dry_run else 'flask') }}</button>
+          <button type="button" class="ib ib-sm" data-edit='{{ {"order_id": o.order_key, "symbol": o.symbol, "side": o.side, "quantity": o.quantity, "price": o.price, "execute_at": o.execute_at | ts_input, "max_total_value": o.max_total_value, "retry_max_attempts": o.retry_max_attempts, "retry_window_ms": o.retry_window_ms, "retry_interval_ms": o.retry_interval_ms, "enabled": o.enabled, "dry_run": o.dry_run, "notes": o.notes} | tojson }}' data-tip="{{ t.act_edit }}" aria-label="{{ t.act_edit }}">{{ icon('pencil') }}</button>
+          {% endif %}
+          {% if o.status in ['FAILED', 'CANCELLED'] %}
+          <button type="button" class="ib ib-sm" hx-post="/orders/{{ o.order_key }}/reset" hx-target="#orders-region" data-tip="{{ t.act_reset }}" aria-label="{{ t.act_reset }}">{{ icon('undo') }}</button>
+          {% endif %}
+          {% if o.status in ['PENDING', 'PREWARMING', 'PREWARMED'] %}
+          <button type="button" class="ib ib-sm ib-warn" hx-post="/orders/{{ o.order_key }}/cancel" hx-target="#orders-region" hx-confirm="{{ t.confirm_cancel }} ({{ o.order_key }})" data-tip="{{ t.act_cancel }}" aria-label="{{ t.act_cancel }}">{{ icon('ban') }}</button>
+          {% endif %}
+          {% if o.status not in ['SUBMITTING', 'SUBMITTED', 'UNKNOWN'] %}
+          <button type="button" class="ib ib-sm ib-danger" hx-post="/orders/{{ o.order_key }}/delete" hx-target="#orders-region" hx-confirm="{{ t.confirm_delete }} ({{ o.order_key }})" data-tip="{{ t.act_delete }}" aria-label="{{ t.act_delete }}">{{ icon('trash') }}</button>
+          {% endif %}
+        </div>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="empty-filter muted" hidden>{{ icon('search') }}<span>{{ t.no_match }}</span></p>
+</div>
+{% else %}
+<div class="empty">
+  <div class="empty-art">{{ icon('spark') }}</div>
+  <h3>{{ t.empty_orders }}</h3>
+  <p class="muted">{{ t.empty_orders_body }}</p>
+  <a class="btn btn-primary" href="#new" data-new-order>{{ icon('plus') }}<span>{{ t.nav_new }}</span></a>
+</div>
+{% endif %}
+</div>
+{% if request.headers.get('hx-request') %}{{ toast(flash) }}{% endif %}

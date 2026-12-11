@@ -1,0 +1,47 @@
+{% from "_macros.html" import icon %}
+{% macro row(label, value, tone="") -%}
+<div class="kv"><dt>{{ label }}</dt><dd class="{{ tone }}"><bdi>{{ value }}</bdi></dd></div>
+{%- endmacro %}
+{% macro ms(v) -%}{% if v is none %}—{% else %}{{ '%.1f' | format(v) }} {{ t.ms }}{% endif %}{%- endmacro %}
+
+<div class="card">
+  <div class="card-head">
+    <span class="badge-ic tone-{{ 'ok' if clock.synchronized else ('bad' if clock.synchronized is sameas false else 'mute') }}">{{ icon('server') }}</span>
+    <h2>{{ t.diag_os }}</h2>
+  </div>
+  <dl class="kvs">
+    {{ row(t.diag_sync, t.yes if clock.synchronized else (t.no if clock.synchronized is sameas false else t.unknown), 'ok' if clock.synchronized else 'warn') }}
+    {{ row(t.diag_est, ms(clock.estimated_error_ms)) }}
+    {{ row(t.diag_offset, ms(clock.offset_ms)) }}
+    {{ row(t.diag_source, clock_source_display) }}
+  </dl>
+  {% if clock_warning_display %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ clock_warning_display }}</span></p>{% endif %}
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <span class="badge-ic tone-{{ 'ok' if broker_clock.offset_ms is not none else 'mute' }}">{{ icon('bank') }}</span>
+    <h2>{{ t.diag_broker }}</h2>
+    <button type="button" class="ib ib-sm push" hx-post="/diagnostics/broker-clock" hx-target="#status-strip" hx-disabled-elt="this" data-tip="{{ t.diag_probe }}" aria-label="{{ t.diag_probe }}">{{ icon('gauge', 'spin-busy') }}</button>
+  </div>
+  <dl class="kvs">
+    {{ row(t.diag_offset, ms(broker_clock.offset_ms)) }}
+    {{ row(t.diag_rtt, ms(broker_clock.rtt_ms)) }}
+    {{ row(t.diag_source, broker_clock_source_display) }}
+    {{ row(t.diag_checked, (broker_clock.checked_at | ts_date) ~ ' ' ~ (broker_clock.checked_at | ts_time) if broker_clock.checked_at else t.never) }}
+  </dl>
+  {% if broker_clock_warning_display %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ broker_clock_warning_display }}</span></p>{% endif %}
+</div>
+
+<div class="card">
+  <div class="card-head">
+    <span class="badge-ic tone-{{ 'warn' if settings.force_dry_run else 'ok' }}">{{ icon('shield') }}</span>
+    <h2>{{ t.diag_safety }}</h2>
+  </div>
+  <dl class="kvs">
+    {{ row(t.safety_force_dry, t.on if settings.force_dry_run else t.off, 'warn' if settings.force_dry_run else '') }}
+    {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
+    {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}
+    {{ row(t.safety_browser, t.browser_running if browser_running else t.browser_idle, 'ok' if browser_running else '') }}
+  </dl>
+</div>

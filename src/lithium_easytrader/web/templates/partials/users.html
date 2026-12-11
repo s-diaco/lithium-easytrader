@@ -1,0 +1,51 @@
+{% from "_macros.html" import icon, toast, status_tone %}
+<div data-partial="users">
+<table class="table users">
+  <thead>
+    <tr>
+      <th scope="col">{{ t.col_user }}</th>
+      <th scope="col">{{ t.u_role }}</th>
+      <th scope="col">{{ t.col_state }}</th>
+      <th scope="col">{{ t.col_session }}</th>
+      <th scope="col" class="num">{{ t.col_orders }}</th>
+      <th scope="col">{{ t.col_created }}</th>
+      <th scope="col" class="end">{{ t.col_actions }}</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for u in users_list %}
+    {% set me = u.id == user.id %}
+    {% set sess = u.session_status if user_sessions.get(u.id) else ('expired' if u.session_status == 'expired' else 'missing') %}
+    <tr data-row-key="{{ u.id }}" class="{{ '' if u.enabled else 'is-paused' }}">
+      <td>
+        <div class="who">
+          <span class="avatar avatar-sm">{{ u.username[:1] | upper }}</span>
+          <span><strong dir="ltr">{{ u.username }}</strong>{% if me %} <small class="muted">({{ t.u_you }})</small>{% endif %}
+            {% if u.telegram_chat_id %}<small class="muted tg" data-tip="{{ t.acc_tg_id }}: {{ u.telegram_chat_id }}" tabindex="0">{{ icon('send') }}</small>{% endif %}
+            {% if u.kill_switch %}<small class="tg tone-bad" data-tip="{{ t.u_kill }}" tabindex="0">{{ icon('octagon') }}</small>{% endif %}
+          </span>
+        </div>
+      </td>
+      <td><span class="pill {{ 'tone-accent' if u.is_admin else 'tone-mute' }}">{{ icon('crown' if u.is_admin else 'user') }}{{ t.role_admin if u.is_admin else t.role_user }}</span></td>
+      <td><span class="pill tone-{{ 'ok' if u.enabled else 'mute' }}"><span class="dot"></span>{{ t.u_active if u.enabled else t.u_disabled }}</span></td>
+      <td><span class="pill tone-{{ status_tone(sess) }}"><span class="dot"></span>{{ user_session_displays.get(u.id, sess) }}</span></td>
+      <td class="num mono">{{ user_order_counts.get(u.id, 0) }}</td>
+      <td><small class="mono muted" dir="ltr">{{ u.created_at | ts_date }}</small></td>
+      <td class="end">
+        <div class="row-actions">
+          {% if not me %}
+          <button type="button" class="ib ib-sm {{ 'is-on' if u.enabled }}" hx-post="/admin/users/{{ u.id }}/toggle-enabled" hx-target="#users-region" data-tip="{{ t.u_disable if u.enabled else t.u_enable }}" aria-label="{{ t.u_disable if u.enabled else t.u_enable }}">{{ icon('power') }}</button>
+          <button type="button" class="ib ib-sm" hx-post="/admin/users/{{ u.id }}/toggle-role" hx-target="#users-region" data-tip="{{ t.u_demote if u.is_admin else t.u_promote }}" aria-label="{{ t.u_demote if u.is_admin else t.u_promote }}">{{ icon('crown') }}</button>
+          {% endif %}
+          <button type="button" class="ib ib-sm" data-reset-pw="/admin/users/{{ u.id }}/reset-password" data-reset-user="{{ u.username }}" data-tip="{{ t.u_reset_pw }}" aria-label="{{ t.u_reset_pw }}">{{ icon('key') }}</button>
+          {% if not me %}
+          <button type="button" class="ib ib-sm ib-danger" hx-post="/admin/users/{{ u.id }}/delete" hx-target="#users-region" hx-confirm="{{ t.u_confirm_delete }} ({{ u.username }})" data-tip="{{ t.u_delete }}" aria-label="{{ t.u_delete }}">{{ icon('trash') }}</button>
+          {% endif %}
+        </div>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+{% if request.headers.get('hx-request') %}{{ toast(admin_flash) }}{% endif %}

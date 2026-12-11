@@ -1,0 +1,29 @@
+{# Small, reusable template helpers. #}
+
+{% macro icon(name, cls="") -%}
+<svg class="i {{ cls }}" aria-hidden="true" focusable="false"><use href="#i-{{ name }}"></use></svg>
+{%- endmacro %}
+
+{% macro toast(flash) -%}
+{%- if flash -%}
+<div hx-swap-oob="beforeend:#toasts">
+  <div class="toast toast--{{ flash[0] }}" role="{{ 'alert' if flash[0] == 'error' else 'status' }}">
+    {{ icon({'success': 'check-circle', 'warning': 'alert', 'error': 'x-circle'}.get(flash[0], 'info')) }}
+    <p>{{ flash[1] }}</p>
+  </div>
+</div>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro status_tone(status) -%}
+{{ {
+  'PENDING': 'info', 'PREWARMING': 'accent', 'PREWARMED': 'accent',
+  'SUBMITTING': 'warn', 'SUBMITTED': 'ok', 'DRY_RUN_DONE': 'teal',
+  'FAILED': 'bad', 'UNKNOWN': 'warn', 'CANCELLED': 'mute',
+  'valid': 'ok', 'expired': 'bad', 'missing': 'warn', 'unknown': 'mute',
+}.get(status, 'mute') }}
+{%- endmacro %}
+
+{% macro session_icon(status) -%}
+{{ {'valid': 'check-circle', 'expired': 'x-circle', 'missing': 'alert'}.get(status, 'help') }}
+{%- endmacro %}

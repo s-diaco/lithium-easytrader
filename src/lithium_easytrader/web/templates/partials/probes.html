@@ -1,0 +1,16 @@
+{% from "_macros.html" import icon, toast %}
+<div data-partial="probes">
+{% if probe_results %}
+<ul class="probes">
+  {% for p in probe_results %}
+  <li class="probe {{ 'is-ok' if p.count else 'is-miss' }}">
+    {{ icon('check-circle' if p.count else 'x-circle') }}
+    <span class="probe-group">{{ p.group }}</span>
+    <code dir="ltr" class="clip" {% if p.matched_selector %}data-tip="{{ p.matched_selector }}" tabindex="0"{% endif %}>{{ p.matched_selector or t.sel_none }}</code>
+    <span class="probe-count mono" data-tip="{{ t.sel_count }}">×{{ p.count }}</span>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+</div>
+{% if request.headers.get('hx-request') %}{{ toast(flash) }}{% endif %}
