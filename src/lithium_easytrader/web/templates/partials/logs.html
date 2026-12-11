@@ -1,0 +1,30 @@
+{% from "_macros.html" import icon %}
+<div data-partial="logs">
+{% if logs %}
+<table class="table logs">
+  <thead>
+    <tr>
+      <th scope="col">{{ t.log_time }}</th>
+      <th scope="col">{{ t.log_level }}</th>
+      <th scope="col">{{ t.log_event }}</th>
+      <th scope="col">{{ t.log_order }}</th>
+      <th scope="col">{{ t.log_details }}</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for log in logs %}
+    {% set lv = (log.level or 'INFO') | upper %}
+    <tr data-row-key="{{ log.id }}">
+      <td><div class="when" dir="ltr"><b class="mono">{{ log.created_at | ts_time }}</b><small class="mono muted">{{ log.created_at | ts_date }}</small></div></td>
+      <td><span class="pill tone-{{ {'ERROR': 'bad', 'CRITICAL': 'bad', 'WARNING': 'warn', 'WARN': 'warn'}.get(lv, 'info') }}"><span class="dot"></span>{{ lv }}</span></td>
+      <td><code class="evt" dir="ltr">{{ log.event }}</code></td>
+      <td>{% if log.order_key %}<span class="mono" dir="ltr">{{ log.order_key }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+      <td class="details">{% if log.details_json %}<code class="clip" dir="ltr" data-tip="{{ log.details_json }}" tabindex="0">{{ log.details_json }}</code>{% else %}<span class="muted">—</span>{% endif %}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<div class="empty empty-sm"><div class="empty-art">{{ icon('scroll') }}</div><p class="muted">{{ t.empty_logs }}</p></div>
+{% endif %}
+</div>

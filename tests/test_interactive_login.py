@@ -447,9 +447,9 @@ def test_interactive_login_http_ws_security_and_e2e_browser_flow(
 
         # CSP allows ws:/wss: connect-src and dashboard includes interactive dialog
         dash_html = client.get("/").text
-        assert 'id="open-interactive-login-btn"' in dash_html
-        assert 'id="easytrader-login-dialog"' in dash_html
-        assert 'id="easytrader-login-canvas"' in dash_html
+        assert 'id="live-start"' in dash_html
+        assert 'id="live-dialog"' in dash_html
+        assert 'id="live-canvas"' in dash_html
         assert 'action="/session/upload"' in dash_html
         resp_hdrs = client.get("/health").headers["Content-Security-Policy"]
         assert "connect-src 'self' ws: wss:" in resp_hdrs

@@ -1,0 +1,13 @@
+{% from "_macros.html" import icon, status_tone, session_icon %}
+{% set tone = status_tone(session_health.status) %}
+<div class="sess tone-{{ tone }}">
+  <div class="sess-ring">{{ icon(session_icon(session_health.status)) }}</div>
+  <div class="sess-body">
+    <small class="eyebrow">{{ t.sess_title }}</small>
+    <strong class="sess-status">{{ session_health.status_display }}</strong>
+    <p class="sess-detail">{{ session_health.detail_display }}</p>
+    <p class="sess-meta muted">{{ icon('clock') }}<span>{{ t.sess_checked }}:</span>
+      <bdi class="mono">{% if session_health.checked_at %}{{ session_health.checked_at | ts_date }} {{ session_health.checked_at | ts_time }}{% else %}{{ t.never }}{% endif %}</bdi>
+    </p>
+  </div>
+</div>

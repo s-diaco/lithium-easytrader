@@ -1,896 +1,324 @@
-{% extends "base.html" %}
-{% from "partials/icons.html" import icon %}
-{% block title %}{{ t.dashboard_page_title }}{% endblock %}
-
+{% extends "layout.html" %}
+{% from "_macros.html" import icon %}
+{% block title %}{{ t.nav_orders }}{% endblock %}
+{% block body_class %}app{% endblock %}
+{% block body_attrs %}hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}' data-server-ms="{{ server_epoch_ms }}" data-min-interval="{{ settings.min_symbol_order_interval_ms }}" data-cap="{{ settings.default_max_order_value }}"{% endblock %}
 {% block body %}
-<header class="topbar">
-  <div class="container topbar-inner">
-    <div class="brand">
-      <div class="brand-mark">
-        <img src="/static/lithium.png" alt="" class="app-logo" width="28" height="28">
-      </div>
-      <div class="brand-meta">
-        <h1 dir="ltr">{{ t.app_name }}</h1>
-        <div class="brand-pills">
-          <span class="badge badge-neutral" dir="ltr">d.easytrader.ir</span>
-          {% if settings.force_dry_run %}
-          <span class="badge badge-warning">{{ t.badge_force_dry_run }}</span>
-          {% else %}
-          <span class="badge badge-danger">{{ t.badge_live_allowed }}</span>
-          {% endif %}
-        </div>
-      </div>
-    </div>
+<a href="#main" class="skip-link">{{ t.skip_to_content }}</a>
 
-    <nav aria-label="{{ t.nav_account_label }}" class="topbar-actions">
-      {% set current_theme = theme | default('light') %}
-      {% set theme_target = 'light' if current_theme == 'dark' else 'dark' %}
-      <button
-        type="button"
-        class="btn btn-icon btn-ghost theme-btn theme-toggle"
-        data-theme-toggle
-        data-theme-target="{{ theme_target }}"
-        data-label-light="{{ t.theme_toggle_to_light }}"
-        data-label-dark="{{ t.theme_toggle_to_dark }}"
-        aria-pressed="{{ 'true' if current_theme == 'dark' else 'false' }}"
-        aria-label="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
-        data-tooltip="{{ t.theme_toggle_to_light if current_theme == 'dark' else t.theme_toggle_to_dark }}"
-      >
-        <span class="theme-icon-wrap" data-theme-icon="light"{% if theme_target != 'light' %} hidden{% endif %}>{{ icon("sun", 17) }}</span>
-        <span class="theme-icon-wrap" data-theme-icon="dark"{% if theme_target != 'dark' %} hidden{% endif %}>{{ icon("moon", 17) }}</span>
-      </button>
-
-      {% include "partials/language_select.html" %}
-
-      <div class="user-chip" data-tooltip="{{ t.signed_in_as }} {{ user.username }}">
-        <span class="user-avatar" aria-hidden="true">{{ user.username[:1] | upper }}</span>
-        <strong dir="ltr">{{ user.username }}</strong>
-        {% if user.is_admin %}
-        <span class="badge badge-info">{{ t.badge_admin }}</span>
-        {% endif %}
-      </div>
-
-      <form action="/logout" method="POST">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button
-          type="submit"
-          class="btn btn-icon btn-ghost icon-danger"
-          aria-label="{{ t.logout }}"
-          data-tooltip="{{ t.logout }}"
-        >
-          {{ icon("logout", 17) }}
-        </button>
-      </form>
+{# ------------------------------------------------------------- Rail #}
+<aside class="rail">
+  <div class="rail-inner">
+    <a href="#orders" class="rail-logo" data-tip="{{ t.app_name }} — {{ t.brand_tag }}" data-tip-side="end" aria-label="{{ t.app_name }}">
+      <img src="/static/lithium.png" alt="" width="34" height="34">
+    </a>
+    <nav class="rail-nav" role="tablist" aria-label="{{ t.nav_label }}">
+      {% set nav = [
+        ('orders', 'orders', t.nav_orders),
+        ('new', 'plus', t.nav_new),
+        ('session', 'key', t.nav_session),
+        ('diag', 'pulse', t.nav_diag),
+        ('activity', 'scroll', t.nav_activity),
+        ('account', 'user', t.nav_account),
+      ] %}
+      {% if user.is_admin %}{% set nav = nav + [('users', 'users', t.nav_users)] %}{% endif %}
+      {% for key, ic, label in nav %}
+      <a href="#{{ key }}" class="rail-btn" role="tab" id="nav-{{ key }}" aria-controls="panel-{{ key }}" aria-selected="{{ 'true' if loop.first else 'false' }}" data-panel="{{ key }}" data-tip="{{ label }}" data-tip-side="end" aria-label="{{ label }}">
+        {{ icon(ic) }}
+        {% if key == 'session' %}<span class="rail-dot tone-{{ {'valid':'ok','expired':'bad','missing':'warn'}.get(session_health.status, 'mute') }}" id="rail-session-dot"></span>{% endif %}
+      </a>
+      {% endfor %}
     </nav>
-  </div>
-</header>
-
-<main id="main-content" class="container main-stack">
-  <div id="status-bar-region"
-       hx-get="/partials/status"
-       hx-trigger="every 5s"
-       hx-swap="innerHTML">
-    {% include "partials/status_bar.html" %}
-  </div>
-
-  <div class="workspace-tabs">
-    <div class="tablist-scroll" data-scroll-fade>
-      <div role="tablist" aria-label="{{ t.tabs_nav_label }}" class="tablist">
-        <button
-          type="button"
-          role="tab"
-          id="tab-orders"
-          aria-controls="panel-orders"
-          aria-selected="true"
-          tabindex="0"
-          data-tab="orders"
-        >
-          {{ icon("list-ordered", 15) }}
-          <span>{{ t.tab_orders }}</span>
-          <span id="orders-tab-count" class="tab-count ltr-isolate">{{ orders | length }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-sending"
-          aria-controls="panel-sending"
-          aria-selected="false"
-          tabindex="-1"
-          data-tab="sending"
-        >
-          {{ icon("send", 15) }}
-          <span>{{ t.tab_sending_orders }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-session"
-          aria-controls="panel-session"
-          aria-selected="false"
-          tabindex="-1"
-          data-tab="session"
-        >
-          {{ icon("terminal", 15) }}
-          <span>{{ t.tab_session }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-logs"
-          aria-controls="panel-logs"
-          aria-selected="false"
-          tabindex="-1"
-          data-tab="logs"
-        >
-          {{ icon("scroll-text", 15) }}
-          <span>{{ t.tab_logs }}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          id="tab-account"
-          aria-controls="panel-account"
-          aria-selected="false"
-          tabindex="-1"
-          data-tab="account"
-        >
-          {{ icon("user", 15) }}
-          <span>{{ t.tab_account }}</span>
-        </button>
-        {% if user.is_admin %}
-        <button
-          type="button"
-          role="tab"
-          id="tab-users"
-          aria-controls="panel-users"
-          aria-selected="false"
-          tabindex="-1"
-          data-tab="users"
-        >
-          {{ icon("users", 15) }}
-          <span>{{ t.tab_users }}</span>
-        </button>
-        {% endif %}
-      </div>
-    </div>
-
-    <div class="tab-panels">
-      <div
-        role="tabpanel"
-        id="panel-orders"
-        aria-labelledby="tab-orders"
-        data-tab="orders"
-      >
-        <div class="tab-panel-inner stack orders-panel">
-          <header class="orders-heading-row">
-            <div class="orders-heading">
-              <h2 id="orders-heading">{{ t.orders_heading }}</h2>
-              <span
-                id="orders-visible-count"
-                class="count-pill"
-                data-orders-total-template="{{ t.orders_total }}"
-              >{{ t.orders_total.format(count=orders | length) }}</span>
-            </div>
-            <div class="orders-heading-actions">
-              <a
-                href="/orders/export"
-                class="btn btn-icon btn-secondary"
-                aria-label="{{ t.export_yaml }}"
-                data-tooltip="{{ t.export_yaml }}"
-              >
-                {{ icon("download", 16) }}
-              </a>
-              <button type="button" class="btn btn-primary" data-switch-tab="sending">
-                {{ icon("plus", 15) }}
-                <span>{{ t.btn_sending_orders }}</span>
-              </button>
-            </div>
-          </header>
-
-          <div class="orders-toolbar">
-            <div class="search-field">
-              <span class="search-icon" aria-hidden="true">{{ icon("search", 15) }}</span>
-              <label class="visually-hidden" for="orders-search">{{ t.search_orders_placeholder }}</label>
-              <input
-                type="search"
-                id="orders-search"
-                class="orders-search"
-                dir="auto"
-                placeholder="{{ t.search_orders_placeholder }}"
-                autocomplete="off"
-              >
-            </div>
-            <div class="filter-pills" role="group" aria-label="{{ t.tab_orders }}" data-order-filter-group>
-              <button type="button" class="filter-pill" data-order-filter="all" aria-pressed="true">{{ t.filter_all }}</button>
-              <button type="button" class="filter-pill" data-order-filter="queued" aria-pressed="false">{{ t.filter_queued }}</button>
-              <button type="button" class="filter-pill" data-order-filter="done" aria-pressed="false">{{ t.filter_done }}</button>
-              <button type="button" class="filter-pill" data-order-filter="issues" aria-pressed="false">{{ t.filter_issues }}</button>
-            </div>
-          </div>
-
-          <p id="orders-filter-empty" class="muted empty-filter-msg" hidden>{{ t.filter_no_matches }}</p>
-
-          <div id="orders-table-region"
-               hx-get="/partials/orders"
-               hx-trigger="every 5s"
-               hx-swap="innerHTML"
-               data-preserve-scroll="true">
-            {% include "partials/orders_table.html" %}
-          </div>
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        id="panel-sending"
-        aria-labelledby="tab-sending"
-        data-tab="sending"
-        hidden="until-found"
-      >
-        <div class="tab-panel-inner sending-layout">
-          <article class="panel-card">
-            <h2 id="create-order-heading">{{ t.create_order_heading }}</h2>
-            <div id="order-form-feedback" aria-live="polite"></div>
-            <form
-              id="create-order-form"
-              action="/orders"
-              method="POST"
-              hx-post="/orders"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-              aria-labelledby="create-order-heading"
-              class="stack"
-              data-default-cap="{{ settings.default_max_order_value }}"
-              data-preview-enter="{{ t.preview_enter_qty_price }}"
-              data-preview-irr="{{ t.preview_total_irr }}"
-              data-preview-toman="{{ t.preview_total_toman }}"
-              data-preview-cap-ok="{{ t.preview_cap_ok }}"
-              data-preview-cap-exceeded="{{ t.preview_cap_exceeded }}"
-              data-preview-mode-dry="{{ t.preview_mode_dry }}"
-              data-preview-mode-live="{{ t.preview_mode_live }}"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-
-              <div class="field-row">
-                <div class="field">
-                  <label for="order-id">{{ t.order_id_label }}</label>
-                  <span id="order-id-hint" class="hint">{{ t.order_id_hint }} <code>_</code>{{ t.list_sep }} <code>.</code>{{ t.list_sep }} <code>-</code></span>
-                  <input
-                    type="text"
-                    id="order-id"
-                    name="order_id"
-                    dir="ltr"
-                    pattern="[A-Za-z0-9_.-]{1,64}"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                    aria-describedby="order-id-hint"
-                    data-error="order-id-err"
-                    placeholder="{{ t.order_id_placeholder }}"
-                  >
-                  <div id="order-id-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.order_id_err }}
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label for="order-symbol">{{ t.symbol_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <span id="order-symbol-hint" class="hint">{{ t.symbol_hint }}</span>
-                  <input
-                    type="text"
-                    id="order-symbol"
-                    name="symbol"
-                    dir="auto"
-                    required
-                    maxlength="32"
-                    aria-describedby="order-symbol-hint"
-                    data-error="order-symbol-err"
-                    placeholder="{{ t.symbol_placeholder }}"
-                  >
-                  <div id="order-symbol-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.symbol_err }}
-                  </div>
-                </div>
-              </div>
-
-              <fieldset class="radio-fieldset">
-                <legend>{{ t.side_legend }} <span class="req" aria-hidden="true">*</span></legend>
-                <div class="segmented-group">
-                  <div class="segmented-option segmented-buy">
-                    <input type="radio" id="side-buy" name="side" value="buy" checked required>
-                    <label for="side-buy">{{ t.side_buy }}</label>
-                  </div>
-                  <div class="segmented-option segmented-sell">
-                    <input type="radio" id="side-sell" name="side" value="sell">
-                    <label for="side-sell">{{ t.side_sell }}</label>
-                  </div>
-                </div>
-              </fieldset>
-
-              <div class="field-row">
-                <div class="field">
-                  <label for="order-qty">{{ t.qty_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <input
-                    type="number"
-                    id="order-qty"
-                    name="quantity"
-                    dir="ltr"
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    required
-                    data-error="order-qty-err"
-                  >
-                  <div id="order-qty-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.qty_err }}
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label for="order-price">{{ t.price_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <input
-                    type="number"
-                    id="order-price"
-                    name="price"
-                    dir="ltr"
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    required
-                    data-error="order-price-err"
-                  >
-                  <div id="order-price-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.price_err }}
-                  </div>
-                </div>
-              </div>
-
-              <div class="order-preview" aria-live="polite">
-                <div class="order-preview-heading">{{ t.preview_heading }}</div>
-                <div id="order-preview-total" class="order-preview-body">
-                  <span class="muted">{{ t.preview_enter_qty_price }}</span>
-                </div>
-              </div>
-
-              <div class="field-row">
-                <div class="field">
-                  <label for="order-execute-at">{{ t.exec_at_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <span id="exec-hint" class="hint">{{ t.exec_at_hint }} <code dir="ltr">YYYY-MM-DDTHH:MM:SS+03:30</code> {{ t.exec_at_hint_ms }}</span>
-                  <input
-                    type="text"
-                    id="order-execute-at"
-                    name="execute_at"
-                    dir="ltr"
-                    value="{{ default_execute_at }}"
-                    required
-                    aria-describedby="exec-hint"
-                    data-error="order-exec-err"
-                  >
-                  <div id="order-exec-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.exec_at_err }}
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label for="order-cap">{{ t.cap_label }}</label>
-                  <span id="cap-hint" class="hint">{{ t.cap_hint_before }} <span class="ltr-isolate">{{ "{:,}".format(settings.default_max_order_value) }}</span> {{ t.cap_hint_after }}</span>
-                  <input
-                    type="number"
-                    id="order-cap"
-                    name="max_total_value"
-                    dir="ltr"
-                    min="1"
-                    step="1"
-                    inputmode="numeric"
-                    aria-describedby="cap-hint"
-                  >
-                </div>
-              </div>
-
-              <div class="field">
-                <label for="order-notes">{{ t.notes_label }}</label>
-                <input type="text" id="order-notes" name="notes" dir="auto" maxlength="500" placeholder="{{ t.notes_placeholder }}">
-              </div>
-
-              <fieldset class="checkbox-fieldset">
-                <legend>{{ t.flags_legend }}</legend>
-                <div class="checkbox-grid">
-                  <label class="checkbox-card" for="order-dry-run">
-                    <input type="checkbox" id="order-dry-run" name="dry_run" value="true" checked>
-                    <span>{{ t.flag_dry_run }}</span>
-                  </label>
-                  <label class="checkbox-card" for="order-enabled">
-                    <input type="checkbox" id="order-enabled" name="enabled" value="true" checked>
-                    <span>{{ t.flag_enabled }}</span>
-                  </label>
-                </div>
-              </fieldset>
-
-              <details class="inline-details">
-                <summary class="btn btn-sm btn-secondary">{{ icon("zap", 14) }} <span>{{ t.retry_legend }}</span></summary>
-                <div class="details-body field-row field-row-3">
-                  <div class="field">
-                    <label for="retry-max-attempts">{{ t.retry_attempts_label }}</label>
-                    <span class="hint">{{ t.retry_attempts_hint }}</span>
-                    <input
-                      type="number"
-                      id="retry-max-attempts"
-                      name="retry_max_attempts"
-                      dir="ltr"
-                      min="1"
-                      max="{{ settings.max_allowed_retry_attempts }}"
-                      step="1"
-                      inputmode="numeric"
-                      value="{{ settings.default_retry_max_attempts }}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="retry-window-ms">{{ t.retry_window_label }}</label>
-                    <span class="hint">{{ t.retry_window_hint.format(max=settings.max_allowed_retry_window_ms) }}</span>
-                    <input
-                      type="number"
-                      id="retry-window-ms"
-                      name="retry_window_ms"
-                      dir="ltr"
-                      min="0"
-                      max="{{ settings.max_allowed_retry_window_ms }}"
-                      step="50"
-                      inputmode="numeric"
-                      value="{{ settings.default_retry_window_ms }}"
-                    >
-                  </div>
-                  <div class="field">
-                    <label for="retry-interval-ms">{{ t.retry_interval_label }}</label>
-                    <span class="hint">{{ t.retry_interval_hint.format(min=settings.min_symbol_order_interval_ms) }}</span>
-                    <input
-                      type="number"
-                      id="retry-interval-ms"
-                      name="retry_interval_ms"
-                      dir="ltr"
-                      min="{{ settings.min_symbol_order_interval_ms }}"
-                      max="5000"
-                      step="10"
-                      inputmode="numeric"
-                      value="{{ settings.default_retry_interval_ms }}"
-                    >
-                  </div>
-                </div>
-              </details>
-
-              <div class="actions-row">
-                <button type="submit" class="btn btn-primary">{{ icon("check", 15) }} <span>{{ t.save_order }}</span></button>
-              </div>
-            </form>
-          </article>
-
-          <article class="panel-card panel-card-side">
-            <h2 id="import-heading">{{ t.import_heading }} <code dir="ltr">orders.yaml</code></h2>
-            <form
-              id="import-orders-form"
-              action="/orders/import"
-              method="POST"
-              enctype="multipart/form-data"
-              hx-post="/orders/import"
-              hx-encoding="multipart/form-data"
-              hx-target="#orders-table-region"
-              hx-swap="innerHTML"
-              aria-labelledby="import-heading"
-              class="stack"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <div class="field">
-                <label for="orders-yaml-file">{{ t.import_file_label }}</label>
-                <input type="file" id="orders-yaml-file" name="orders_file" accept=".yaml,.yml" required>
-              </div>
-              <button type="submit" class="btn btn-secondary">{{ icon("upload", 15) }} <span>{{ t.import_btn }}</span></button>
-            </form>
-          </article>
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        id="panel-session"
-        aria-labelledby="tab-session"
-        data-tab="session"
-        hidden="until-found"
-      >
-        <div class="tab-panel-inner panel-two-col">
-          <article class="panel-card stack">
-            <h2 id="session-heading">{{ t.session_heading }}</h2>
-            <p class="muted">{{ t.session_interactive_desc }}</p>
-
-            <div class="actions-row">
-              <button type="button" id="open-interactive-login-btn" class="btn btn-primary">
-                {{ icon("globe", 15) }}
-                <span>{{ t.interactive_login_btn }}</span>
-              </button>
-              <button
-                type="button"
-                class="btn btn-secondary"
-                hx-post="/session/check"
-                hx-target="#status-bar-region"
-                hx-swap="innerHTML"
-                hx-vals='{"csrf_token": "{{ csrf_token }}"}'
-              >
-                {{ icon("shield-check", 15) }}
-                <span>{{ t.verify_session_btn }}</span>
-              </button>
-            </div>
-
-            <div id="interactive-login-feedback" aria-live="polite"></div>
-
-            <details class="inline-details session-advanced-details">
-              <summary class="btn btn-sm btn-secondary">{{ icon("upload", 14) }} <span>{{ t.interactive_advanced_summary }}</span></summary>
-              <div class="details-body stack">
-                <p class="muted">
-                  {{ t.session_desc_1 }} <code dir="ltr">lithium-easytrader login</code> {{ t.session_desc_2 }} <code dir="ltr">storage_state.json</code> {{ t.session_desc_3 }}
-                </p>
-                <form
-                  action="/session/upload"
-                  method="POST"
-                  enctype="multipart/form-data"
-                  hx-post="/session/upload"
-                  hx-encoding="multipart/form-data"
-                  hx-target="#status-bar-region"
-                  hx-swap="innerHTML"
-                  aria-labelledby="session-heading"
-                  class="stack"
-                >
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <div class="field">
-                    <label for="state-file">{{ t.upload_state_label }} <code dir="ltr">storage_state.json</code></label>
-                    <input type="file" id="state-file" name="state_file" accept=".json,application/json" required>
-                  </div>
-                  <div class="actions-row">
-                    <button type="submit" class="btn btn-secondary">{{ icon("upload", 15) }} <span>{{ t.upload_session_btn }}</span></button>
-                  </div>
-                </form>
-              </div>
-            </details>
-          </article>
-
-          <article class="panel-card stack">
-            <h2 id="diag-heading">{{ t.diag_heading }}</h2>
-            <form
-              action="/diagnostics/selectors"
-              method="POST"
-              hx-post="/diagnostics/selectors"
-              hx-target="#selectors-result-region"
-              hx-swap="innerHTML"
-              aria-labelledby="diag-heading"
-              class="stack"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <div class="field">
-                <label for="diag-symbol">{{ t.diag_symbol_label }}</label>
-                <input type="text" id="diag-symbol" name="symbol" dir="auto" placeholder="{{ t.symbol_placeholder }}">
-              </div>
-              <div class="actions-row">
-                <button type="submit" class="btn btn-secondary">{{ icon("radar", 15) }} <span>{{ t.diag_btn }}</span></button>
-              </div>
-            </form>
-            <div id="selectors-result-region">
-              {% include "partials/selectors_result.html" %}
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        id="panel-logs"
-        aria-labelledby="tab-logs"
-        data-tab="logs"
-        hidden="until-found"
-      >
-        <div class="tab-panel-inner stack">
-          <div class="section-header">
-            <h2>{{ t.logs_heading }}</h2>
-            <div class="panel-toolbar-actions">
-              <div class="filter-pills" role="group" aria-label="{{ t.logs_heading }}" data-log-filter-group>
-                <button type="button" class="filter-pill" data-log-filter="all" aria-pressed="true">{{ t.log_filter_all }}</button>
-                <button type="button" class="filter-pill" data-log-filter="INFO" aria-pressed="false">{{ t.log_filter_info }}</button>
-                <button type="button" class="filter-pill" data-log-filter="WARNING" aria-pressed="false">{{ t.log_filter_warning }}</button>
-                <button type="button" class="filter-pill" data-log-filter="ERROR" aria-pressed="false">{{ t.log_filter_error }}</button>
-              </div>
-              <button
-                type="button"
-                class="btn btn-icon btn-secondary"
-                hx-get="/partials/logs"
-                hx-target="#logs-table-region"
-                hx-swap="innerHTML"
-                aria-label="{{ t.logs_refresh }}"
-                data-tooltip="{{ t.logs_refresh }}"
-              >
-                {{ icon("refresh", 15) }}
-              </button>
-            </div>
-          </div>
-          <div id="logs-table-region"
-               hx-get="/partials/logs"
-               hx-trigger="every 10s"
-               hx-swap="innerHTML"
-               data-preserve-scroll="true">
-            {% include "partials/logs_table.html" %}
-          </div>
-        </div>
-      </div>
-
-      <div
-        role="tabpanel"
-        id="panel-account"
-        aria-labelledby="tab-account"
-        data-tab="account"
-        hidden="until-found"
-      >
-        <div class="tab-panel-inner account-panel">
-          <h2 id="account-settings-heading">{{ t.account_heading }}</h2>
-          <div id="account-settings-region">
-            {% include "partials/account_settings.html" %}
-          </div>
-        </div>
-      </div>
-
-      {% if user.is_admin %}
-      <div
-        role="tabpanel"
-        id="panel-users"
-        aria-labelledby="tab-users"
-        data-tab="users"
-        hidden="until-found"
-      >
-        <div class="tab-panel-inner stack">
-          <section id="admin-users-section" aria-label="{{ t.admin_users_section_label }}" class="stack">
-            <div>
-              <h2 id="admin-users-heading">{{ t.admin_users_heading }}</h2>
-              <p class="muted section-lead">{{ t.admin_users_desc }}</p>
-            </div>
-
-            <form
-              id="add-user-form"
-              action="/admin/users"
-              method="POST"
-              hx-post="/admin/users"
-              hx-target="#users-table-region"
-              hx-swap="innerHTML"
-              data-reset-on-success="true"
-              aria-labelledby="admin-users-heading"
-              class="stack user-create-form panel-card"
-            >
-              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-              <div class="field-row field-row-3">
-                <div class="field">
-                  <label for="new-username">{{ t.admin_username_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <span id="new-username-hint" class="hint">{{ t.admin_username_hint }}</span>
-                  <input
-                    type="text"
-                    id="new-username"
-                    name="username"
-                    dir="ltr"
-                    required
-                    pattern="[A-Za-z0-9][A-Za-z0-9_.-]{1,31}"
-                    autocomplete="off"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                    enterkeyhint="next"
-                    aria-describedby="new-username-hint"
-                    data-error="new-username-err"
-                    placeholder="{{ t.admin_username_placeholder }}"
-                  >
-                  <div id="new-username-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_username_err }}
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label for="new-user-password">{{ t.admin_pw_label }} <span class="req" aria-hidden="true">*</span></label>
-                  <span id="new-user-pw-hint" class="hint">{{ t.admin_pw_hint }}</span>
-                  <div class="password-row">
-                    <input
-                      type="password"
-                      id="new-user-password"
-                      name="password"
-                      dir="ltr"
-                      minlength="8"
-                      autocomplete="new-password"
-                      enterkeyhint="next"
-                      required
-                      aria-describedby="new-user-pw-hint"
-                      data-error="new-user-pw-err"
-                    >
-                    <button
-                      type="button"
-                      class="btn btn-icon btn-secondary"
-                      aria-pressed="false"
-                      aria-label="{{ t.login_show_aria }}"
-                      data-tooltip="{{ t.login_show_aria }}"
-                      data-toggle-password="new-user-password"
-                      data-aria-show="{{ t.login_show_aria }}"
-                      data-aria-hide="{{ t.login_hide_aria }}"
-                    >
-                      <span data-pw-icon="show">{{ icon("eye", 16) }}</span>
-                      <span data-pw-icon="hide" hidden>{{ icon("eye-off", 16) }}</span>
-                    </button>
-                  </div>
-                  <div id="new-user-pw-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_pw_err }}
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label for="new-user-telegram">{{ t.admin_tg_label }}</label>
-                  <span id="new-user-tg-hint" class="hint">{{ t.admin_tg_hint }}</span>
-                  <input
-                    type="text"
-                    id="new-user-telegram"
-                    name="telegram_chat_id"
-                    dir="ltr"
-                    pattern="(?:-?\d{3,32}|@[A-Za-z0-9_]{5,32})?"
-                    autocomplete="off"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                    enterkeyhint="done"
-                    aria-describedby="new-user-tg-hint"
-                    data-error="new-user-tg-err"
-                    placeholder="123456789"
-                  >
-                  <div id="new-user-tg-err" class="error-msg">
-                    <span role="img" aria-label="{{ t.err_icon_label }}">!</span> {{ t.admin_tg_err }}
-                  </div>
-                </div>
-              </div>
-
-              <div class="user-create-footer">
-                <fieldset class="radio-fieldset">
-                  <legend>{{ t.admin_role_legend }} <span class="req" aria-hidden="true">*</span></legend>
-                  <div class="segmented-group segmented-group-sm">
-                    <div class="segmented-option">
-                      <input type="radio" id="new-role-user" name="role" value="user" checked required>
-                      <label for="new-role-user">{{ t.admin_role_user }}</label>
-                    </div>
-                    <div class="segmented-option">
-                      <input type="radio" id="new-role-admin" name="role" value="admin">
-                      <label for="new-role-admin">{{ t.admin_role_admin }}</label>
-                    </div>
-                  </div>
-                </fieldset>
-
-                <button type="submit" class="btn btn-primary">{{ icon("plus", 15) }} <span>{{ t.admin_add_user_btn }}</span></button>
-              </div>
-            </form>
-
-            <div id="users-table-region" data-preserve-scroll="true">
-              {% include "partials/users_table.html" %}
-            </div>
-          </section>
-        </div>
-      </div>
-      {% endif %}
+    <div class="rail-foot">
+      <button type="button" class="rail-btn" id="theme-toggle" data-tip="{{ t.theme_to_light if theme == 'dark' else t.theme_to_dark }}" data-tip-side="end" aria-label="{{ t.theme_to_light if theme == 'dark' else t.theme_to_dark }}">
+        {{ icon('moon', 'only-light') }}{{ icon('sun', 'only-dark') }}
+      </button>
+      <form method="post" action="/language" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="lang" value="{{ 'en' if lang == 'fa' else 'fa' }}">
+        <button type="submit" class="rail-btn lang-glyph" data-tip="{{ t.lang_switch }}" data-tip-side="end" aria-label="{{ t.lang_switch }}">{{ t.lang_short }}</button>
+      </form>
+      <form method="post" action="/logout" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="rail-btn" data-tip="{{ t.logout }}" data-tip-side="end" aria-label="{{ t.logout }}">{{ icon('logout', 'flip-rtl') }}</button>
+      </form>
+      <a href="#account" class="avatar" data-tip="{{ user.username }} · {{ t.role_admin if user.is_admin else t.role_user }}" data-tip-side="end" aria-label="{{ user.username }}">{{ user.username[:1] | upper }}</a>
     </div>
   </div>
+</aside>
+
+{# ------------------------------------------------------------- Main #}
+<main class="main" id="main" tabindex="-1">
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1 id="page-title">{{ t.nav_orders }}</h1>
+      <p id="page-sub" class="muted">{{ t.sub_orders }}</p>
+    </div>
+    <div id="status-strip" class="status-strip" aria-label="{{ t.status_label }}" hx-get="/partials/status" hx-trigger="refresh" hx-swap="innerHTML">
+      {% include "partials/status.html" %}
+    </div>
+  </header>
+
+  {# ============================ Orders #}
+  <section class="panel" id="panel-orders" role="tabpanel" aria-labelledby="nav-orders" data-title="{{ t.nav_orders }}" data-sub="{{ t.sub_orders }}">
+    <div class="toolbar">
+      <div class="search">
+        {{ icon('search') }}
+        <input type="search" id="order-search" placeholder="{{ t.search_orders }}" aria-label="{{ t.search_orders }}">
+      </div>
+      <div class="seg" role="radiogroup" aria-label="{{ t.filter_label }}" id="order-filter">
+        <button type="button" role="radio" aria-checked="true" data-filter="all">{{ t.filter_all }}</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="active">{{ t.filter_active }}</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="done">{{ t.filter_done }}</button>
+        <button type="button" role="radio" aria-checked="false" data-filter="issues">{{ t.filter_issues }}</button>
+      </div>
+      <div class="toolbar-end">
+        <form id="import-form" class="inline" method="post" action="/orders/import" enctype="multipart/form-data"
+              hx-post="/orders/import" hx-encoding="multipart/form-data" hx-target="#orders-region" hx-trigger="change">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <label class="ib ib-outline" data-tip="{{ t.import_yaml }}">
+            {{ icon('upload') }}
+            <input type="file" name="orders_file" accept=".yaml,.yml,application/x-yaml,text/yaml" class="sr-only" aria-label="{{ t.import_yaml }}">
+          </label>
+        </form>
+        <a class="ib ib-outline" href="/orders/export" data-tip="{{ t.export_yaml }}" aria-label="{{ t.export_yaml }}">{{ icon('download') }}</a>
+        <button type="button" class="ib ib-outline" data-refresh="#orders-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        <a class="btn btn-primary" href="#new" data-new-order>{{ icon('plus') }}<span>{{ t.nav_new }}</span></a>
+      </div>
+    </div>
+    <div id="orders-region" hx-get="/partials/orders" hx-trigger="refresh" hx-swap="innerHTML">
+      {% include "partials/orders.html" %}
+    </div>
+  </section>
+
+  {# ============================ New order #}
+  <section class="panel" id="panel-new" role="tabpanel" aria-labelledby="nav-new" data-title="{{ t.nav_new }}" data-sub="{{ t.sub_new }}" hidden>
+    <div class="split">
+      <form id="order-form" class="card" method="post" action="/orders" hx-post="/orders" hx-target="#orders-region" hx-disabled-elt="find button[type=submit]" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="card-head">
+          <span class="badge-ic tone-accent">{{ icon('calendar') }}</span>
+          <h2 id="order-form-title">{{ t.form_new }}</h2>
+          <button type="button" class="ib ib-sm push" id="order-form-clear" data-tip="{{ t.f_clear }}" aria-label="{{ t.f_clear }}">{{ icon('eraser') }}</button>
+        </div>
+
+        <fieldset class="side-pick">
+          <legend class="sr-only">{{ t.f_side }}</legend>
+          <label class="side side--buy"><input type="radio" name="side" value="buy" checked>{{ icon('up') }}<span>{{ t.side_buy }}</span></label>
+          <label class="side side--sell"><input type="radio" name="side" value="sell">{{ icon('down') }}<span>{{ t.side_sell }}</span></label>
+        </fieldset>
+
+        <div class="grid-2">
+          <label class="field">
+            <span class="field-label">{{ t.f_symbol }}</span>
+            <input type="text" name="symbol" id="f-symbol" required maxlength="32" placeholder="{{ t.f_symbol_ph }}" dir="auto">
+          </label>
+          <label class="field">
+            <span class="field-label">{{ t.f_order_id }} <span class="hint-ic" data-tip="{{ t.f_order_id_hint }}">{{ icon('info') }}</span></span>
+            <input type="text" name="order_id" id="f-order-id" maxlength="64" pattern="[A-Za-z0-9_.-]{1,64}" placeholder="ord-…" dir="ltr" spellcheck="false">
+          </label>
+          <label class="field">
+            <span class="field-label">{{ t.f_qty }}</span>
+            <input type="number" name="quantity" id="f-qty" required min="1" max="100000000" step="1" inputmode="numeric" dir="ltr">
+          </label>
+          <label class="field">
+            <span class="field-label">{{ t.f_price }}</span>
+            <input type="number" name="price" id="f-price" required min="1" max="1000000000" step="1" inputmode="numeric" dir="ltr">
+          </label>
+          <label class="field span-2">
+            <span class="field-label">{{ t.f_when }} <span class="hint-ic" data-tip="{{ t.f_when_hint }}">{{ icon('info') }}</span></span>
+            <input type="datetime-local" name="execute_at" id="f-when" required step="0.001" value="{{ default_execute_at | ts_input }}" dir="ltr">
+          </label>
+        </div>
+
+        <div class="switches">
+          <label class="switch"><input type="checkbox" name="enabled" value="true" checked><span class="track"></span><span><b>{{ t.f_enabled }}</b><small>{{ t.f_enabled_hint }}</small></span></label>
+          <label class="switch switch--warn"><input type="checkbox" name="dry_run" value="true" checked><span class="track"></span><span><b>{{ t.f_dry }}</b><small>{{ t.f_dry_hint }}</small></span></label>
+        </div>
+
+        <details class="more">
+          <summary>{{ icon('sliders') }}<span>{{ t.f_retry }} · {{ t.f_cap }}</span>{{ icon('chevron', 'chev') }}</summary>
+          <div class="grid-3">
+            <label class="field"><span class="field-label">{{ t.f_attempts }}</span><input type="number" name="retry_max_attempts" min="1" max="30" placeholder="{{ settings.default_retry_max_attempts }}" dir="ltr"></label>
+            <label class="field"><span class="field-label">{{ t.f_window }}</span><input type="number" name="retry_window_ms" min="0" max="30000" placeholder="{{ settings.default_retry_window_ms }}" dir="ltr"></label>
+            <label class="field"><span class="field-label">{{ t.f_interval }}</span><input type="number" name="retry_interval_ms" min="300" max="5000" placeholder="{{ settings.default_retry_interval_ms }}" dir="ltr"></label>
+          </div>
+          <p class="hint">{{ t.f_retry_hint | replace('{min}', settings.min_symbol_order_interval_ms|string) }}</p>
+          <label class="field"><span class="field-label">{{ t.f_cap }}</span><input type="number" name="max_total_value" id="f-cap" min="1" placeholder="{{ settings.default_max_order_value | num }}" dir="ltr"></label>
+        </details>
+
+        <label class="field">
+          <span class="field-label">{{ t.f_notes }}</span>
+          <textarea name="notes" rows="2" maxlength="500" dir="auto"></textarea>
+        </label>
+
+        <div class="form-foot">
+          <button type="submit" class="btn btn-primary" id="order-submit">{{ icon('check') }}<span>{{ t.f_submit }}</span></button>
+        </div>
+      </form>
+
+      <aside class="card preview" aria-live="polite">
+        <div class="card-head"><span class="badge-ic tone-teal">{{ icon('eye') }}</span><h2>{{ t.f_summary }}</h2></div>
+        <div class="ticket">
+          <div class="ticket-top">
+            <span class="pill pill-side" id="pv-side" data-side="buy">{{ icon('up', 'pv-up') }}{{ icon('down', 'pv-down') }}<span id="pv-side-label" data-buy="{{ t.side_buy }}" data-sell="{{ t.side_sell }}">{{ t.side_buy }}</span></span>
+            <strong class="ticket-sym" id="pv-symbol">—</strong>
+          </div>
+          <div class="ticket-math mono" dir="ltr"><span id="pv-qty">0</span> × <span id="pv-price">0</span></div>
+          <div class="ticket-total">
+            <small>{{ t.f_total }}</small>
+            <output id="pv-total" class="mono" dir="ltr">0</output><span class="unit">{{ t.irr }}</span>
+          </div>
+          <div class="ticket-cap" id="pv-cap" hidden>{{ icon('alert') }}<span>{{ t.f_over_cap }}</span></div>
+          <div class="ticket-when">{{ icon('clock') }}<small>{{ t.f_summary_when }}</small><b class="mono" id="pv-when" dir="ltr">—</b></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  {# ============================ Session #}
+  <section class="panel" id="panel-session" role="tabpanel" aria-labelledby="nav-session" data-title="{{ t.nav_session }}" data-sub="{{ t.sub_session }}" hidden>
+    <div class="split">
+      <div class="card">
+        <div id="session-card">{% include "partials/_session_card.html" %}</div>
+        <div class="actions-row">
+          <button type="button" class="btn btn-primary" id="live-start">{{ icon('monitor') }}<span>{{ t.sess_login }}</span></button>
+          <button type="button" class="ib ib-outline" hx-post="/session/check" hx-target="#status-strip" hx-disabled-elt="this" data-tip="{{ t.sess_verify }}" aria-label="{{ t.sess_verify }}">{{ icon('refresh', 'spin-busy') }}</button>
+        </div>
+        <p class="hint">{{ icon('shield') }} {{ t.sess_login_hint }}</p>
+      </div>
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><span class="badge-ic tone-info">{{ icon('timer') }}</span><h2>{{ t.sess_steps_title }}</h2></div>
+          <ol class="steps">
+            <li>{{ t.sess_step_1 }}</li><li>{{ t.sess_step_2 }}</li><li>{{ t.sess_step_3 }}</li>
+          </ol>
+        </div>
+        <form class="card" method="post" action="/session/upload" enctype="multipart/form-data" hx-post="/session/upload" hx-encoding="multipart/form-data" hx-target="#status-strip" hx-disabled-elt="find button[type=submit]">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="card-head"><span class="badge-ic tone-mute">{{ icon('file') }}</span><h2>{{ t.sess_upload_title }}</h2></div>
+          <p class="hint">{{ t.sess_upload_hint }}</p>
+          <div class="file-row">
+            <label class="file-pick">
+              {{ icon('upload') }}<span data-file-label>{{ t.no_file }}</span>
+              <input type="file" name="state_file" accept=".json,application/json" required class="sr-only">
+            </label>
+            <button type="submit" class="ib ib-solid" data-tip="{{ t.sess_upload }}" aria-label="{{ t.sess_upload }}">{{ icon('check') }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  {# ============================ Diagnostics #}
+  <section class="panel" id="panel-diag" role="tabpanel" aria-labelledby="nav-diag" data-title="{{ t.nav_diag }}" data-sub="{{ t.sub_diag }}" hidden>
+    <div id="diag-live" class="cards-3">{% include "partials/_diag_cards.html" %}</div>
+    <form class="card" hx-post="/diagnostics/selectors" hx-target="#probe-region" hx-disabled-elt="find button[type=submit]" method="post" action="/diagnostics/selectors">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="card-head"><span class="badge-ic tone-accent">{{ icon('crosshair') }}</span><h2>{{ t.diag_sel }}</h2></div>
+      <p class="hint">{{ t.diag_sel_hint }}</p>
+      <div class="file-row">
+        <input type="text" name="symbol" placeholder="{{ t.diag_sel_symbol }}" aria-label="{{ t.diag_sel_symbol }}" dir="auto">
+        <button type="submit" class="btn btn-soft">{{ icon('crosshair', 'spin-busy') }}<span>{{ t.diag_sel_run }}</span></button>
+      </div>
+      <div id="probe-region">{% include "partials/probes.html" %}</div>
+    </form>
+  </section>
+
+  {# ============================ Activity #}
+  <section class="panel" id="panel-activity" role="tabpanel" aria-labelledby="nav-activity" data-title="{{ t.nav_activity }}" data-sub="{{ t.sub_activity }}" hidden>
+    <div class="card card-flush">
+      <div class="card-head pad">
+        <span class="badge-ic tone-info">{{ icon('scroll') }}</span><h2>{{ t.nav_activity }}</h2>
+        <button type="button" class="ib ib-sm push" data-refresh="#logs-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+      </div>
+      <div id="logs-region" class="scroll-x" hx-get="/partials/logs" hx-trigger="refresh">
+        {% include "partials/logs.html" %}
+      </div>
+    </div>
+  </section>
+
+  {# ============================ Account #}
+  <section class="panel" id="panel-account" role="tabpanel" aria-labelledby="nav-account" data-title="{{ t.nav_account }}" data-sub="{{ t.sub_account }}" hidden>
+    <div id="account-region">{% include "partials/account.html" %}</div>
+  </section>
+
+  {# ============================ Users (admin) #}
+  {% if user.is_admin %}
+  <section class="panel" id="panel-users" role="tabpanel" aria-labelledby="nav-users" data-title="{{ t.nav_users }}" data-sub="{{ t.sub_users }}" hidden>
+    <div class="split split-rev">
+      <div class="card card-flush">
+        <div class="card-head pad">
+          <span class="badge-ic tone-accent">{{ icon('users') }}</span><h2>{{ t.nav_users }}</h2>
+          <button type="button" class="ib ib-sm push" data-refresh="#users-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        </div>
+        <div id="users-region" class="scroll-x" hx-get="/partials/users" hx-trigger="refresh">{% include "partials/users.html" %}</div>
+      </div>
+      <form id="user-form" class="card" method="post" action="/admin/users" hx-post="/admin/users" hx-target="#users-region" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="card-head"><span class="badge-ic tone-accent">{{ icon('user-plus') }}</span><h2>{{ t.users_add }}</h2></div>
+        <label class="field"><span class="field-label">{{ t.username }}</span><input type="text" name="username" required dir="ltr" spellcheck="false"></label>
+        <label class="field"><span class="field-label">{{ t.password }}</span><input type="password" name="password" required autocomplete="new-password" dir="ltr"></label>
+        <fieldset class="seg seg-wide">
+          <legend class="sr-only">{{ t.u_role }}</legend>
+          <label><input type="radio" name="role" value="user" checked><span>{{ icon('user') }}{{ t.role_user }}</span></label>
+          <label><input type="radio" name="role" value="admin"><span>{{ icon('crown') }}{{ t.role_admin }}</span></label>
+        </fieldset>
+        <label class="field"><span class="field-label">{{ t.u_tg }}</span><input type="text" name="telegram_chat_id" inputmode="numeric" dir="ltr"></label>
+        <button type="submit" class="btn btn-primary btn-block">{{ icon('plus') }}<span>{{ t.u_create }}</span></button>
+      </form>
+    </div>
+  </section>
+  {% endif %}
 </main>
 
-<footer class="container footer muted">
-  <p>{{ t.footer_before }} <code dir="ltr">dry_run</code> {{ t.footer_after }}</p>
-</footer>
-
-<dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
-  <h1 id="confirm-dialog-title">{{ t.confirm_title }}</h1>
-  <p id="confirm-dialog-message"></p>
-  <form method="dialog" class="dialog-actions">
-    <button type="submit" value="cancel" class="btn btn-secondary" autofocus>{{ t.dialog_cancel }}</button>
-    <button type="submit" value="confirm" class="btn btn-danger" id="confirm-dialog-proceed">{{ t.dialog_confirm }}</button>
+{# ------------------------------------------------------------- Dialogs #}
+<dialog id="confirm-dialog" class="modal modal-sm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <div class="modal-ic">{{ icon('alert') }}</div>
+    <h2 id="confirm-title">{{ t.confirm_title }}</h2>
+    <p id="confirm-text"></p>
+    <div class="modal-actions">
+      <button value="cancel" class="btn btn-ghost">{{ t.cancel }}</button>
+      <button value="ok" class="btn btn-danger" id="confirm-ok">{{ t.confirm }}</button>
+    </div>
   </form>
 </dialog>
 
-<dialog id="screenshot-dialog" closedby="any" aria-labelledby="screenshot-dialog-title" data-default-title="{{ t.shot_title }}">
-  <div class="dialog-header">
-    <h1 id="screenshot-dialog-title">{{ t.shot_title }}</h1>
-    <form method="dialog">
-      <button
-        type="submit"
-        value="close"
-        class="btn btn-icon btn-secondary"
-        aria-label="{{ t.shot_close_aria }}"
-        data-tooltip="{{ t.shot_close }}"
-      >
-        {{ icon("x", 16) }}
-      </button>
-    </form>
-  </div>
-  <figure class="screenshot-figure">
-    <img id="screenshot-dialog-img" src="" alt="{{ t.shot_img_alt }}" width="1366" height="840">
-    <figcaption id="screenshot-dialog-caption" dir="ltr"></figcaption>
-  </figure>
+{% if user.is_admin %}
+<dialog id="reset-pw-dialog" class="modal modal-sm" aria-labelledby="reset-pw-title">
+  <form id="reset-pw-form" method="post" autocomplete="off">
+    <div class="modal-ic tone-accent">{{ icon('key') }}</div>
+    <h2 id="reset-pw-title">{{ t.u_reset_pw }}</h2>
+    <p id="reset-pw-user" class="mono muted"></p>
+    <label class="field modal-field">
+      <span class="field-label">{{ t.new_pw }}</span>
+      <input type="password" name="new_password" id="reset-pw-input" required autocomplete="new-password" dir="ltr">
+    </label>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-ghost" id="reset-pw-cancel">{{ t.cancel }}</button>
+      <button type="submit" class="btn btn-primary">{{ icon('check') }}<span>{{ t.u_reset_apply }}</span></button>
+    </div>
+  </form>
 </dialog>
+{% endif %}
 
-<dialog
-  id="easytrader-login-dialog"
-  aria-labelledby="easytrader-login-dialog-title"
-  data-connecting="{{ t.interactive_connecting }}"
-  data-state-loading="{{ t.interactive_state_loading }}"
-  data-state-login-page="{{ t.interactive_state_login_page }}"
-  data-state-auth-callback="{{ t.interactive_state_auth_callback }}"
-  data-state-authenticated="{{ t.interactive_state_authenticated }}"
-  data-state-saving="{{ t.interactive_state_saving }}"
-  data-timer-label="{{ t.interactive_timer_label }}"
-  data-warn-still-login="{{ t.interactive_warn_still_login }}"
-  data-saved-banner="{{ t.interactive_saved_banner }}"
-  data-closed-timeout="{{ t.interactive_closed_timeout }}"
-  data-closed-idle="{{ t.interactive_closed_idle }}"
-  data-closed-preempted="{{ t.interactive_closed_preempted }}"
-  data-closed-replaced="{{ t.interactive_closed_replaced }}"
-  data-closed-disconnected="{{ t.interactive_closed_disconnected }}"
-  data-err-start="{{ t.interactive_err_start_failed }}"
->
-  <div class="dialog-header interactive-dialog-header">
-    <div class="interactive-title-group">
-      <h1 id="easytrader-login-dialog-title">{{ t.interactive_dialog_title }}</h1>
-      <span id="interactive-login-status" class="badge badge-info">{{ t.interactive_connecting }}</span>
-      <span id="interactive-login-timer" class="muted mono ltr-isolate"></span>
+<dialog id="live-dialog" class="modal live" aria-labelledby="live-title">
+  <header class="live-head">
+    <span class="badge-ic tone-accent">{{ icon('monitor') }}</span>
+    <div class="live-titles">
+      <h2 id="live-title">{{ t.live_title }}</h2>
+      <p id="live-status" class="muted">{{ t.live_connecting }}</p>
     </div>
-    <form method="dialog">
-      <button
-        type="submit"
-        value="close"
-        class="btn btn-icon btn-secondary"
-        aria-label="{{ t.interactive_close_btn }}"
-        data-tooltip="{{ t.interactive_close_btn }}"
-      >
-        {{ icon("x", 16) }}
-      </button>
-    </form>
+    <span class="chip mono" id="live-timer" data-tip="{{ t.live_remaining }}">--:--</span>
+    <button type="button" class="ib" id="live-reload" data-tip="{{ t.live_reload }}" aria-label="{{ t.live_reload }}">{{ icon('refresh') }}</button>
+    <button type="button" class="ib ib-solid" id="live-save" data-tip="{{ t.live_save }}" aria-label="{{ t.live_save }}">{{ icon('save') }}</button>
+    <button type="button" class="ib" id="live-close" data-tip="{{ t.live_close }}" aria-label="{{ t.live_close }}">{{ icon('x') }}</button>
+  </header>
+  <div class="live-stage" dir="ltr">
+    <canvas id="live-canvas" width="1280" height="800" tabindex="0"></canvas>
+    <div class="live-overlay" id="live-overlay"><span class="spinner"></span><span id="live-overlay-text">{{ t.live_connecting }}</span></div>
   </div>
-
-  <div id="interactive-login-alert" class="banner" role="alert" hidden></div>
-  <p class="hint">{{ t.interactive_hint }}</p>
-
-  <div class="interactive-viewport-wrap" dir="ltr">
-    <canvas
-      id="easytrader-login-canvas"
-      width="1280"
-      height="800"
-      tabindex="0"
-      aria-label="{{ t.interactive_canvas_aria }}"
-    ></canvas>
-  </div>
-
-  <div class="interactive-toolbar stack">
-    <form id="interactive-text-form" class="interactive-text-row">
-      <label for="interactive-text-input" class="visually-hidden">{{ t.interactive_input_label }}</label>
-      <input
-        type="text"
-        id="interactive-text-input"
-        dir="auto"
-        autocomplete="off"
-        autocorrect="off"
-        autocapitalize="none"
-        spellcheck="false"
-        placeholder="{{ t.interactive_input_placeholder }}"
-      >
-      <button
-        type="button"
-        id="interactive-mask-btn"
-        class="btn btn-secondary"
-        aria-pressed="false"
-        data-label-mask="{{ t.interactive_mask_btn }}"
-        data-label-unmask="{{ t.interactive_unmask_btn }}"
-      >
-        {{ t.interactive_mask_btn }}
-      </button>
-      <button type="submit" class="btn btn-primary">{{ t.interactive_send_btn }}</button>
-    </form>
-
-    <div class="actions-row interactive-quick-keys">
-      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Enter">{{ t.interactive_key_enter }}</button>
-      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Backspace">{{ t.interactive_key_backspace }}</button>
-      <button type="button" class="btn btn-sm btn-secondary" data-interactive-key="Tab">{{ t.interactive_key_tab }}</button>
-      <button type="button" id="interactive-reload-btn" class="btn btn-sm btn-secondary">{{ icon("refresh", 13) }} <span>{{ t.interactive_reload_btn }}</span></button>
-      <button type="button" id="interactive-save-now-btn" class="btn btn-sm btn-primary">{{ icon("check", 13) }} <span>{{ t.interactive_save_now_btn }}</span></button>
-    </div>
-  </div>
+  <footer class="live-foot">{{ icon('keyboard') }}<span>{{ t.live_kbd_hint }}</span></footer>
 </dialog>
 {% endblock %}

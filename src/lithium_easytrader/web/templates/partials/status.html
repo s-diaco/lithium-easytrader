@@ -1,0 +1,40 @@
+{% from "_macros.html" import icon, toast, status_tone, session_icon %}
+{% set sess_tone = status_tone(session_health.status) %}
+<div class="chips" data-partial="status" data-server-ms="{{ server_epoch_ms }}">
+  {% if settings.force_dry_run %}
+  <span class="chip chip-dry" data-tip="{{ t.dry_global_tip }}" tabindex="0">{{ icon('flask') }}<span>{{ t.dry_badge }}</span></span>
+  {% endif %}
+
+  <a href="#session" class="chip tone-{{ sess_tone }}" data-tip="{{ t.chip_session }}: {{ session_health.status_display }} — {{ session_health.detail_display }}">
+    <span class="dot"></span>{{ icon('key') }}<span class="chip-text">{{ session_health.status_display }}</span>
+  </a>
+
+  {% if next_order %}
+  <a href="#orders" class="chip chip-next" data-countdown="{{ next_order_ms }}"
+     data-tip="{{ t.chip_next }}: {{ next_order.order_key }} · {{ next_order.symbol }} · {{ t.side_buy if next_order.side == 'buy' else t.side_sell }} {{ next_order.quantity | num }} @ {{ next_order.price | num }} · {{ next_order.execute_at | ts_date }} {{ next_order.execute_at | ts_time }}">
+    {{ icon('timer') }}<b class="mono" dir="ltr" data-countdown-text>--:--:--</b>
+  </a>
+  {% else %}
+  <span class="chip chip-idle" data-tip="{{ t.chip_none_tip }}" tabindex="0">{{ icon('timer') }}<span class="chip-text">{{ t.chip_none }}</span></span>
+  {% endif %}
+
+  <span class="chip chip-clock" data-tip="{{ t.chip_clock }}" tabindex="0">{{ icon('clock') }}<b class="mono" dir="ltr" data-clock>{{ now_tehran_str[11:19] }}</b></span>
+
+  {% if kill_switch %}
+  <button type="button" class="kill is-on" hx-post="/kill-switch" hx-vals='{"action": "release"}' hx-target="#status-strip"
+          hx-confirm="{{ t.kill_release_confirm }}" data-tip="{{ t.kill_on_tip }}" aria-pressed="true" aria-label="{{ t.kill_on_tip }}">
+    {{ icon('octagon') }}<span>{{ t.kill_on_label }}</span>
+  </button>
+  {% else %}
+  <button type="button" class="kill" hx-post="/kill-switch" hx-vals='{"action": "activate"}' hx-target="#status-strip"
+          hx-confirm="{{ t.kill_confirm }}" data-tip="{{ t.kill_off_tip }}" aria-pressed="false" aria-label="{{ t.kill_off_tip }}">
+    {{ icon('octagon') }}
+  </button>
+  {% endif %}
+</div>
+{% if request.headers.get('hx-request') %}
+<div id="session-card" hx-swap-oob="true">{% include "partials/_session_card.html" %}</div>
+<div id="diag-live" class="cards-3" hx-swap-oob="true">{% include "partials/_diag_cards.html" %}</div>
+<span id="rail-session-dot" class="rail-dot tone-{{ sess_tone }}" hx-swap-oob="true"></span>
+{{ toast(flash) }}
+{% endif %}

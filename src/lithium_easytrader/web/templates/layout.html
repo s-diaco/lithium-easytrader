@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ dir }}" data-theme="{{ theme }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="{{ '#0b0c14' if theme == 'dark' else '#f3f4f9' }}">
+  <meta name="htmx-config" content='{"allowEval":false,"includeIndicatorStyles":false,"historyCacheSize":0,"defaultSwapStyle":"innerHTML"}'>
+  <title>{% block title %}{% endblock %} · {{ t.app_name }}</title>
+  <link rel="icon" type="image/png" href="/static/lithium.png">
+  <link rel="preload" href="/static/fonts/Vazirmatn-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/ui.css">
+  <script src="/static/vendor/htmx.min.js" defer></script>
+  <script src="/static/ui.js" defer></script>
+</head>
+<body class="{% block body_class %}{% endblock %}" {% block body_attrs %}{% endblock %}>
+  {% include "_icons.html" %}
+  <script type="application/json" id="ui-strings">{{ js_strings(t) | safe }}</script>
+  {% block body %}{% endblock %}
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+</body>
+</html>
