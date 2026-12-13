@@ -732,16 +732,16 @@ def first_submit_fixture(tmp_path, *, dry_run=False):
 @pytest.mark.parametrize(
     "offset,age,expected",
     [
-        (5000, 0, 0),
+        (5000, 0, -300),
         (-5000, 0, 300),
-        (100, 0, 0),
+        (100, 0, -100),
         (-100, 0, 100),
         (-100, 1900, 0),
         (-100, -120, 0),
         (None, 0, 0),
     ],
 )
-def test_effective_target_never_advances(tmp_path, offset, age, expected):
+def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected):
     scheduler, order = first_submit_fixture(tmp_path)
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 300
@@ -758,9 +758,13 @@ def test_effective_target_never_advances(tmp_path, offset, age, expected):
     target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
     assert target == order.execute_at_dt + timedelta(milliseconds=expected)
     assert applied == -expected
-    if offset and offset > 0:
-        assert details["advance_suppressed"] is True
+    if offset is not None and expected != 0:
+        assert details["advance_suppressed"] is False
         assert details["requested_ms"] == offset
+        assert details["reason"] == "applied"
+    if offset and offset > 0 and expected != 0:
+        assert applied == min(offset, 300)
+        assert target < order.execute_at_dt
 
 
 @pytest.mark.parametrize("mode", ["exact", "backward", "oversleep", "stop", "cancel"])

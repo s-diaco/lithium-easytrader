@@ -244,7 +244,7 @@ class OrderScheduler:
     def _resolve_effective_target(
         self, target_dt: datetime, details: dict | None = None
     ) -> tuple[datetime, float]:
-        """HTTP clock observations may delay, but never advance, dispatch."""
+        """Apply clamped broker HTTP Date offset: delay or advance within max."""
         if details is not None:
             details.update(
                 requested_ms=None,
@@ -272,14 +272,14 @@ class OrderScheduler:
 
         max_comp = float(self.settings.max_broker_clock_compensation_ms)
         clamped_ms = max(-max_comp, min(max_comp, float(broker_clock.offset_ms)))
-        applied_ms = min(0.0, clamped_ms)
+        applied_ms = clamped_ms
         if details is not None:
             details.update(
                 requested_ms=broker_clock.offset_ms,
                 clamped_ms=clamped_ms,
                 applied_ms=applied_ms,
-                advance_suppressed=clamped_ms > 0,
-                reason="not_before_floor" if clamped_ms > 0 else "applied",
+                advance_suppressed=False,
+                reason="applied",
             )
         effective_dt = target_dt - timedelta(milliseconds=applied_ms)
         return effective_dt, round(applied_ms, 2)
