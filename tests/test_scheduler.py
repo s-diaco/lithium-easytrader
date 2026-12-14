@@ -758,6 +758,11 @@ def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected
     target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
     assert target == order.execute_at_dt + timedelta(milliseconds=expected)
     assert applied == -expected
+    clock = scheduler.ledger.get_broker_clock_status()
+    assert details["applied_ms"] == applied
+    assert details["source"] == clock.source
+    assert details["rtt_ms"] == clock.rtt_ms
+    assert details["checked_at"] == (clock.checked_at or None)
     if offset is not None and expected != 0:
         assert details["advance_suppressed"] is False
         assert details["requested_ms"] == offset

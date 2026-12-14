@@ -220,6 +220,7 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "log_event": ("Event", "رویداد"),
     "log_order": ("Order", "سفارش"),
     "log_details": ("Details", "جزئیات"),
+    "export_activity": ("Export every user's activity as CSV", "خروجی CSV از رویدادهای همه کاربران"),
     "empty_logs": ("No activity recorded yet.", "هنوز رویدادی ثبت نشده است."),
     # ---- Account --------------------------------------------------------
     "acc_tg": ("Telegram alerts", "هشدارهای تلگرام"),

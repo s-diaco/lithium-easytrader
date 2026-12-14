@@ -371,6 +371,57 @@ def test_multi_panel_dashboard_structure_and_role_gating(tmp_path: Path) -> None
         assert 'data-tip="سفارش جدید"' in alice_fa
 
 
+def test_admin_activity_export_all_users_denied_to_user(tmp_path: Path) -> None:
+    client, _settings = _make_client(tmp_path)
+    with client:
+        csrf = _login_client(client, "admin", "TestPass1234!")
+        created = client.post(
+            "/admin/users",
+            data={
+                "csrf_token": csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert created.status_code == 200
+        ledger = client.app.state.services.ledger
+        admin = ledger.get_user_by_username("admin")
+        alice = ledger.get_user_by_username("alice")
+        assert admin is not None and alice is not None
+        ledger.add_audit_log(
+            "admin_event",
+            user_id=admin.id,
+            level="WARNING",
+            order_key="adm-1",
+            details={"src": "admin"},
+        )
+        ledger.add_audit_log(
+            "alice_event",
+            user_id=alice.id,
+            order_key="alc-1",
+            details={"src": "alice, ok"},
+        )
+
+        assert 'href="/activity/export"' in client.get("/").text
+        exported = client.get("/activity/export")
+        assert exported.status_code == 200
+        assert exported.headers["content-type"].startswith("text/csv")
+        text = exported.content.decode("utf-8-sig")
+        assert "admin_event" in text and "alice_event" in text
+        assert "adm-1" in text and "alc-1" in text
+        assert "alice, ok" in text and "WARNING" in text
+
+        client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+        _login_client(client, "alice", "AlicePass123!")
+        assert 'href="/activity/export"' not in client.get("/").text
+        assert client.get("/activity/export").status_code == 403
+        own_logs = client.get("/partials/logs").text
+        assert "alice_event" in own_logs
+        assert "admin_event" not in own_logs
+
+
 def _login_client(client: TestClient, username: str, password: str) -> str:
     login_page = client.get("/login")
     assert login_page.status_code == 200
