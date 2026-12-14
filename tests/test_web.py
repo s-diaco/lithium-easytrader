@@ -5,6 +5,7 @@ import http.server
 import os
 import re
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from lithium_easytrader import __version__
 from lithium_easytrader.auth import hash_password
+from lithium_easytrader.browser import _ContextSlot
 from lithium_easytrader.config import ORDER_ID_RE, Settings
 from lithium_easytrader.web.app import create_app
 from lithium_easytrader.web.i18n import TRANSLATIONS, get_translations
@@ -180,6 +182,133 @@ def test_i18n_translation_keys_match() -> None:
     for key in JS_KEYS:
         assert key in en_all and en_all[key].strip(), f"Missing EN JS key {key}"
         assert key in fa_all and fa_all[key].strip(), f"Missing FA JS key {key}"
+
+
+def test_easytrader_session_logoff_drops_broker_session(tmp_path: Path) -> None:
+    """Log off clears EasyTrader cookies, the live context, and the login flag."""
+    client, settings = _make_client(tmp_path)
+    with client:
+        csrf = _extract_csrf(client.get("/login").text)
+        logged_in = client.post(
+            "/login",
+            data={"username": "admin", "password": "TestPass1234!", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert logged_in.status_code == 303
+        app_cookie = client.cookies.get("le_session")
+        assert app_cookie
+
+        dash = client.get("/")
+        assert dash.status_code == 200
+        assert 'data-theme="light"' in dash.text
+        assert 'hx-post="/session/logout"' in dash.text
+        assert "Log off EasyTrader" in dash.text
+        assert "Log in to EasyTrader" in dash.text
+        dash_csrf = _extract_csrf(dash.text)
+
+        client.cookies.set("le_theme", "dark")
+        dark = client.get("/")
+        assert 'data-theme="dark"' in dark.text
+        assert 'hx-post="/session/logout"' in dark.text
+        client.cookies.set("le_theme", "light")
+
+        created = client.post(
+            "/orders",
+            data={
+                "csrf_token": dash_csrf,
+                "order_id": "keep-me",
+                "symbol": "فولاد",
+                "side": "buy",
+                "quantity": "10",
+                "price": "5000",
+                "execute_at": "2026-12-07T08:45:00+03:30",
+                "dry_run": "true",
+                "enabled": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert created.status_code == 200
+
+        uploaded = client.post(
+            "/session/upload",
+            data={"csrf_token": dash_csrf},
+            files={
+                "state_file": (
+                    "storage_state.json",
+                    b'{"cookies":[{"name":"sid","value":"live","domain":"d.easytrader.ir","path":"/"}],"origins":[]}',
+                    "application/json",
+                )
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert uploaded.status_code == 200
+
+        services = client.app.state.services
+        admin = services.ledger.get_user_by_username("admin")
+        assert admin is not None
+        state_path = settings.user_storage_state_path(admin.id)
+        assert state_path.exists()
+
+        class _Closing:
+            def __init__(self) -> None:
+                self.closed = False
+
+            async def close(self) -> None:
+                self.closed = True
+
+        live = _Closing()
+        services.browser._contexts[state_path.resolve()] = _ContextSlot(context=live)  # type: ignore[arg-type]
+        services.scheduler._last_session_ok_mono[admin.id] = time.monotonic()
+        services.scheduler._checked_keys.add((admin.id, "keep-me"))
+
+        denied = client.post("/session/logout", headers={"HX-Request": "true"})
+        assert denied.status_code == 403
+        assert state_path.exists()
+        assert not live.closed
+
+        logged_off = client.post(
+            "/session/logout",
+            data={"csrf_token": dash_csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert logged_off.status_code == 200
+        assert "Logged off EasyTrader" in logged_off.text
+        assert "Logged out of EasyTrader" in logged_off.text
+        assert ">MISSING<" in logged_off.text
+        assert not state_path.exists()
+        assert live.closed
+        assert state_path.resolve() not in services.browser._contexts
+        assert admin.id not in services.scheduler._last_session_ok_mono
+        assert (admin.id, "keep-me") not in services.scheduler._checked_keys
+        assert services.ledger.get_order(admin.id, "keep-me") is not None
+        assert services.ledger.get_user_by_username("admin") is not None
+        assert client.cookies.get("le_session") == app_cookie
+        assert client.get("/").status_code == 200
+
+        client.cookies.set("le_lang", "fa")
+        fa_page = client.get("/")
+        assert "خروج از ایزی‌تریدر" in fa_page.text
+        assert "ورود به ایزی‌تریدر" in fa_page.text
+        assert "از ایزی‌تریدر خارج شده‌اید" in fa_page.text
+        assert "ناموجود" in fa_page.text
+        client.cookies.set("le_lang", "en")
+
+        again = client.post(
+            "/session/upload",
+            data={"csrf_token": dash_csrf},
+            files={
+                "state_file": (
+                    "storage_state.json",
+                    b'{"cookies":[{"name":"sid","value":"fresh","domain":"d.easytrader.ir","path":"/"}],"origins":[]}',
+                    "application/json",
+                )
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert again.status_code == 200
+        assert state_path.exists()
+        saved = state_path.read_bytes()
+        assert b'"value": "fresh"' in saved or b'"value":"fresh"' in saved
 
 
 def test_language_switching_persists_across_login_and_partials(tmp_path: Path) -> None:

@@ -44,6 +44,7 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_self_disable": "You cannot disable your own signed-in account.",
         "flash_self_role": "You cannot change your own role while signed in.",
         "flash_session_failed": "Session check failed: {exc}",
+        "flash_session_logged_out": "Logged off EasyTrader. Sign in again before the next order.",
         "flash_session_result": "Session {status}: {detail}",
         "flash_state_invalid": "Invalid storage_state.json: {exc}",
         "flash_state_uploaded": "Uploaded storage_state.json ({cookies} cookies).",
@@ -98,6 +99,7 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_self_disable": "نمی‌توانید حساب کاربری فعال خودتان را غیرفعال کنید.",
         "flash_self_role": "در زمان ورود نمی‌توانید نقش خودتان را تغییر دهید.",
         "flash_session_failed": "بررسی نشست ناموفق بود: {exc}",
+        "flash_session_logged_out": "از ایزی‌تریدر خارج شدید. پیش از سفارش بعدی دوباره وارد شوید.",
         "flash_session_result": "وضعیت نشست ({status}): {detail}",
         "flash_state_invalid": "فایل storage_state.json نامعتبر است: {exc}",
         "flash_state_uploaded": "فایل storage_state.json با {cookies} کوکی بارگذاری شد.",
@@ -143,6 +145,7 @@ _FA_SESSION_STATUSES: dict[str, str] = {
 }
 
 _FA_KNOWN_DETAILS: dict[str, str] = {
+    "Logged out of EasyTrader": "از ایزی‌تریدر خارج شده‌اید",
     "Not checked yet": "هنوز بررسی نشده است",
     "storage_state.json not uploaded yet": "فایل نشست هنوز بارگذاری نشده است",
     "storage_state.json not found; login locally and upload it": (

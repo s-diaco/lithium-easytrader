@@ -186,6 +186,7 @@
         <div id="session-card">{% include "partials/_session_card.html" %}</div>
         <div class="actions-row">
           <button type="button" class="btn btn-primary" id="live-start">{{ icon('monitor') }}<span>{{ t.sess_login }}</span></button>
+          <button type="button" class="btn btn-ghost" hx-post="/session/logout" hx-target="#status-strip" hx-confirm="{{ t.sess_logout_confirm }}" hx-disabled-elt="this">{{ icon('logout', 'flip-rtl') }}<span>{{ t.sess_logout }}</span></button>
           <button type="button" class="ib ib-outline" hx-post="/session/check" hx-target="#status-strip" hx-disabled-elt="this" data-tip="{{ t.sess_verify }}" aria-label="{{ t.sess_verify }}">{{ icon('refresh', 'spin-busy') }}</button>
         </div>
         <p class="hint">{{ icon('shield') }} {{ t.sess_login_hint }}</p>
