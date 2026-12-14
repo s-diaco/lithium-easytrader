@@ -5,6 +5,9 @@
   <div class="sess-body">
     <small class="eyebrow">{{ t.sess_title }}</small>
     <strong class="sess-status">{{ session_health.status_display }}</strong>
+    {% if session_health.status == 'valid' and session_health.account %}
+    <p class="sess-account"><span class="muted">{{ t.sess_account }}</span> <bdi>{{ session_health.account }}</bdi></p>
+    {% endif %}
     <p class="sess-detail">{{ session_health.detail_display }}</p>
     <p class="sess-meta muted">{{ icon('clock') }}<span>{{ t.sess_checked }}:</span>
       <bdi class="mono">{% if session_health.checked_at %}{{ session_health.checked_at | ts_date }} {{ session_health.checked_at | ts_time }}{% else %}{{ t.never }}{% endif %}</bdi>

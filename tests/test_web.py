@@ -166,6 +166,62 @@ def test_login_rate_limit_csrf_and_order_workflow(tmp_path: Path) -> None:
         assert os.path.basename(str(sample_png)) == "sample_shot.png"
 
 
+def test_session_card_shows_broker_account(tmp_path: Path) -> None:
+    """Valid sessions show the broker profile label; anything else leaves the card alone."""
+    client, _ = _make_client(tmp_path)
+    with client:
+        csrf = _extract_csrf(client.get("/login").text)
+        logged_in = client.post(
+            "/login",
+            data={"username": "admin", "password": "TestPass1234!", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert logged_in.status_code == 303
+        services = client.app.state.services
+        admin = services.ledger.get_user_by_username("admin")
+        assert admin is not None
+
+        plain = client.get("/")
+        assert 'data-theme="light"' in plain.text
+        assert "sess-account" not in plain.text
+
+        services.ledger.set_session_health(
+            admin.id,
+            "valid",
+            "Authenticated session verified",
+            account="کاربر آزمایشی",
+        )
+        light = client.get("/")
+        assert "Signed in as" in light.text
+        assert "کاربر آزمایشی" in light.text
+        assert 'class="sess-account"' in light.text
+
+        client.cookies.set("le_theme", "dark")
+        dark = client.get("/")
+        assert 'data-theme="dark"' in dark.text
+        assert "کاربر آزمایشی" in dark.text
+        assert 'class="sess-account"' in dark.text
+
+        client.cookies.set("le_lang", "fa")
+        persian = client.get("/")
+        assert "وارد شده با" in persian.text
+        assert "کاربر آزمایشی" in persian.text
+        client.cookies.set("le_lang", "en")
+
+        services.ledger.set_session_health(admin.id, "expired", "Login prompt visible")
+        expired = client.get("/")
+        assert "sess-account" not in expired.text
+        assert "کاربر آزمایشی" not in expired.text
+
+        services.ledger.set_session_health(
+            admin.id, "valid", "Authenticated session verified", account="<b>x</b>"
+        )
+        escaped = client.get("/")
+        assert "<b>x</b>" not in escaped.text
+        assert "&lt;b&gt;x&lt;/b&gt;" in escaped.text
+        assert "Signed in as" in escaped.text
+
+
 def test_i18n_translation_keys_match() -> None:
     en_keys = set(TRANSLATIONS["en"].keys())
     fa_keys = set(TRANSLATIONS["fa"].keys())

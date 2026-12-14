@@ -157,6 +157,7 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     # ---- Session panel --------------------------------------------------
     "sess_title": ("EasyTrader session", "نشست ایزی‌تریدر"),
     "sess_checked": ("Last checked", "آخرین بررسی"),
+    "sess_account": ("Signed in as", "وارد شده با"),
     "sess_login": ("Log in to EasyTrader", "ورود به ایزی‌تریدر"),
     "sess_logout": ("Log off EasyTrader", "خروج از ایزی‌تریدر"),
     "sess_logout_confirm": ("Log off EasyTrader? The next order will not reuse this session.", "از ایزی‌تریدر خارج می‌شوید؟ سفارش بعدی از این نشست استفاده نمی‌کند."),

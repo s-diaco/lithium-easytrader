@@ -197,6 +197,7 @@ class Ledger:
                     session_status TEXT NOT NULL DEFAULT 'unknown',
                     session_checked_at TEXT NOT NULL DEFAULT '',
                     session_detail TEXT NOT NULL DEFAULT 'Not checked yet',
+                    session_account TEXT NOT NULL DEFAULT '',
                     telegram_chat_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -309,6 +310,11 @@ class Ledger:
                     ON audit_logs(user_id, id DESC);
                 """
             )
+
+            if "session_account" not in self._table_columns(conn, "users"):
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN session_account TEXT NOT NULL DEFAULT ''"
+                )
 
     def _ensure_legacy_migration_user(self, conn: sqlite3.Connection, now_iso: str) -> int:
         existing = conn.execute("SELECT id FROM users ORDER BY id ASC LIMIT 1").fetchone()
@@ -838,7 +844,10 @@ class Ledger:
             details={"active": active},
         )
 
-    def set_session_health(self, user_id: int, status: str, detail: str) -> None:
+    def set_session_health(
+        self, user_id: int, status: str, detail: str, *, account: str | None = None
+    ) -> None:
+        """Update session health. ``account=None`` keeps the stored broker label."""
         now_iso = now_tehran().isoformat()
         with self._connect() as conn:
             conn.execute(
@@ -847,27 +856,34 @@ class Ledger:
                 SET session_status = ?,
                     session_checked_at = ?,
                     session_detail = ?,
+                    session_account = COALESCE(?, session_account),
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (status, now_iso, detail, now_iso, user_id),
+                (status, now_iso, detail, account, now_iso, user_id),
             )
 
     def get_session_health(self, user_id: int) -> dict[str, str]:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT session_status, session_checked_at, session_detail
+                SELECT session_status, session_checked_at, session_detail, session_account
                 FROM users WHERE id = ?
                 """,
                 (user_id,),
             ).fetchone()
         if not row:
-            return {"status": "unknown", "checked_at": "", "detail": "User not found"}
+            return {
+                "status": "unknown",
+                "checked_at": "",
+                "detail": "User not found",
+                "account": "",
+            }
         return {
             "status": str(row["session_status"] or "unknown"),
             "checked_at": str(row["session_checked_at"] or ""),
             "detail": str(row["session_detail"] or "Not checked yet"),
+            "account": str(row["session_account"] or ""),
         }
 
     # ------------------------------------------------------------------

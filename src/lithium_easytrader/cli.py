@@ -305,7 +305,9 @@ def cmd_check_session(
                 storage_state_path=state_path, close_immediately=True
             ) as page:
                 res = await adapter.check_session(page)
-            ledger.set_session_health(user.id, res.status, res.detail)
+            ledger.set_session_health(
+                user.id, res.status, res.detail, account=res.account or None
+            )
             typer.echo(
                 f"[{user.username}] Session {res.status}: {res.detail} (url={res.url})"
             )
