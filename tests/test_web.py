@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from lithium_easytrader import __version__
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import ORDER_ID_RE, Settings
 from lithium_easytrader.web.app import create_app
@@ -44,7 +45,8 @@ def test_health_and_unauthenticated_redirect(tmp_path: Path) -> None:
     with client:
         h = client.get("/health")
         assert h.status_code == 200
-        assert h.json() == {"status": "ok"}
+        assert h.json() == {"status": "ok", "version": __version__}
+        assert __version__.strip()
         assert "Content-Security-Policy" in h.headers
 
         resp = client.get("/", follow_redirects=False)
@@ -305,6 +307,7 @@ def test_multi_panel_dashboard_structure_and_role_gating(tmp_path: Path) -> None
         assert title_match is not None
         title = title_match.group(1)
         assert "Orders" in title and "Lithium" in title
+        assert f'aria-label="Lithium {__version__}"' in html
         assert "<dialog" not in title
 
         assert 'role="tablist"' in html

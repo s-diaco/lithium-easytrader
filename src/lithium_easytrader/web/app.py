@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
+from .. import __version__
 from ..adapter import EasyTraderAdapter
 from ..auth import (
     SESSION_TTL_SECONDS,
@@ -259,6 +260,7 @@ def create_app(
         num=_num,
     )
     templates.env.globals["js_strings"] = _js_strings
+    templates.env.globals["app_version"] = __version__
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:
@@ -441,7 +443,7 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok"}
+        return {"status": "ok", "version": __version__}
 
     @app.post("/language")
     async def set_language(

@@ -72,6 +72,12 @@ lithium-easytrader login
 
 ---
 
+## Releases
+
+Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, …). On push to `main`, release-please opens a release PR that bumps the package version and changelog; merging that PR creates the GitHub release and tag. Do not hand-edit the version.
+
+---
+
 ## Production Deployment with `selfhost` Traefik Stack (Ubuntu VPS)
 
 ### 1. Ensure Host Clock NTP Sync
