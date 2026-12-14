@@ -7,8 +7,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install tzdata for Asia/Tehran + Playwright Chromium runtime libs, then clean apt cache
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Upgrade vulnerable glibc, OpenSSL, and libzstd, then install tzdata for Asia/Tehran + Playwright Chromium runtime libs and clean apt cache
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade \
+    libc6 \
+    libc-bin \
+    openssl \
+    libssl3t64 \
+    openssl-provider-legacy \
+    libzstd1 \
+    && apt-get install -y --no-install-recommends \
     tzdata \
     ca-certificates \
     libatomic1 \
