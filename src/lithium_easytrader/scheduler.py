@@ -251,13 +251,29 @@ class OrderScheduler:
                 clamped_ms=0.0,
                 applied_ms=0.0,
                 advance_suppressed=False,
+                source=None,
+                checked_at=None,
+                rtt_ms=None,
                 reason="disabled",
             )
         if not self.settings.compensate_broker_clock_offset:
+            if details is not None:
+                # Record the unused sample so a zero offset is explainable.
+                clock = self.ledger.get_broker_clock_status()
+                details.update(
+                    source=clock.source,
+                    checked_at=clock.checked_at or None,
+                    rtt_ms=clock.rtt_ms,
+                )
             return target_dt, 0.0
         broker_clock = self.ledger.get_broker_clock_status()
         if details is not None:
             details["reason"] = "missing_or_stale"
+            details.update(
+                source=broker_clock.source,
+                checked_at=broker_clock.checked_at or None,
+                rtt_ms=broker_clock.rtt_ms,
+            )
         if broker_clock.offset_ms is None or not broker_clock.checked_at:
             return target_dt, 0.0
         try:

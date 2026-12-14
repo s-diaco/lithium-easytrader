@@ -1,5 +1,7 @@
 """FastAPI application factory, multi-tenant security middleware, and HTMX dashboard routes."""
 
+import csv
+import io
 import json
 import logging
 import re
@@ -959,6 +961,42 @@ def create_app(
             headers={
                 "Content-Disposition": f'attachment; filename="orders-{user.username}.yaml"'
             },
+        )
+
+    @app.get("/activity/export")
+    async def export_activity(_user: AdminUser) -> Response:
+        """All users' audit rows. Non-admins are rejected before any log is read."""
+        logs = services.ledger.list_audit_logs(limit=None)
+        names = {u.id: u.username for u in services.ledger.list_users()}
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "user_id",
+                "username",
+                "created_at",
+                "level",
+                "event",
+                "order_key",
+                "details_json",
+            ]
+        )
+        for log in reversed(logs):
+            writer.writerow(
+                [
+                    "" if log.user_id is None else log.user_id,
+                    names.get(log.user_id, "") if log.user_id is not None else "",
+                    log.created_at,
+                    log.level,
+                    log.event,
+                    log.order_key or "",
+                    log.details_json or "",
+                ]
+            )
+        return Response(
+            content="\ufeff" + buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="activity.csv"'},
         )
 
     @app.post("/orders/{order_key}/toggle-enabled")

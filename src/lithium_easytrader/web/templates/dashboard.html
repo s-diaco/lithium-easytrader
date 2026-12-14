@@ -230,7 +230,10 @@
     <div class="card card-flush">
       <div class="card-head pad">
         <span class="badge-ic tone-info">{{ icon('scroll') }}</span><h2>{{ t.nav_activity }}</h2>
-        <button type="button" class="ib ib-sm push" data-refresh="#logs-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        {% if user.is_admin %}
+        <a class="ib ib-sm push" href="/activity/export" data-tip="{{ t.export_activity }}" aria-label="{{ t.export_activity }}">{{ icon('download') }}</a>
+        {% endif %}
+        <button type="button" class="ib ib-sm{% if not user.is_admin %} push{% endif %}" data-refresh="#logs-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
       </div>
       <div id="logs-region" class="scroll-x" hx-get="/partials/logs" hx-trigger="refresh">
         {% include "partials/logs.html" %}

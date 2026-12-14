@@ -709,19 +709,20 @@ class Ledger:
         self,
         *,
         user_id: int | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
     ) -> list[AuditLogRecord]:
+        """Newest first. ``limit=None`` returns every matching row (admin export)."""
+        sql = "SELECT * FROM audit_logs"
+        params: list[Any] = []
+        if user_id is not None:
+            sql += " WHERE user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY id DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         with self._connect() as conn:
-            if user_id is not None:
-                rows = conn.execute(
-                    "SELECT * FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-                    (user_id, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [
             AuditLogRecord(
                 id=int(r["id"]),
