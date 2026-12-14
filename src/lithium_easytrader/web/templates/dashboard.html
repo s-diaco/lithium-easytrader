@@ -51,14 +51,14 @@
 <main class="main" id="main" tabindex="-1">
   <header class="topbar">
     <div class="topbar-title">
-      <div class="topbar-heading">
-        <h1 id="page-title">{{ t.nav_orders }}</h1>
-        <span class="pill tone-mute mono" id="app-version">{{ app_version }}</span>
-      </div>
+      <h1 id="page-title">{{ t.nav_orders }}</h1>
       <p id="page-sub" class="muted">{{ t.sub_orders }}</p>
     </div>
-    <div id="status-strip" class="status-strip" aria-label="{{ t.status_label }}" hx-get="/partials/status" hx-trigger="refresh" hx-swap="innerHTML">
-      {% include "partials/status.html" %}
+    <div class="topbar-end">
+      <div id="status-strip" class="status-strip" aria-label="{{ t.status_label }}" hx-get="/partials/status" hx-trigger="refresh" hx-swap="innerHTML">
+        {% include "partials/status.html" %}
+      </div>
+      <span class="pill tone-mute mono" id="app-version">{{ app_version }}</span>
     </div>
   </header>
 
