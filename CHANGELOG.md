@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* show the EasyTrader account on the session card ([#25](https://github.com/s-diaco/lithium-easytrader/issues/25)) ([953d037](https://github.com/s-diaco/lithium-easytrader/commit/953d03711d453bab1908c96af72f301a44f7e819))
+
 ## [0.2.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.1.0...v0.2.0) (2026-12-14)
 
 
