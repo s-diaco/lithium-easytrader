@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.1.0...v0.2.0) (2026-12-14)
+
+
+### Features
+
+* add EasyTrader session logoff ([#24](https://github.com/s-diaco/lithium-easytrader/issues/24)) ([62e8db5](https://github.com/s-diaco/lithium-easytrader/commit/62e8db5b603e5dff8016cf3db03b463a561e8e07))
+
 ## 0.1.0 (2026-12-14)
 
 
