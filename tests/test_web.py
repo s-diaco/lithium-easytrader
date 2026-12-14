@@ -308,7 +308,11 @@ def test_multi_panel_dashboard_structure_and_role_gating(tmp_path: Path) -> None
         title = title_match.group(1)
         assert "Orders" in title and "Lithium" in title
         assert f'aria-label="Lithium {__version__}"' in html
-        assert f'id="app-version">{__version__}</span>' in html
+        assert re.search(
+            rf'class="topbar-end".*id="status-strip".*id="app-version">{re.escape(__version__)}</span>',
+            html,
+            re.S,
+        )
         assert "<dialog" not in title
 
         assert 'role="tablist"' in html
