@@ -35,6 +35,13 @@ def normalize_numeric_text(text: str) -> str:
     return re.sub(r"[^\d]", "", translated)
 
 
+def normalize_profile_account(raw: object) -> str:
+    """Collapse whitespace. Non-text and blank profile labels are empty."""
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split())
+
+
 def is_auth_callback_url(url: str) -> bool:
     """Return True if URL is an OIDC/SSO callback route currently exchanging tokens."""
     path = urlparse(url).path.lower()
@@ -58,6 +65,7 @@ class SessionCheckResult:
     status: Literal["valid", "expired", "unknown"]
     detail: str
     url: str
+    account: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +353,25 @@ class EasyTraderAdapter:
             )
         return None
 
+    async def _read_profile_account(self, page: Page) -> str:
+        """Text of [data-testid='user-profile']. A miss or error returns '' and does not raise."""
+        try:
+            # 300ms ceiling so a stuck page cannot hold an order behind this read.
+            raw = await asyncio.wait_for(
+                page.evaluate(
+                    """sel => {
+                        const el = document.querySelector(sel);
+                        if (!el) return "";
+                        return el.innerText || el.textContent || "";
+                    }""",
+                    "[data-testid='user-profile']",
+                ),
+                timeout=0.3,
+            )
+        except Exception:
+            return ""
+        return normalize_profile_account(raw)
+
     async def check_session(self, page: Page) -> SessionCheckResult:
         """Navigate to trade_url and inspect whether session is authenticated."""
         await self._goto_and_settle(page)
@@ -379,6 +406,7 @@ class EasyTraderAdapter:
                     status="valid",
                     detail=f"Authenticated session verified (matched: {auth_sel})",
                     url=page.url,
+                    account=await self._read_profile_account(page),
                 )
             if time.monotonic() >= poll_deadline:
                 break

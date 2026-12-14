@@ -591,6 +591,7 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
 :lang(fa) .eyebrow { letter-spacing: 0; text-transform: none; }
 .sess-status { font-size: 24px; font-weight: 800; color: var(--tone); }
 .sess-detail { color: var(--text-2); overflow-wrap: anywhere; }
+.sess-account { font-weight: 650; overflow-wrap: anywhere; color: var(--text); }
 .sess-meta { display: flex; align-items: center; gap: 6px; font-size: 12.5px; }
 .sess-meta .i { width: 14px; height: 14px; }
 .steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: grid; gap: 12px; }

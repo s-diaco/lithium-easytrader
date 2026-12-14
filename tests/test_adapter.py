@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import functools
 import glob
 import http.server
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -104,6 +106,36 @@ def test_auth_callback_and_login_url_classification() -> None:
     assert is_login_redirect_url(cb_url) is False
     assert is_login_redirect_url("https://login.emofid.com/auth/realms/mofid") is True
     assert is_login_redirect_url("https://d.easytrader.ir/") is False
+
+
+class _ProfilePage:
+    def __init__(self, payload: object) -> None:
+        self.payload = payload
+
+    async def evaluate(self, _script: str, selector: str) -> object:
+        assert selector == "[data-testid='user-profile']"
+        if self.payload is _HANG:
+            await asyncio.sleep(5)
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        return self.payload
+
+
+_HANG = object()
+
+
+@pytest.mark.asyncio
+async def test_profile_account_read_miss_does_not_fail(tmp_path: Path) -> None:
+    """A missing, blank, or stuck profile label stays empty and does not raise."""
+    adapter = EasyTraderAdapter(load_selectors(ROOT_DIR / "selectors.yaml"), tmp_path)
+    labeled = await adapter._read_profile_account(_ProfilePage("  کاربر آزمایشی \n"))
+    assert labeled == "کاربر آزمایشی"
+    assert await adapter._read_profile_account(_ProfilePage("   ")) == ""
+    assert await adapter._read_profile_account(_ProfilePage(None)) == ""
+    assert await adapter._read_profile_account(_ProfilePage(RuntimeError("detached"))) == ""
+    started = time.monotonic()
+    assert await adapter._read_profile_account(_ProfilePage(_HANG)) == ""
+    assert time.monotonic() - started < 1
 
 
 @pytest.mark.asyncio
@@ -207,6 +239,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             session = await adapter.check_session(page)
             assert session.authenticated is True
             assert session.status == "valid"
+            assert session.account == "کاربر آزمایشی"
 
             probes = await adapter.inspect_selectors(page, symbol="فولاد")
             probe_map = {p.group: p.count for p in probes}
@@ -470,6 +503,7 @@ async def test_adapter_against_mock_easytrader(tmp_path: Path, mock_broker_url: 
             expired = await adapter_login.check_session(page)
             assert expired.authenticated is False
             assert expired.status == "expired"
+            assert expired.account == ""
 
         # 9. Isolated BrowserContexts per user storage_state_path
         state_a = tmp_path / "user_a.json"

@@ -86,6 +86,14 @@ def test_multi_tenant_isolation_and_same_order_keys(tmp_path: Path) -> None:
     ledger.set_session_health(bob.id, "expired", "login needed")
     assert ledger.get_session_health(alice.id)["status"] == "valid"
     assert ledger.get_session_health(bob.id)["status"] == "expired"
+    assert ledger.get_session_health(alice.id)["account"] == ""
+
+    ledger.set_session_health(alice.id, "valid", "ok", account="کاربر آزمایشی")
+    assert ledger.get_session_health(alice.id)["account"] == "کاربر آزمایشی"
+    ledger.set_session_health(alice.id, "valid", "rechecked")
+    assert ledger.get_session_health(alice.id)["account"] == "کاربر آزمایشی"
+    ledger.set_session_health(alice.id, "valid", "cleared", account="")
+    assert ledger.get_session_health(alice.id)["account"] == ""
 
     # Cancelling Bob's order does not touch Alice's order
     assert ledger.cancel_order(bob.id, "open-1") is True

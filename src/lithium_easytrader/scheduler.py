@@ -217,7 +217,9 @@ class OrderScheduler:
             if result.authenticated:
                 await self._maybe_persist_user_state(state_path)
 
-        self.ledger.set_session_health(user.id, result.status, result.detail)
+        self.ledger.set_session_health(
+            user.id, result.status, result.detail, account=result.account or None
+        )
         if result.authenticated:
             self._last_session_ok_mono[user.id] = time.monotonic()
         else:

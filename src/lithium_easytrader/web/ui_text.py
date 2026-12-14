@@ -157,6 +157,7 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     # ---- Session panel --------------------------------------------------
     "sess_title": ("EasyTrader session", "نشست ایزی‌تریدر"),
     "sess_checked": ("Last checked", "آخرین بررسی"),
+    "sess_account": ("Signed in as", "وارد شده با"),
     "sess_login": ("Log in to EasyTrader", "ورود به ایزی‌تریدر"),
     "sess_login_hint": ("Opens a live, isolated browser. You type your credentials, CAPTCHA and OTP yourself — nothing is stored except the session cookies.", "یک مرورگر زنده و مجزا باز می‌شود. نام کاربری، کپچا و رمز یک‌بارمصرف را خودتان وارد می‌کنید — جز کوکی‌های نشست چیزی ذخیره نمی‌شود."),
     "sess_verify": ("Verify session now", "بررسی فوری نشست"),
