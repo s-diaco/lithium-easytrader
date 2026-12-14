@@ -297,7 +297,7 @@ def test_retry_column_migration_atomic_claim_and_nearby_symbol_check(tmp_path: P
     assert ledger.get_order(alice.id, "o2").status == "CANCELLED"  # type: ignore[union-attr]
 
     # Broker clock status persists globally in app_state
-    ledger.set_broker_clock_status(
+    stored, wrote = ledger.set_broker_clock_status(
         BrokerClockStatus(
             offset_ms=-125.5,
             rtt_ms=42.0,
@@ -306,7 +306,9 @@ def test_retry_column_migration_atomic_claim_and_nearby_symbol_check(tmp_path: P
             warning=None,
         )
     )
+    assert wrote is True
     loaded = ledger.get_broker_clock_status()
+    assert loaded == stored
     assert loaded.offset_ms == -125.5
     assert loaded.rtt_ms == 42.0
     assert loaded.source == "http-date-edge"

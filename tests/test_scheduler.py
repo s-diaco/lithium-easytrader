@@ -749,7 +749,7 @@ def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected
         BrokerClockStatus(
             offset,
             10,
-            "local-http-date",
+            "http-date-edge",
             (now_tehran() - timedelta(seconds=age)).isoformat(),
             None,
         )
@@ -767,9 +767,59 @@ def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected
         assert details["advance_suppressed"] is False
         assert details["requested_ms"] == offset
         assert details["reason"] == "applied"
+        assert details["source"] == "http-date-edge"
     if offset and offset > 0 and expected != 0:
         assert applied == min(offset, 300)
         assert target < order.execute_at_dt
+
+
+def test_comp_edge_only_rejects_coarse_preserves_signed(tmp_path):
+    """False −803ms coarse must not Comp; fresh edge keeps signed apply + ledger."""
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 3000
+    checked = now_tehran().isoformat()
+
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(-803.15, 50.0, "http-date", checked, None)
+    )
+    details = {}
+    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    assert applied == 0.0
+    assert target == order.execute_at_dt
+    assert details["reason"] == "coarse_rejected"
+    assert details["source"] == "http-date"
+    assert details["requested_ms"] == -803.15
+
+    edge_offset = 40.25
+    stored, wrote = scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(edge_offset, 12.0, "http-date-edge", checked, None)
+    )
+    assert wrote is True and stored.source == "http-date-edge"
+    kept, wrote_coarse = scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(-803.15, 50.0, "http-date", now_tehran().isoformat(), None)
+    )
+    assert wrote_coarse is False
+    assert kept.offset_ms == edge_offset
+    assert kept.source == "http-date-edge"
+
+    details = {}
+    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    assert applied == edge_offset
+    assert target == order.execute_at_dt - timedelta(milliseconds=edge_offset)
+    assert details["reason"] == "applied"
+    assert details["source"] == "http-date-edge"
+    assert details["applied_ms"] == edge_offset
+
+    neg = -125.5
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(neg, 20.0, "http-date-edge", now_tehran().isoformat(), None)
+    )
+    details = {}
+    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    assert applied == neg
+    assert target == order.execute_at_dt - timedelta(milliseconds=neg)
+    assert details["reason"] == "applied"
 
 
 @pytest.mark.parametrize("mode", ["exact", "backward", "oversleep", "stop", "cancel"])

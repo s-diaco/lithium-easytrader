@@ -18,6 +18,7 @@ from .config import Settings
 from .ledger import Ledger, OrderRecord
 from .notifier import Notifier
 from .timeutil import (
+    BROKER_CLOCK_STATUS_FRESHNESS_S,
     BrokerClockStatus,
     ClockSyncStatus,
     check_clock_sync,
@@ -233,20 +234,25 @@ class OrderScheduler:
         return result
 
     async def probe_broker_clock(self, *, precise: bool = False) -> BrokerClockStatus:
-        """Measure local vs d.easytrader.ir HTTP Date offset and store in ledger."""
+        """Measure local vs d.easytrader.ir HTTP Date offset and store in ledger.
+
+        Coarse probes never displace a fresh ``http-date-edge`` sample. Comp only
+        applies edge samples (dashboard Probe Broker Clock); order path does not
+        run a blocking precise probe.
+        """
         status = await measure_broker_clock_offset(
             self.settings.broker_base_url,
             sample_second_edge=precise,
         )
-        self.ledger.set_broker_clock_status(status)
+        stored, _wrote = self.ledger.set_broker_clock_status(status)
         if status.offset_ms is not None:
             self._last_broker_clock_mono = time.monotonic()
-        return status
+        return stored
 
     def _resolve_effective_target(
         self, target_dt: datetime, details: dict | None = None
     ) -> tuple[datetime, float]:
-        """Apply clamped broker HTTP Date offset: delay or advance within max."""
+        """Apply clamped offset only from a fresh ``http-date-edge`` sample."""
         if details is not None:
             details.update(
                 requested_ms=None,
@@ -270,11 +276,12 @@ class OrderScheduler:
             return target_dt, 0.0
         broker_clock = self.ledger.get_broker_clock_status()
         if details is not None:
-            details["reason"] = "missing_or_stale"
             details.update(
                 source=broker_clock.source,
                 checked_at=broker_clock.checked_at or None,
                 rtt_ms=broker_clock.rtt_ms,
+                requested_ms=broker_clock.offset_ms,
+                reason="missing_or_stale",
             )
         if broker_clock.offset_ms is None or not broker_clock.checked_at:
             return target_dt, 0.0
@@ -283,9 +290,14 @@ class OrderScheduler:
             if checked_dt.tzinfo is None:
                 checked_dt = checked_dt.replace(tzinfo=target_dt.tzinfo)
             age_s = (now_tehran() - checked_dt).total_seconds()
-            if age_s > 1800 or age_s < -60:
+            if age_s > BROKER_CLOCK_STATUS_FRESHNESS_S or age_s < -60:
                 return target_dt, 0.0
         except Exception:
+            return target_dt, 0.0
+
+        if broker_clock.source != "http-date-edge":
+            if details is not None:
+                details["reason"] = "coarse_rejected"
             return target_dt, 0.0
 
         max_comp = float(self.settings.max_broker_clock_compensation_ms)

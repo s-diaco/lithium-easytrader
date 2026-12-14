@@ -17,7 +17,7 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes); optional clamped compensation may delay or advance dispatch within `MAX_BROKER_CLOCK_COMPENSATION_MS`.
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes); optional clamped compensation may delay or advance dispatch within `MAX_BROKER_CLOCK_COMPENSATION_MS`, but only from a fresh dashboard **Probe Broker Clock** (`http-date-edge`) sample—not from coarse session-check probes.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -175,23 +175,30 @@ continuous monitoring or proof that the broker's clock agrees with the host.
 Reported clock errors are estimates, not guaranteed error bounds.
 
 HTTP `Date` is a web-server clock observation, **not an exchange admission clock**.
-With `COMPENSATE_BROKER_CLOCK_OFFSET=true`, offsets are freshness-checked and
-clamped by `MAX_BROKER_CLOCK_COMPENSATION_MS`. Positive offset (broker ahead of
-local) advances dispatch; negative offset delays it. Neither average Playwright
-click latency nor network RTT is subtracted from `execute_at`: doing that could
-submit early beyond the measured clock skew. Playwright actionability, durable
-safety checks, OS scheduling, browser processing, and network transit still cause
-positive lateness. Exact broker receipt, acceptance, and queue position cannot be
-guaranteed by this implementation.
+With `COMPENSATE_BROKER_CLOCK_OFFSET=true`, only a fresh **`http-date-edge`**
+sample (dashboard **Probe Broker Clock**, within the same ~30 minute freshness
+window) is applied, clamped by `MAX_BROKER_CLOCK_COMPENSATION_MS`. Coarse
+`http-date` samples from session check / precheck are retained for diagnostics
+but never feed Comp, and cannot overwrite a fresh edge sample (including when a
+coarse probe finishes after an interleaved edge write). Pre-upgrade ledger rows
+that are only `http-date` are ignored for Comp until an operator runs Probe.
+The order path does **not** run a blocking precise probe. Positive edge offset
+(broker ahead of local) advances dispatch; negative delays it. Neither average
+Playwright click latency nor network RTT is subtracted from `execute_at`.
+Playwright actionability, durable safety checks, OS scheduling, browser
+processing, and network transit still cause positive lateness. Exact broker
+receipt, acceptance, and queue position cannot be guaranteed by this
+implementation.
 
 `order_execution_summary` records `scheduled_not_before_at`, `effective_target_at`,
-clock health/source/observation time, requested/clamped/applied compensation,
-`claim_started_at`, `claim_completed_at`, `claim_duration_ms`,
-`final_gate_completed_at`, and `click_started_at`. `click_start_drift_ms` is relative
-to the original entered time, not a compensated deadline. `first_browser_event_ms`,
-when observed, is page-relative `performance.now()`, **not host time**. These
-non-authoritative diagnostics are persisted after finalization; their failure
-cannot change the finalized execution result.
+clock health/source/observation time, requested/clamped/applied compensation with
+selected `source` / decision `reason`, `claim_started_at`, `claim_completed_at`,
+`claim_duration_ms`, `final_gate_completed_at`, and `click_started_at`.
+`click_start_drift_ms` is relative to the original entered time, not a
+compensated deadline. `first_browser_event_ms`, when observed, is page-relative
+`performance.now()`, **not host time**. These non-authoritative diagnostics are
+persisted after finalization; their failure cannot change the finalized
+execution result.
 
 ### Retry spacing and result detection
 
