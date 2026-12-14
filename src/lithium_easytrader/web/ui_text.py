@@ -158,6 +158,8 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "sess_title": ("EasyTrader session", "نشست ایزی‌تریدر"),
     "sess_checked": ("Last checked", "آخرین بررسی"),
     "sess_login": ("Log in to EasyTrader", "ورود به ایزی‌تریدر"),
+    "sess_logout": ("Log off EasyTrader", "خروج از ایزی‌تریدر"),
+    "sess_logout_confirm": ("Log off EasyTrader? The next order will not reuse this session.", "از ایزی‌تریدر خارج می‌شوید؟ سفارش بعدی از این نشست استفاده نمی‌کند."),
     "sess_login_hint": ("Opens a live, isolated browser. You type your credentials, CAPTCHA and OTP yourself — nothing is stored except the session cookies.", "یک مرورگر زنده و مجزا باز می‌شود. نام کاربری، کپچا و رمز یک‌بارمصرف را خودتان وارد می‌کنید — جز کوکی‌های نشست چیزی ذخیره نمی‌شود."),
     "sess_verify": ("Verify session now", "بررسی فوری نشست"),
     "sess_upload_title": ("Upload storage_state.json", "بارگذاری storage_state.json"),

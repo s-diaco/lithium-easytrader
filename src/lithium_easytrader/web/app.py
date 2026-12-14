@@ -1195,6 +1195,31 @@ def create_app(
             )
         return RedirectResponse(url="/", status_code=303)
 
+    @app.post("/session/logout")
+    async def logout_easytrader_session(request: Request, user: CsrfUser) -> Response:
+        """Drop this user's EasyTrader cookies, browser context, and login flag."""
+        lang = _request_lang(request)
+        await services.interactive_login.cancel_user_session(user.id)
+        state_path = services.settings.user_storage_state_path(user.id)
+        await services.browser.reset_session(state_path)
+        with suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        services.scheduler.invalidate_user_session_cache(user.id)
+        services.ledger.set_session_health(user.id, "missing", "Logged out of EasyTrader")
+        services.ledger.add_audit_log(
+            "easytrader_session_logged_out",
+            user_id=user.id,
+            details={"by": user.username},
+        )
+        flash = ("success", format_text(lang, "flash_session_logged_out"))
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/status.html",
+                dashboard_context(request, user, flash=flash),
+            )
+        return RedirectResponse(url="/#session", status_code=303)
+
     @app.post("/diagnostics/broker-clock")
     async def probe_broker_clock_route(
         request: Request,
