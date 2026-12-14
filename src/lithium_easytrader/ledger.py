@@ -15,6 +15,7 @@ from typing import Any, Literal
 from .auth import hash_password, normalize_username
 from .config import OrderInput, OrderSide
 from .timeutil import (
+    BROKER_CLOCK_STATUS_FRESHNESS_S,
     BrokerClockStatus,
     normalize_symbol_key,
     now_tehran,
@@ -760,49 +761,8 @@ class Ledger:
                 (key, value, now_iso),
             )
 
-    def set_broker_clock_status(self, status: BrokerClockStatus) -> None:
-        """Persist latest global EasyTrader HTTP Date offset measurement in app_state."""
-        now_iso = now_tehran().isoformat()
-        pairs = (
-            (
-                "broker_clock_offset_ms",
-                "" if status.offset_ms is None else f"{status.offset_ms:.2f}",
-            ),
-            (
-                "broker_clock_rtt_ms",
-                "" if status.rtt_ms is None else f"{status.rtt_ms:.2f}",
-            ),
-            ("broker_clock_source", status.source),
-            ("broker_clock_checked_at", status.checked_at),
-            ("broker_clock_warning", status.warning or ""),
-        )
-        with self._connect() as conn:
-            for k, v in pairs:
-                conn.execute(
-                    """
-                    INSERT INTO app_state(key, value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE
-                        SET value = excluded.value, updated_at = excluded.updated_at
-                    """,
-                    (k, v, now_iso),
-                )
-
-    def get_broker_clock_status(self) -> BrokerClockStatus:
-        """Read latest stored EasyTrader HTTP Date offset measurement."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT key, value FROM app_state
-                WHERE key IN (
-                    'broker_clock_offset_ms',
-                    'broker_clock_rtt_ms',
-                    'broker_clock_source',
-                    'broker_clock_checked_at',
-                    'broker_clock_warning'
-                )
-                """
-            ).fetchall()
+    @staticmethod
+    def _broker_clock_status_from_rows(rows: list[sqlite3.Row] | list) -> BrokerClockStatus:
         data = {str(r["key"]): str(r["value"]) for r in rows}
         raw_offset = data.get("broker_clock_offset_ms", "").strip()
         raw_rtt = data.get("broker_clock_rtt_ms", "").strip()
@@ -822,6 +782,91 @@ class Ledger:
             checked_at=data.get("broker_clock_checked_at", ""),
             warning=warning,
         )
+
+    @staticmethod
+    def _fresh_edge_protects(existing: BrokerClockStatus) -> bool:
+        """True when a stored edge sample is still within Comp freshness."""
+        if (
+            existing.source != "http-date-edge"
+            or existing.offset_ms is None
+            or not existing.checked_at
+        ):
+            return False
+        try:
+            checked_dt = datetime.fromisoformat(existing.checked_at)
+            if checked_dt.tzinfo is None:
+                checked_dt = checked_dt.replace(tzinfo=now_tehran().tzinfo)
+            age_s = (now_tehran() - checked_dt).total_seconds()
+            return -60 <= age_s <= BROKER_CLOCK_STATUS_FRESHNESS_S
+        except Exception:
+            return False
+
+    def set_broker_clock_status(self, status: BrokerClockStatus) -> tuple[BrokerClockStatus, bool]:
+        """Persist broker clock sample. Non-edge never replaces a fresh http-date-edge.
+
+        Returns ``(stored_status, wrote)``. Atomic vs interleaved probe completions.
+        """
+        now_iso = now_tehran().isoformat()
+        pairs = (
+            (
+                "broker_clock_offset_ms",
+                "" if status.offset_ms is None else f"{status.offset_ms:.2f}",
+            ),
+            (
+                "broker_clock_rtt_ms",
+                "" if status.rtt_ms is None else f"{status.rtt_ms:.2f}",
+            ),
+            ("broker_clock_source", status.source),
+            ("broker_clock_checked_at", status.checked_at),
+            ("broker_clock_warning", status.warning or ""),
+        )
+        with self._connect() as conn:
+            # Serialize read+decide+write so a late coarse completion cannot
+            # clobber an edge that landed while the coarse probe was in flight.
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT key, value FROM app_state
+                WHERE key IN (
+                    'broker_clock_offset_ms',
+                    'broker_clock_rtt_ms',
+                    'broker_clock_source',
+                    'broker_clock_checked_at',
+                    'broker_clock_warning'
+                )
+                """
+            ).fetchall()
+            existing = self._broker_clock_status_from_rows(rows)
+            if status.source != "http-date-edge" and self._fresh_edge_protects(existing):
+                return existing, False
+            for k, v in pairs:
+                conn.execute(
+                    """
+                    INSERT INTO app_state(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE
+                        SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (k, v, now_iso),
+                )
+        return status, True
+
+    def get_broker_clock_status(self) -> BrokerClockStatus:
+        """Read latest stored EasyTrader HTTP Date offset measurement."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT key, value FROM app_state
+                WHERE key IN (
+                    'broker_clock_offset_ms',
+                    'broker_clock_rtt_ms',
+                    'broker_clock_source',
+                    'broker_clock_checked_at',
+                    'broker_clock_warning'
+                )
+                """
+            ).fetchall()
+        return self._broker_clock_status_from_rows(rows)
 
     def is_kill_switch_active(self, user_id: int) -> bool:
         with self._connect() as conn:

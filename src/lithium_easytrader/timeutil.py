@@ -18,6 +18,8 @@ import httpx
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 STA_UNSYNC = 0x0040
+# Shared freshness for Comp apply + coarse-vs-edge ledger protection (seconds).
+BROKER_CLOCK_STATUS_FRESHNESS_S = 1800
 
 
 @dataclass(frozen=True, slots=True)
