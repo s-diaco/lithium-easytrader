@@ -386,8 +386,10 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 20px;
   margin-bottom: 22px; padding: 6px 0;
 }
+.topbar-heading { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .topbar-title h1 { font-size: 26px; font-weight: 800; }
 .topbar-title p { font-size: 13.5px; margin-top: 2px; }
+#app-version { height: 24px; padding: 0 8px; font-size: 12px; }
 .panel { display: grid; gap: 18px; animation: rise .28s ease both; }
 @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 

@@ -9,7 +9,7 @@
 {# ------------------------------------------------------------- Rail #}
 <aside class="rail">
   <div class="rail-inner">
-    <a href="#orders" class="rail-logo" data-tip="{{ t.app_name }} — {{ t.brand_tag }}" data-tip-side="end" aria-label="{{ t.app_name }}">
+    <a href="#orders" class="rail-logo" data-tip="{{ t.app_name }} {{ app_version }} — {{ t.brand_tag }}" data-tip-side="end" aria-label="{{ t.app_name }} {{ app_version }}">
       <img src="/static/lithium.png" alt="" width="34" height="34">
     </a>
     <nav class="rail-nav" role="tablist" aria-label="{{ t.nav_label }}">
@@ -51,7 +51,10 @@
 <main class="main" id="main" tabindex="-1">
   <header class="topbar">
     <div class="topbar-title">
-      <h1 id="page-title">{{ t.nav_orders }}</h1>
+      <div class="topbar-heading">
+        <h1 id="page-title">{{ t.nav_orders }}</h1>
+        <span class="pill tone-mute mono" id="app-version">{{ app_version }}</span>
+      </div>
       <p id="page-sub" class="muted">{{ t.sub_orders }}</p>
     </div>
     <div id="status-strip" class="status-strip" aria-label="{{ t.status_label }}" hx-get="/partials/status" hx-trigger="refresh" hx-swap="innerHTML">

@@ -69,5 +69,5 @@ ssh root@193.111.234.251 "sleep 3 && docker ps --filter name=lithium-easytrader 
 Confirm:
 - Container status is `Up ... (healthy)`.
 - Logs show `Order scheduler started.` and `Uvicorn running on http://0.0.0.0:8000`.
-- `/health` returns `{"status":"ok"}`.
+- `/health` returns `{"status":"ok","version":"<package version>"}`.
 - `lithium-easytrader list-users` lists the expected users without errors.
