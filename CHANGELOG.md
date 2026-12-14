@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.0...v0.3.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* read the EasyTrader account name from the footer ([#28](https://github.com/s-diaco/lithium-easytrader/issues/28)) ([32bf37c](https://github.com/s-diaco/lithium-easytrader/commit/32bf37cdd7279a4e932ea954897486387336472a))
+
 ## [0.3.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
