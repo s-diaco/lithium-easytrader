@@ -354,7 +354,7 @@ class EasyTraderAdapter:
         return None
 
     async def _read_profile_account(self, page: Page) -> str:
-        """Text of [data-testid='user-profile']. A miss or error returns '' and does not raise."""
+        """Footer account label. A miss or error returns '' and does not raise."""
         try:
             # 300ms ceiling so a stuck page cannot hold an order behind this read.
             raw = await asyncio.wait_for(
@@ -364,7 +364,7 @@ class EasyTraderAdapter:
                         if (!el) return "";
                         return el.innerText || el.textContent || "";
                     }""",
-                    "[data-testid='user-profile']",
+                    "desktop-footer .bottombar .font-bold > .truncate",
                 ),
                 timeout=0.3,
             )
