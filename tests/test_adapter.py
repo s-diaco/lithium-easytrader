@@ -113,7 +113,7 @@ class _ProfilePage:
         self.payload = payload
 
     async def evaluate(self, _script: str, selector: str) -> object:
-        assert selector == "[data-testid='user-profile']"
+        assert selector == "desktop-footer .bottombar .font-bold > .truncate"
         if self.payload is _HANG:
             await asyncio.sleep(5)
         if isinstance(self.payload, Exception):
