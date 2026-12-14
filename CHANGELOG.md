@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.1...v0.3.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* upgrade vulnerable glibc, openssl, and libzstd packages ([#31](https://github.com/s-diaco/lithium-easytrader/issues/31)) ([ac69075](https://github.com/s-diaco/lithium-easytrader/commit/ac6907501e03d27513bae1710cc0876d72cc965b))
+
 ## [0.3.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.0...v0.3.1) (2026-12-14)
 
 
