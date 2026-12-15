@@ -431,24 +431,18 @@ class OrderScheduler:
             )
         return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
-    def _plan_open_clicks(self, open_at: datetime, *, attempts: int = 2) -> OpenClickPlan:
-        """Fresh average and two attempts → pair on broker time. Otherwise one click.
+    def _plan_open_clicks(self, open_at: datetime) -> OpenClickPlan:
+        """Fresh average → pair on broker time. Otherwise one click.
 
         The pair center uses the clamped average offset even when compensation is
         off: a host-centered pair misses when the host error is larger than
-        one-way. One attempt, or no fresh average, stays on the compensation flag.
+        one-way. No fresh average stays on the compensation flag. The attempt
+        budget does not drop the pair; the broker rejects a doubled order.
         A dashboard Probe is not this average.
         """
         edge = self._fresh_open_edge(open_at)
-        if edge is None or attempts < 2:
+        if edge is None:
             center_at, applied_ms = self._resolve_effective_target(open_at)
-            one_way = edge.rtt_ms / 2.0 if edge is not None else None
-            exceeds = (
-                edge is not None
-                and one_way is not None
-                and abs(edge.offset_ms) > one_way
-                and applied_ms == 0
-            )
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
@@ -456,10 +450,10 @@ class OrderScheduler:
                 click_at=(center_at,),
                 rtt_ms=None,
                 one_way_ms=None,
-                sample_at=edge.sampled_at.isoformat() if edge is not None else None,
+                sample_at=None,
                 applied_offset_ms=applied_ms,
                 center_reason="applied" if applied_ms else "host_clock",
-                host_error_exceeds_one_way=exceeds,
+                host_error_exceeds_one_way=False,
             )
         applied_ms = self._clamp_offset_ms(edge.offset_ms)
         center_at = open_at - timedelta(milliseconds=applied_ms)
@@ -838,9 +832,7 @@ class OrderScheduler:
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
                 )
-                stored = self.ledger.get_order(uid, okey)
-                attempt_budget = stored.retry_max_attempts if stored is not None else 1
-                click_plan = self._plan_open_clicks(target_dt, attempts=attempt_budget)
+                click_plan = self._plan_open_clicks(target_dt)
                 send_pair = len(click_plan.click_at) >= 2
                 # Claim and the gate run before the first click so they do not
                 # eat the gap. A single click is still claimed at its own time.
@@ -966,17 +958,11 @@ class OrderScheduler:
                         (call for timing in outcome.attempt_timings for call in timing.click_calls),
                         None,
                     )
-                    if send_pair:
-                        logger.warning(
-                            "Opening pair for %s may fill twice (clicks at %s)",
-                            okey,
-                            ", ".join(moment.isoformat() for moment in click_plan.click_at),
-                        )
                     self.ledger.add_audit_log(
                         "order_execution_summary",
                         user_id=uid,
                         order_key=okey,
-                        level="WARNING" if send_pair else "INFO",
+                        level="INFO",
                         details={
                             "status": outcome.status,
                             "scheduled_at": target_dt.isoformat(),
@@ -997,7 +983,6 @@ class OrderScheduler:
                             "open_click_host_error_exceeds_one_way": (
                                 click_plan.host_error_exceeds_one_way
                             ),
-                            "open_click_double_fill": send_pair,
                             "scheduled_not_before_at": target_dt.isoformat(),
                             "first_browser_event_ms": next(
                                 (

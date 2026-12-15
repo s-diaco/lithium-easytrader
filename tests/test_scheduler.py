@@ -1231,19 +1231,15 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     one_way = timedelta(milliseconds=20.125)
     scheduler.settings.compensate_broker_clock_offset = False
     # The pair is centered on the broker offset even when compensation is off.
-    # One attempt stays on the host clock, and this offset is larger than one-way.
-    single_off = scheduler._plan_open_clicks(open_at, attempts=1)
-    assert single_off.click_at == (open_at,)
-    assert single_off.center_reason == "host_clock"
-    assert single_off.host_error_exceeds_one_way is True
-    centered = scheduler._plan_open_clicks(open_at, attempts=2)
+    # The attempt budget does not drop it. This offset is larger than one-way.
+    centered = scheduler._plan_open_clicks(open_at)
     assert centered.fresh is True
     assert centered.center_reason == "pair_centered"
+    assert centered.host_error_exceeds_one_way is True
     assert centered.click_at == (center - one_way, center + one_way)
 
     scheduler.settings.compensate_broker_clock_offset = True
-    assert scheduler._plan_open_clicks(open_at, attempts=1).click_at == (center,)
-    fresh_plan = scheduler._plan_open_clicks(open_at, attempts=2)
+    fresh_plan = scheduler._plan_open_clicks(open_at)
     assert fresh_plan.fresh is True
     assert fresh_plan.center_reason == "applied"
     assert fresh_plan.one_way_ms == 20.125
@@ -1274,22 +1270,6 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         offset_ms=100.0,
         rtt_ms=40.25,
     )
-    scheduler.ledger.create_or_update_order(
-        order.user_id,
-        OrderInput(
-            order_id=order.order_key,
-            symbol=order.symbol,
-            side=order.side,
-            quantity=order.quantity,
-            price=order.price,
-            execute_at=order.execute_at_dt,
-            dry_run=False,
-            retry_max_attempts=2,
-            retry_window_ms=5000,
-            retry_interval_ms=350,
-        ),
-        default_max_order_value=1_000_000,
-    )
     await scheduler._execute_order_lifecycle(order)
     assert seen[-1] is not None and len(seen[-1]) == 2
     assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=40.25)
@@ -1304,9 +1284,8 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=40.25)
     assert fresh_clicks[0] == scheduled - timedelta(milliseconds=120.125)
     assert fresh_summary["open_click_center_reason"] == "applied"
-    assert fresh_summary["open_click_double_fill"] is True
 
-    # The pair is two in-page clicks. One attempt does not send the second.
+    # The pair is two in-page clicks, including when the order allows one attempt.
     # A late claim keeps the gap. The extra attempt is still on the 350 ms pace.
     t1 = datetime.fromisoformat("2026-12-15T08:44:59.960+03:30")
     t2 = t1 + timedelta(milliseconds=80)
@@ -1388,10 +1367,19 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         retry_interval_ms=350,
         initial_click_at=(t1, t2),
     )
-    assert state["evals"] == 0
-    assert state["clicks"] == 1
-    assert one.attempts == 1
+    assert state["evals"] == 1
+    assert state["clicks"] == 0
+    assert one.attempts == 2
+    one_starts = [
+        datetime.fromisoformat(call.started_at)
+        for timing in one.attempt_timings
+        for call in timing.click_calls
+    ]
+    assert len(one_starts) == 2
+    assert one_starts[1] - one_starts[0] == timedelta(milliseconds=80)
+    state["evals"] = 0
     state["clicks"] = 0
+    state["gap"] = 0.0
     wall["now"] = t1
     outcome = await probe.execute_prepared_order(
         page,

@@ -948,7 +948,7 @@ class EasyTraderAdapter:
 
         slot_factory = acquire_submit_slot or _noop_slot
         bracket_at = tuple(initial_click_at or ())
-        if retry_max_attempts < 2 or len(bracket_at) < 2:
+        if len(bracket_at) < 2:
             bracket_at = ()
         bracket_n = len(bracket_at)
         max_attempts = max(1, retry_max_attempts)
@@ -1103,13 +1103,6 @@ class EasyTraderAdapter:
                             trace.previous_click_mono = last_click_mono
                             if note_paced_submit is not None:
                                 note_paced_submit()
-                            logger.warning(
-                                "Opening pair may fill twice user_id=%s order_key=%s at %s and %s",
-                                order.user_id,
-                                order.order_key,
-                                bracket_timings[0].click_calls[0].started_at,
-                                bracket_timings[1].click_calls[0].started_at,
-                            )
                             with _timed_phase(bracket_timings[-1], "confirmation"):
                                 if self.selectors.confirm_button:
                                     _, confirm_loc = await self._find_first(

@@ -18,7 +18,7 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops one stall. A two-attempt opening pair is centered on that offset even when compensation is off; one click still follows the compensation flag. A dashboard **Probe Broker Clock** stays a check and does not place the clicks.
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops one stall. That opening pair is centered on the offset even when compensation is off; one click, when there is no fresh average, still follows the compensation flag. A dashboard **Probe Broker Clock** stays a check and does not place the clicks.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -194,12 +194,11 @@ click: with it on, one click uses the same clamped offset; with it off, one
 click stays on the scheduled open. Positive offset advances, negative delays.
 Average Playwright click latency is not subtracted.
 
-A fresh average sends two clicks only when the order allows at least two
-attempts. Those two are the first two attempts, at center ± `rtt/2`, so the
-gap equals the averaged round-trip. Both are scheduled inside the page, and
-both may be accepted (the quantity can fill twice). One attempt sends one
-click. No fresh average sends one click and does not invent a gap. Further
-submit attempts beyond that opening one or two still wait on `retry_interval_ms`.
+A fresh average sends two clicks at center ± `rtt/2`, so the gap equals the
+averaged round-trip, even when `retry_max_attempts` is 1. Both are scheduled
+inside the page. The broker rejects a second fill of the same order. No fresh
+average sends one click and does not invent a gap. Further submit attempts
+beyond that opening pair still wait on `retry_interval_ms`.
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
 receipt, acceptance, and queue position cannot be guaranteed by this
@@ -209,7 +208,7 @@ implementation.
 clock health/source/observation time, requested/clamped/applied compensation with
 selected `source` / decision `reason`, `open_click_fresh`, `open_click_at`,
 `open_click_rtt_ms`, `open_click_one_way_ms`, `open_click_sample_at`,
-`open_click_center_reason`, `open_click_double_fill`,
+`open_click_center_reason`,
 `claim_started_at`, `claim_completed_at`,
 `claim_duration_ms`, `final_gate_completed_at`, and `click_started_at`.
 `click_start_drift_ms` is relative to the original entered time, not a
