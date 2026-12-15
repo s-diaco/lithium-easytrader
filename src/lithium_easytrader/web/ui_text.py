@@ -202,9 +202,9 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "diag_rtt": ("Round-trip", "زمان رفت‌وبرگشت"),
     "diag_checked": ("Checked", "زمان بررسی"),
     "diag_probe": ("Probe broker clock", "سنجش ساعت کارگزاری"),
-    "diag_pair_center": (
-        "Compensation is off, so a single-click fallback (when no fresh pre-open average is available or RTT exceeds the pair cap) stays on the host clock. A fresh opening pair is still centered on the pre-open broker offset, because the host error can exceed one-way.",
-        "جبران ساعت خاموش است، پس در صورت اجرای تک‌کلیک (وقتی نمونه تازه پیش از بازشدن در دسترس نیست یا RTT از سقف بیشتر باشد) کلیک روی ساعت سرور می‌ماند. جفت کلیک آغاز، وقتی نمونه تازه باشد، همچنان روی اختلاف ساعت کارگزاریِ پیش از بازشدن تنظیم می‌شود، چون خطای ساعت سرور می‌تواند از زمان یک‌طرفه بیشتر باشد.",
+    "diag_pair_host_center": (
+        "Opening-pair mode is active while clock compensation is off, so the pair stays centered on the host clock (requires at least 2 attempts and RTT ≤ 500 ms).",
+        "حالت جفت کلیک آغاز فعال است اما جبران ساعت خاموش است، پس جفت روی ساعت سرور تنظیم می‌شود (نیازمند دست‌کم ۲ تلاش و RTT ≤ ۵۰۰ میلی‌ثانیه).",
     ),
     "diag_sel": ("Selector check", "بررسی انتخاب‌گرها"),
     "diag_sel_hint": ("Opens the order page with your session and reports which selectors match.", "صفحه سفارش را با نشست شما باز می‌کند و انتخاب‌گرهای منطبق را گزارش می‌دهد."),
@@ -216,6 +216,10 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "sel_none": ("no match", "بدون تطابق"),
     "diag_safety": ("Safety settings", "تنظیمات ایمنی"),
     "safety_force_dry": ("Global dry run", "حالت آزمایشی سراسری"),
+    "safety_open_click": ("Open click mode", "حالت کلیک گشایش"),
+    "open_click_single": ("Single click (host/comp)", "تک‌کلیک"),
+    "open_click_in_page": ("Single in-page timer", "تک‌کلیک زمان‌سنج درون‌صفحه"),
+    "open_click_pair": ("Opening pair (center ± RTT/2)", "جفت کلیک آغاز (مرکز ± RTT/2)"),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),
     "safety_browser": ("Headless browser", "مرورگر پس‌زمینه"),

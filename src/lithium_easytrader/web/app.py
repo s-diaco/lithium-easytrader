@@ -404,8 +404,9 @@ def create_app(
                 if broker_clock.warning
                 else ""
             ),
-            "pair_centers_without_compensation": (
-                services.settings.broker_clock_sync_enabled
+            "pair_host_centered_warning": (
+                services.settings.open_click_mode == "pair"
+                and services.settings.broker_clock_sync_enabled
                 and not services.settings.compensate_broker_clock_offset
             ),
             "now_tehran_str": format_tehran(now_t),

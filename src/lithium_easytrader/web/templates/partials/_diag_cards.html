@@ -31,7 +31,7 @@
     {{ row(t.diag_checked, (broker_clock.checked_at | ts_date) ~ ' ' ~ (broker_clock.checked_at | ts_time) if broker_clock.checked_at else t.never) }}
   </dl>
   {% if broker_clock_warning_display %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ broker_clock_warning_display }}</span></p>{% endif %}
-  {% if pair_centers_without_compensation %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ t.diag_pair_center }}</span></p>{% endif %}
+  {% if pair_host_centered_warning %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ t.diag_pair_host_center }}</span></p>{% endif %}
 </div>
 
 <div class="card">
@@ -41,6 +41,7 @@
   </div>
   <dl class="kvs">
     {{ row(t.safety_force_dry, t.on if settings.force_dry_run else t.off, 'warn' if settings.force_dry_run else '') }}
+    {{ row(t.safety_open_click, t['open_click_' ~ settings.open_click_mode], 'warn' if settings.open_click_mode == 'pair' else '') }}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}
     {{ row(t.safety_browser, t.browser_running if browser_running else t.browser_idle, 'ok' if browser_running else '') }}

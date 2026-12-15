@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 from .adapter import AttemptTiming, EasyTraderAdapter, PrewarmResult, SessionCheckResult
 from .browser import BrowserManager
@@ -69,6 +70,8 @@ class OpenClickPlan:
     applied_offset_ms: float
     center_reason: str
     host_error_exceeds_one_way: bool = False
+    mode: Literal["single", "in_page", "pair"] = "single"
+    fallback_reason: str | None = None
 
 
 class SymbolOrderPacer:
@@ -161,12 +164,7 @@ class OrderScheduler:
         now = now_tehran()
         for order in self.ledger.list_pending_enabled_orders():
             target = order.execute_at_dt
-            is_dry = self.settings.force_dry_run or order.dry_run
-            effective_target = (
-                self._resolve_effective_target(target)[0]
-                if is_dry
-                else self._plan_open_clicks(target).center_at
-            )
+            effective_target = self._resolve_effective_target(target)[0]
             prewarm_at = effective_target - timedelta(
                 seconds=self.settings.prewarm_seconds + lead_seconds
             )
@@ -462,61 +460,102 @@ class OrderScheduler:
             )
         return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
-    def _plan_open_clicks(self, open_at: datetime) -> OpenClickPlan:
-        """Fresh average -> pair on broker time. Otherwise (or RTT > cap) one click.
+    def _plan_open_clicks(
+        self, open_at: datetime, *, retry_max_attempts: int = 1
+    ) -> OpenClickPlan:
+        """Plan opening click(s) while always respecting COMPENSATE_BROKER_CLOCK_OFFSET.
 
-        The pair center uses the clamped average offset even when compensation is
-        off: a host-centered pair misses when the host error is larger than
-        one-way. No fresh average or RTT above ``OPEN_EDGE_MAX_RTT_MS`` stays on
-        one click governed by the compensation flag. A dashboard Probe is not
-        this average.
+        A dashboard Probe is only a check and never places these clicks. Only a
+        fresh pre-open edge average can activate ``OPEN_CLICK_MODE=pair`` (when
+        ``retry_max_attempts >= 2`` and averaged ``rtt <= OPEN_EDGE_MAX_RTT_MS``).
         """
+        center_at, applied_ms = self._resolve_effective_target(open_at)
+        center_reason = "applied" if applied_ms else "host_clock"
+        configured_mode = self.settings.open_click_mode
         edge = self._fresh_open_edge(open_at)
         if edge is None:
-            return OpenClickPlan(
-                fresh=False,
-                open_at=open_at,
-                center_at=open_at,
-                click_at=(open_at,),
-                rtt_ms=None,
-                one_way_ms=None,
-                sample_at=None,
-                applied_offset_ms=0.0,
-                center_reason="host_clock",
-                host_error_exceeds_one_way=False,
+            mode: Literal["single", "in_page", "pair"] = (
+                "in_page" if configured_mode == "in_page" else "single"
             )
-        one_way_ms = edge.rtt_ms / 2.0
-        host_error_exceeds_one_way = abs(edge.offset_ms) > one_way_ms
-        if edge.rtt_ms > OPEN_EDGE_MAX_RTT_MS:
-            center_at, applied_ms = self._resolve_effective_target(open_at)
+            fallback_reason = "missing_or_stale_edge" if configured_mode == "pair" else None
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
                 center_at=center_at,
                 click_at=(center_at,),
+                rtt_ms=None,
+                one_way_ms=None,
+                sample_at=None,
+                applied_offset_ms=applied_ms,
+                center_reason=center_reason,
+                host_error_exceeds_one_way=False,
+                mode=mode,
+                fallback_reason=fallback_reason,
+            )
+
+        one_way_ms = edge.rtt_ms / 2.0
+        host_error_exceeds_one_way = abs(edge.offset_ms) > one_way_ms
+        sample_at = edge.sampled_at.isoformat()
+        if configured_mode == "pair":
+            if retry_max_attempts < 2:
+                return OpenClickPlan(
+                    fresh=True,
+                    open_at=open_at,
+                    center_at=center_at,
+                    click_at=(center_at,),
+                    rtt_ms=edge.rtt_ms,
+                    one_way_ms=one_way_ms,
+                    sample_at=sample_at,
+                    applied_offset_ms=applied_ms,
+                    center_reason=center_reason,
+                    host_error_exceeds_one_way=host_error_exceeds_one_way,
+                    mode="single",
+                    fallback_reason="retry_max_attempts_below_two",
+                )
+            if edge.rtt_ms > OPEN_EDGE_MAX_RTT_MS:
+                return OpenClickPlan(
+                    fresh=True,
+                    open_at=open_at,
+                    center_at=center_at,
+                    click_at=(center_at,),
+                    rtt_ms=edge.rtt_ms,
+                    one_way_ms=one_way_ms,
+                    sample_at=sample_at,
+                    applied_offset_ms=applied_ms,
+                    center_reason=center_reason,
+                    host_error_exceeds_one_way=host_error_exceeds_one_way,
+                    mode="single",
+                    fallback_reason="open_edge_rtt_too_high",
+                )
+            delta = timedelta(milliseconds=one_way_ms)
+            return OpenClickPlan(
+                fresh=True,
+                open_at=open_at,
+                center_at=center_at,
+                click_at=(center_at - delta, center_at + delta),
                 rtt_ms=edge.rtt_ms,
                 one_way_ms=one_way_ms,
-                sample_at=edge.sampled_at.isoformat(),
+                sample_at=sample_at,
                 applied_offset_ms=applied_ms,
-                center_reason="applied" if applied_ms else "host_clock",
+                center_reason=center_reason,
                 host_error_exceeds_one_way=host_error_exceeds_one_way,
+                mode="pair",
+                fallback_reason=None,
             )
-        applied_ms = self._clamp_offset_ms(edge.offset_ms)
-        center_at = open_at - timedelta(milliseconds=applied_ms)
-        delta = timedelta(milliseconds=one_way_ms)
+
         return OpenClickPlan(
             fresh=True,
             open_at=open_at,
             center_at=center_at,
-            click_at=(center_at - delta, center_at + delta),
+            click_at=(center_at,),
             rtt_ms=edge.rtt_ms,
             one_way_ms=one_way_ms,
-            sample_at=edge.sampled_at.isoformat(),
+            sample_at=sample_at,
             applied_offset_ms=applied_ms,
-            center_reason=(
-                "applied" if self.settings.compensate_broker_clock_offset else "pair_centered"
-            ),
+            center_reason=center_reason,
             host_error_exceeds_one_way=host_error_exceeds_one_way,
+            mode=configured_mode,
+            fallback_reason=None,
         )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
@@ -643,12 +682,7 @@ class OrderScheduler:
         state_path = self.settings.user_storage_state_path(uid)
         effective_dry_run = self.settings.force_dry_run or order.dry_run
         target_dt = order.execute_at_dt
-        if effective_dry_run:
-            effective_target_dt, applied_offset_ms = self._resolve_effective_target(target_dt)
-        else:
-            initial_plan = self._plan_open_clicks(target_dt)
-            effective_target_dt = initial_plan.center_at
-            applied_offset_ms = initial_plan.applied_offset_ms
+        effective_target_dt, applied_offset_ms = self._resolve_effective_target(target_dt)
 
         try:
             # Guard: missed window?
@@ -914,67 +948,61 @@ class OrderScheduler:
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
                 )
-                click_plan = self._plan_open_clicks(target_dt)
-                send_pair = (not effective_dry_run) and len(click_plan.click_at) >= 2
-                if send_pair:
-                    effective_target_dt = click_plan.center_at
-                    applied_offset_ms = click_plan.applied_offset_ms
-                # Claim and the gate run before the first click so they do not
-                # eat the gap. A single click is still claimed at its own time.
+                click_plan = self._plan_open_clicks(
+                    target_dt, retry_max_attempts=order.retry_max_attempts
+                )
+                arm_in_page = (not effective_dry_run) and click_plan.mode in ("in_page", "pair")
+                # Claim and the gate run before the click so they do not delay
+                # in-page dispatch or shrink a pair gap.
                 dispatch_at = (
                     click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
-                    if send_pair
+                    if arm_in_page
                     else effective_target_dt
                 )
-                if (
-                    not effective_dry_run
-                    and click_plan.rtt_ms is not None
-                    and click_plan.rtt_ms > OPEN_EDGE_MAX_RTT_MS
-                ):
-                    logger.warning(
-                        "Pre-open edge RTT %.1f ms exceeds %.1f ms cap for %s; "
-                        "falling back to single click",
-                        click_plan.rtt_ms,
-                        OPEN_EDGE_MAX_RTT_MS,
-                        okey,
-                    )
-                    compensation_details["warning"] = "open_edge_rtt_too_high"
-                if send_pair and click_plan.center_reason == "pair_centered":
-                    raw_edge = self._open_edges.get(target_dt.isoformat())
-                    compensation_details.update(
-                        requested_ms=(
-                            raw_edge.offset_ms if raw_edge else click_plan.applied_offset_ms
-                        ),
-                        clamped_ms=click_plan.applied_offset_ms,
-                        applied_ms=click_plan.applied_offset_ms,
-                        reason="pair_centered",
-                        warning=(
-                            "opening pair centered on the broker offset while compensation is off"
-                        ),
-                    )
-                    logger.warning(
-                        "Opening pair for %s centered on broker offset %.1f ms "
-                        "while compensation is off",
-                        okey,
-                        click_plan.applied_offset_ms,
-                    )
-                elif (
-                    not effective_dry_run
-                    and click_plan.center_reason == "host_clock"
-                    and click_plan.host_error_exceeds_one_way
-                ):
-                    host_warn = (
-                        "host offset exceeds one-way; this single click stays on the host clock"
-                    )
-                    existing_warn = compensation_details.get("warning")
-                    compensation_details["warning"] = (
-                        f"{existing_warn}: {host_warn}" if existing_warn else host_warn
-                    )
-                    logger.warning(
-                        "Host offset exceeds one-way for %s; compensation is off "
-                        "so the single click stays on the host clock",
-                        okey,
-                    )
+
+                def _apply_plan_warnings(plan: OpenClickPlan) -> None:
+                    compensation_details.pop("warning", None)
+                    warnings: list[str] = []
+                    if not effective_dry_run and plan.fallback_reason == "open_edge_rtt_too_high":
+                        logger.warning(
+                            "Pre-open edge RTT %.1f ms exceeds %.1f ms cap for %s; "
+                            "falling back to single click",
+                            plan.rtt_ms,
+                            OPEN_EDGE_MAX_RTT_MS,
+                            okey,
+                        )
+                        warnings.append("open_edge_rtt_too_high")
+                    elif (
+                        not effective_dry_run
+                        and plan.fallback_reason == "retry_max_attempts_below_two"
+                    ):
+                        logger.warning(
+                            "OPEN_CLICK_MODE=pair requires retry_max_attempts >= 2 for %s; "
+                            "falling back to single click",
+                            okey,
+                        )
+                        warnings.append("open_click_pair_requires_two_attempts")
+                    if (
+                        not effective_dry_run
+                        and plan.center_reason == "host_clock"
+                        and plan.host_error_exceeds_one_way
+                    ):
+                        target_noun = "opening pair" if plan.mode == "pair" else "single click"
+                        host_warn = (
+                            f"host offset exceeds one-way; this {target_noun} "
+                            "stays on the host clock"
+                        )
+                        warnings.append(host_warn)
+                        logger.warning(
+                            "Host offset exceeds one-way for %s; compensation is off "
+                            "so the %s stays on the host clock",
+                            okey,
+                            target_noun,
+                        )
+                    if warnings:
+                        compensation_details["warning"] = ": ".join(warnings)
+
+                _apply_plan_warnings(click_plan)
                 await self._precision_wait_until(dispatch_at)
                 if self._stop_event.is_set():
                     return
@@ -1012,6 +1040,17 @@ class OrderScheduler:
                 effective_dry_run = (
                     effective_dry_run or self.settings.force_dry_run or latest.dry_run
                 )
+                if not effective_dry_run and latest.retry_max_attempts != order.retry_max_attempts:
+                    click_plan = self._plan_open_clicks(
+                        target_dt, retry_max_attempts=latest.retry_max_attempts
+                    )
+                    arm_in_page = click_plan.mode in ("in_page", "pair")
+                    dispatch_at = (
+                        click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
+                        if arm_in_page
+                        else effective_target_dt
+                    )
+                    _apply_plan_warnings(click_plan)
                 effective_interval_ms = max(
                     latest.retry_interval_ms, self.settings.min_symbol_order_interval_ms
                 )
@@ -1032,7 +1071,9 @@ class OrderScheduler:
                     should_continue=_should_continue_retry,
                     on_retry_rejection=_on_retry_rejection,
                     first_dispatch_guard=_first_dispatch_guard,
-                    initial_click_at=click_plan.click_at if send_pair else None,
+                    initial_click_at=(
+                        click_plan.click_at if (not effective_dry_run and arm_in_page) else None
+                    ),
                 )
                 completed_dt = now_tehran()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1063,6 +1104,10 @@ class OrderScheduler:
                         None,
                     )
                     summary_open_fresh = False if effective_dry_run else click_plan.fresh
+                    summary_open_mode = "single" if effective_dry_run else click_plan.mode
+                    summary_fallback_reason = (
+                        None if effective_dry_run else click_plan.fallback_reason
+                    )
                     summary_open_at = (
                         [effective_target_dt.isoformat()]
                         if effective_dry_run
@@ -1090,6 +1135,9 @@ class OrderScheduler:
                             "clock_health": clock_details,
                             "clock_compensation": compensation_details,
                             "open_click_fresh": summary_open_fresh,
+                            "open_click_mode": summary_open_mode,
+                            "open_click_configured_mode": self.settings.open_click_mode,
+                            "open_click_fallback_reason": summary_fallback_reason,
                             "open_click_at": summary_open_at,
                             "open_click_rtt_ms": click_plan.rtt_ms,
                             "open_click_one_way_ms": click_plan.one_way_ms,
@@ -1169,12 +1217,7 @@ class OrderScheduler:
                         continue
 
                     target = order.execute_at_dt
-                    is_dry = self.settings.force_dry_run or order.dry_run
-                    effective_target = (
-                        self._resolve_effective_target(target)[0]
-                        if is_dry
-                        else self._plan_open_clicks(target).center_at
-                    )
+                    effective_target = self._resolve_effective_target(target)[0]
                     prewarm_at = effective_target - timedelta(seconds=self.settings.prewarm_seconds)
                     precheck_at = effective_target - timedelta(
                         seconds=self.settings.precheck_seconds

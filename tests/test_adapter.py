@@ -872,7 +872,7 @@ async def test_opening_pair_preserves_first_click_fill_across_second_click(tmp_p
                 page,
                 SimpleNamespace(user_id=1, order_key="pair-fill-first"),
                 effective_dry_run=False,
-                retry_max_attempts=1,
+                retry_max_attempts=2,
                 initial_click_at=(t1, t2),
             )
             assert outcome.status == "SUBMITTED"
@@ -940,7 +940,7 @@ async def test_pair_poll_does_not_busy_spin_on_early_failed(tmp_path):
                 effective_dry_run=False,
                 prepared=prepared,
                 first_dispatch_guard=allow,
-                retry_max_attempts=1,
+                retry_max_attempts=2,
                 initial_click_at=(t1, t2),
             )
             assert outcome.status == "FAILED"
@@ -1112,7 +1112,7 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
                 page,
                 SimpleNamespace(user_id=1, order_key="pair-js-throw"),
                 effective_dry_run=False,
-                retry_max_attempts=1,
+                retry_max_attempts=2,
                 initial_click_at=(t1, t2),
             )
             assert outcome.status == "UNKNOWN"
@@ -1139,7 +1139,7 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
                 page,
                 SimpleNamespace(user_id=1, order_key="pair-disable-second"),
                 effective_dry_run=False,
-                retry_max_attempts=1,
+                retry_max_attempts=2,
                 initial_click_at=(t1, t2),
             )
             assert outcome.status == "SUBMITTED"
@@ -1182,10 +1182,99 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
         effective_dry_run=False,
         prepared=prepared,
         first_dispatch_guard=allow,
-        retry_max_attempts=1,
+        retry_max_attempts=2,
         initial_click_at=(t1, t2),
     )
     assert unit_outcome.status == "UNKNOWN"
     assert unit_outcome.attempts == 1
     assert unit_outcome.attempt_timings[0].click_calls[0].result == "RAISED"
     assert unit_outcome.attempt_timings[0].reason == "click_call_exception"
+
+
+@pytest.mark.asyncio
+async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
+    """Single in-page click fails fast without prefer_submitted; pair is capped at 1 attempt."""
+    import time
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=800,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="err">rejected</div>'
+                        );
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            started = time.perf_counter()
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="in-page-single-fail"),
+                effective_dry_run=False,
+                retry_max_attempts=1,
+                retry_window_ms=0,
+                initial_click_at=(t1,),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
+            assert outcome.status == "FAILED"
+            assert outcome.attempts == 1
+            assert len(outcome.attempt_timings) == 1
+            assert len(outcome.attempt_timings[0].click_calls) == 1
+            assert elapsed_ms < 500.0
+
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="ok">filled</div>'
+                        );
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=40)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-capped-at-1"),
+                effective_dry_run=False,
+                retry_max_attempts=1,
+                initial_click_at=(t1, t2),
+            )
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 1
+            assert len(outcome.attempt_timings) == 1
+    finally:
+        await browser.shutdown()
+
