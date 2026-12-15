@@ -18,10 +18,12 @@ from lithium_easytrader.adapter import (
     PrewarmResult,
     SessionCheckResult,
     SubmitOutcome,
+    performance_click_targets,
 )
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput, SelectorsConfig, Settings
 from lithium_easytrader.ledger import Ledger
+from lithium_easytrader.outcomes import OutcomeEvidence
 from lithium_easytrader.scheduler import OpenEdgeAverage, OrderScheduler
 from lithium_easytrader.timeutil import (
     BrokerClockStatus,
@@ -1225,17 +1227,25 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         offset_ms=100.0,
         rtt_ms=40.25,
     )
-    scheduler.settings.compensate_broker_clock_offset = False
-    unshifted = scheduler._plan_open_clicks(open_at)
-    assert unshifted.fresh is True
-    assert unshifted.click_at[1] - unshifted.click_at[0] == timedelta(milliseconds=40.25)
-    assert unshifted.click_at[0] == open_at - timedelta(milliseconds=20.125)
-
-    scheduler.settings.compensate_broker_clock_offset = True
-    fresh_plan = scheduler._plan_open_clicks(open_at)
     center = open_at - timedelta(milliseconds=100)
     one_way = timedelta(milliseconds=20.125)
+    scheduler.settings.compensate_broker_clock_offset = False
+    # The pair is centered on the broker offset even when compensation is off.
+    # One attempt stays on the host clock, and this offset is larger than one-way.
+    single_off = scheduler._plan_open_clicks(open_at, attempts=1)
+    assert single_off.click_at == (open_at,)
+    assert single_off.center_reason == "host_clock"
+    assert single_off.host_error_exceeds_one_way is True
+    centered = scheduler._plan_open_clicks(open_at, attempts=2)
+    assert centered.fresh is True
+    assert centered.center_reason == "pair_centered"
+    assert centered.click_at == (center - one_way, center + one_way)
+
+    scheduler.settings.compensate_broker_clock_offset = True
+    assert scheduler._plan_open_clicks(open_at, attempts=1).click_at == (center,)
+    fresh_plan = scheduler._plan_open_clicks(open_at, attempts=2)
     assert fresh_plan.fresh is True
+    assert fresh_plan.center_reason == "applied"
     assert fresh_plan.one_way_ms == 20.125
     assert fresh_plan.rtt_ms == 40.25
     assert fresh_plan.sample_at == sampled_at.isoformat()
@@ -1264,6 +1274,22 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         offset_ms=100.0,
         rtt_ms=40.25,
     )
+    scheduler.ledger.create_or_update_order(
+        order.user_id,
+        OrderInput(
+            order_id=order.order_key,
+            symbol=order.symbol,
+            side=order.side,
+            quantity=order.quantity,
+            price=order.price,
+            execute_at=order.execute_at_dt,
+            dry_run=False,
+            retry_max_attempts=2,
+            retry_window_ms=5000,
+            retry_interval_ms=350,
+        ),
+        default_max_order_value=1_000_000,
+    )
     await scheduler._execute_order_lifecycle(order)
     assert seen[-1] is not None and len(seen[-1]) == 2
     assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=40.25)
@@ -1277,10 +1303,21 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     assert fresh_summary["scheduled_at"] == open_at.isoformat()
     assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=40.25)
     assert fresh_clicks[0] == scheduled - timedelta(milliseconds=120.125)
+    assert fresh_summary["open_click_center_reason"] == "applied"
+    assert fresh_summary["open_click_double_fill"] is True
 
-    # The pair must leave on the round-trip, overlapping, with later retries after it.
+    # The pair is two in-page clicks. One attempt does not send the second.
+    # A late claim keeps the gap. The extra attempt is still on the 350 ms pace.
     t1 = datetime.fromisoformat("2026-12-15T08:44:59.960+03:30")
     t2 = t1 + timedelta(milliseconds=80)
+    late = performance_click_targets(
+        (t1, t2),
+        wall_now=t1 + timedelta(milliseconds=25),
+        perf_now_ms=1000.0,
+    )
+    assert late[1] - late[0] == pytest.approx(80)
+    assert late[0] == pytest.approx(1000)
+
     wall = {"now": t1}
     real_sleep = asyncio.sleep
 
@@ -1293,33 +1330,33 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
 
     monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", fake_now)
     monkeypatch.setattr("lithium_easytrader.adapter.asyncio.sleep", fake_sleep)
-    release_first = asyncio.Event()
-    second_in = asyncio.Event()
-    state = {"n": 0, "inflight": 0, "max_inflight": 0, "during": False}
+    state = {"evals": 0, "clicks": 0, "gap": 0.0}
 
-    async def click(**kwargs):
+    async def page_eval(script, arg=None):
+        _ = (script, arg)
+        return 5_000.0
+
+    async def loc_eval(script, targets):
+        _ = script
+        state["evals"] += 1
+        state["gap"] = targets[1] - targets[0]
+        wall["now"] += timedelta(milliseconds=state["gap"])
+        return list(targets)
+
+    async def extra_click(**kwargs):
         _ = kwargs
-        state["n"] += 1
-        state["inflight"] += 1
-        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
-        try:
-            if state["n"] == 1:
-                await release_first.wait()
-            elif state["n"] == 2:
-                state["during"] = not release_first.is_set()
-                second_in.set()
-        finally:
-            state["inflight"] -= 1
+        state["clicks"] += 1
 
     class BracketProbe(EasyTraderAdapter):
         def __init__(self, path: Path) -> None:
             super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
-            self.locator = SimpleNamespace(click=click)
+            self.locator = SimpleNamespace(click=extra_click, evaluate=loc_eval)
 
         async def _resolve_submit_locator(self, *args, **kwargs):
             return self.locator
 
-        async def _poll_submission_outcome(self, page):
+        async def _poll_submission_outcome(self, page, **kwargs):
+            _ = (page, kwargs)
             return "UNKNOWN", "", ""
 
         async def _capture_screenshot(self, *args):
@@ -1328,24 +1365,48 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         async def _mark_visible_indicators(self, *args):
             return None
 
+    class _Page:
+        async def evaluate(self, script, arg=None):
+            return await page_eval(script, arg)
+
     probe = BracketProbe(tmp_path)
-    task = asyncio.create_task(
-        probe.execute_prepared_order(
-            object(),
-            SimpleNamespace(user_id=1, order_key="bracket"),
-            effective_dry_run=False,
-            prepared=PrewarmResult(None, "#send", probe.locator, outcome_ready=True),
-            retry_max_attempts=3,
-            retry_window_ms=5000,
-            retry_interval_ms=350,
-            initial_click_at=(t1, t2),
-        )
+    page = _Page()
+    ticket = SimpleNamespace(user_id=1, order_key="bracket")
+    prepared = PrewarmResult(None, "#send", probe.locator, outcome_ready=True)
+
+    async def allow() -> bool:
+        return True
+
+    one = await probe.execute_prepared_order(
+        page,
+        ticket,
+        effective_dry_run=False,
+        prepared=prepared,
+        first_dispatch_guard=allow,
+        retry_max_attempts=1,
+        retry_window_ms=5000,
+        retry_interval_ms=350,
+        initial_click_at=(t1, t2),
     )
-    await asyncio.wait_for(second_in.wait(), timeout=2)
-    assert state["during"] is True
-    assert state["max_inflight"] == 2
-    release_first.set()
-    outcome = await task
+    assert state["evals"] == 0
+    assert state["clicks"] == 1
+    assert one.attempts == 1
+    state["clicks"] = 0
+    wall["now"] = t1
+    outcome = await probe.execute_prepared_order(
+        page,
+        ticket,
+        effective_dry_run=False,
+        prepared=prepared,
+        first_dispatch_guard=allow,
+        retry_max_attempts=3,
+        retry_window_ms=5000,
+        retry_interval_ms=350,
+        initial_click_at=(t1, t2),
+    )
+    assert state["evals"] == 1
+    assert state["gap"] == pytest.approx(80)
+    assert state["clicks"] == 1
     starts = [
         datetime.fromisoformat(call.started_at)
         for timing in outcome.attempt_timings
@@ -1355,3 +1416,85 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     assert starts[1] - starts[0] == timedelta(milliseconds=80)
     later_ms = (starts[2] - starts[1]).total_seconds() * 1000
     assert 300 <= later_ms <= 350
+
+
+async def test_open_edge_batch_does_not_block_and_retries_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    scheduler, _order = first_submit_fixture(tmp_path)
+    scheduler.settings.broker_clock_sync_enabled = True
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow(_url, *, sample_second_edge=False):
+        assert sample_second_edge is True
+        started.set()
+        await release.wait()
+        return BrokerClockStatus(None, None, "unavailable", now_tehran().isoformat(), None)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", slow)
+    future = now_tehran() + timedelta(seconds=90)
+    scheduler._schedule_open_edge(future, now_tehran())
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task = scheduler._open_edge_tasks[future.isoformat()]
+    assert not task.done()
+    release.set()
+    await task
+
+    calls = {"n": 0}
+
+    async def fail(_url, *, sample_second_edge=False):
+        calls["n"] += 1
+        return BrokerClockStatus(None, None, "unavailable", now_tehran().isoformat(), None)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", fail)
+    scheduler._open_edge_attempts.clear()
+    caplog.set_level(logging.WARNING, logger="lithium_easytrader.scheduler")
+    other = now_tehran() + timedelta(seconds=100)
+    await scheduler._maybe_sample_open_edge(other, now_tehran())
+    await scheduler._maybe_sample_open_edge(other, now_tehran())
+    await scheduler._maybe_sample_open_edge(other, now_tehran())
+    assert calls["n"] == 10
+    assert other.isoformat() not in scheduler._open_edges
+    assert "Pre-open edge average unavailable" in caplog.text
+
+
+async def test_pair_poll_keeps_a_later_fill(tmp_path):
+    from lithium_easytrader.adapter import _PREFER_SUBMITTED
+
+    adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500, confirm_poll_ms=20), tmp_path)
+
+    class _Monitor:
+        def __init__(self) -> None:
+            self.n = 0
+            self.last = OutcomeEvidence()
+
+        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
+            _ = prefer_submitted
+            self.n += 1
+            if self.n == 1:
+                self.last = OutcomeEvidence(
+                    status="FAILED", selector=".err", text="rejected", reason="fresh_indicator"
+                )
+            else:
+                self.last = OutcomeEvidence(
+                    status="SUBMITTED", selector=".ok", text="filled", reason="fresh_indicator"
+                )
+            return self.last
+
+        async def wait(self, seconds: float) -> None:
+            _ = seconds
+
+    page = object()
+    adapter._monitors[page] = _Monitor()
+    token = _PREFER_SUBMITTED.set(True)
+    try:
+        status, selector, _text = await adapter._poll_submission_outcome(page)
+    finally:
+        _PREFER_SUBMITTED.reset(token)
+    assert status == "SUBMITTED"
+    assert selector == ".ok"
+    adapter._monitors[page] = _Monitor()
+    status, selector, _text = await adapter._poll_submission_outcome(page)
+    assert status == "FAILED"
+    assert selector == ".err"

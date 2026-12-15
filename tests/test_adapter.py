@@ -679,6 +679,19 @@ async def test_outcome_monitor_freshness_and_transient_evidence(tmp_path):
             evidence = await monitor.read()
             assert evidence.status == "UNKNOWN"
             assert evidence.reason == "weak_error_indicator"
+            await monitor.close()
+
+        async with browser.page_lease() as page:
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(page, [".ok"], [':text("خطا")'], ["#submit"])
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.body.insertAdjacentHTML('beforeend',
+                    '<div class="ok">filled</div><div>خطا</div>');
+            }""")
+            await page.click("button")
+            evidence = await monitor.read()
+            assert evidence.status == "SUBMITTED", evidence.reason
+            assert evidence.reason == "fresh_indicator"
     finally:
         await browser.shutdown()
 
@@ -755,5 +768,52 @@ async def test_local_click_gap_measurements(tmp_path, capsys):
                             }
                         )
                     )
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_in_page_pair_gap_and_disabled_button(tmp_path):
+    """DOM clicks keep the gap. A button that disables itself swallows the second."""
+    from lithium_easytrader.adapter import PAIR_CLICK_JS
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                    });
+                }"""
+            )
+            now = await page.evaluate("() => performance.now()")
+            await page.locator("#send").evaluate(PAIR_CLICK_JS, [now + 20, now + 60])
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 2
+            assert 25 <= clicks[1] - clicks[0] <= 90
+
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    const btn = document.querySelector('#send');
+                    btn.addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        btn.disabled = true;
+                        setTimeout(() => { btn.disabled = false; }, 300);
+                    });
+                }"""
+            )
+            now = await page.evaluate("() => performance.now()")
+            await page.locator("#send").evaluate(PAIR_CLICK_JS, [now + 15, now + 55])
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
     finally:
         await browser.shutdown()

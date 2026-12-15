@@ -186,7 +186,7 @@ class OutcomeMonitor:
             except Exception:
                 continue
 
-    async def read(self) -> OutcomeEvidence:
+    async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
         await self.refresh_fallback()
         data = await self.page.evaluate("() => window.__leOutcome?.read()")
         if data is None:
@@ -198,20 +198,52 @@ class OutcomeMonitor:
             "generation": data["generation"],
             "click_ms": clicks[-1]["observed_ms"] if clicks else None,
         }
-        statuses = {e["status"] for e in entries}
-        if data["dropped"] or len(statuses) > 1:
-            self.last = OutcomeEvidence(reason="conflicting_or_overflowed_evidence", **common)
-        elif entries:
-            entry = entries[-1]
-            # A generic text search for an error is not proof this order was rejected.
-            weak = entry["status"] == "FAILED" and (
-                entry["selector"].startswith(":text(") or entry["selector"].startswith("text=")
+
+        def weak_failure(entry: dict) -> bool:
+            selector = str(entry.get("selector", ""))
+            return entry.get("status") == "FAILED" and (
+                selector.startswith(":text(") or selector.startswith("text=")
             )
+
+        submitted = [entry for entry in entries if entry.get("status") == "SUBMITTED"]
+        strong_failed = any(
+            entry.get("status") == "FAILED" and not weak_failure(entry) for entry in entries
+        )
+        # A weak خطا match is not a second status. A pair treats a real fill as
+        # the result even when the other click was rejected.
+        if submitted and (prefer_submitted or (not data["dropped"] and not strong_failed)):
+            entry = submitted[-1]
             self.last = OutcomeEvidence(
-                status="UNKNOWN" if weak else entry["status"],
+                status="SUBMITTED",
                 selector=entry["selector"],
                 text=entry["text"],
-                reason="weak_error_indicator" if weak else "fresh_indicator",
+                reason="fresh_indicator",
+                observed_ms=entry["observed_ms"],
+                **common,
+            )
+            return self.last
+        decisive = [entry for entry in entries if not weak_failure(entry)]
+        statuses = {entry["status"] for entry in decisive}
+        if data["dropped"] or len(statuses) > 1:
+            self.last = OutcomeEvidence(reason="conflicting_or_overflowed_evidence", **common)
+        elif decisive:
+            entry = decisive[-1]
+            self.last = OutcomeEvidence(
+                status=entry["status"],
+                selector=entry["selector"],
+                text=entry["text"],
+                reason="fresh_indicator",
+                observed_ms=entry["observed_ms"],
+                **common,
+            )
+        elif any(weak_failure(entry) for entry in entries):
+            entry = next(entry for entry in reversed(entries) if weak_failure(entry))
+            # A generic text search for an error is not proof this order was rejected.
+            self.last = OutcomeEvidence(
+                status="UNKNOWN",
+                selector=entry["selector"],
+                text=entry["text"],
+                reason="weak_error_indicator",
                 observed_ms=entry["observed_ms"],
                 **common,
             )

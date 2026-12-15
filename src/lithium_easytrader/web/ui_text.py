@@ -202,6 +202,10 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "diag_rtt": ("Round-trip", "زمان رفت‌وبرگشت"),
     "diag_checked": ("Checked", "زمان بررسی"),
     "diag_probe": ("Probe broker clock", "سنجش ساعت کارگزاری"),
+    "diag_pair_center": (
+        "Compensation is off, so one click stays on the host clock. Two opening attempts are still centered on the pre-open broker offset, because the host error can exceed one-way. Both clicks can fill.",
+        "جبران ساعت خاموش است، پس یک کلیک روی ساعت سرور می‌ماند. دو تلاش آغاز همچنان روی اختلاف ساعت کارگزاریِ پیش از بازشدن تنظیم می‌شود، چون خطای ساعت سرور می‌تواند از زمان یک‌طرفه بیشتر باشد. هر دو کلیک ممکن است پر شوند.",
+    ),
     "diag_sel": ("Selector check", "بررسی انتخاب‌گرها"),
     "diag_sel_hint": ("Opens the order page with your session and reports which selectors match.", "صفحه سفارش را با نشست شما باز می‌کند و انتخاب‌گرهای منطبق را گزارش می‌دهد."),
     "diag_sel_symbol": ("Symbol (optional)", "نماد (اختیاری)"),

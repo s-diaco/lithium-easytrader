@@ -31,6 +31,7 @@
     {{ row(t.diag_checked, (broker_clock.checked_at | ts_date) ~ ' ' ~ (broker_clock.checked_at | ts_time) if broker_clock.checked_at else t.never) }}
   </dl>
   {% if broker_clock_warning_display %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ broker_clock_warning_display }}</span></p>{% endif %}
+  {% if pair_centers_without_compensation %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ t.diag_pair_center }}</span></p>{% endif %}
 </div>
 
 <div class="card">
