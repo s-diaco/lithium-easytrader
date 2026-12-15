@@ -22,8 +22,13 @@ from lithium_easytrader.adapter import (
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput, SelectorsConfig, Settings
 from lithium_easytrader.ledger import Ledger
-from lithium_easytrader.scheduler import OrderScheduler
-from lithium_easytrader.timeutil import BrokerClockStatus, ClockSyncStatus, now_tehran
+from lithium_easytrader.scheduler import OpenEdgeAverage, OrderScheduler
+from lithium_easytrader.timeutil import (
+    BrokerClockStatus,
+    ClockSyncStatus,
+    average_edge_samples,
+    now_tehran,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -408,16 +413,6 @@ async def test_scheduler_broker_clock_compensation_clamped(tmp_path: Path) -> No
     )
     ledger = Ledger(settings.db_path)
     user = ledger.create_user("alice", hash_password("AlicePass123!"))
-    # Seed a -5000ms broker lag; must clamp to -300ms (so effective trigger is target + 300ms)
-    ledger.set_broker_clock_status(
-        BrokerClockStatus(
-            offset_ms=-5000.0,
-            rtt_ms=20.0,
-            source="http-date-edge",
-            checked_at=now_tehran().isoformat(),
-            warning=None,
-        )
-    )
     target = now_tehran() + timedelta(seconds=0.25)
     ledger.import_orders(
         user.id,
@@ -435,6 +430,14 @@ async def test_scheduler_broker_clock_compensation_clamped(tmp_path: Path) -> No
     )
     scheduler = OrderScheduler(
         settings, ledger, FakeBrowser(), FakeAdapter(), RecordingUserNotifier()
+    )
+    stored = ledger.get_order(user.id, "comp-1")
+    assert stored is not None
+    # Automatic average, not a ledger probe. -5000ms clamps to -300ms (fire later).
+    scheduler._open_edges[stored.execute_at_dt.isoformat()] = OpenEdgeAverage(
+        sampled_at=stored.execute_at_dt - timedelta(seconds=30),
+        offset_ms=-5000.0,
+        rtt_ms=20.0,
     )
     adapter = scheduler.adapter
     assert isinstance(adapter, FakeAdapter)
@@ -751,24 +754,27 @@ def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected
     scheduler, order = first_submit_fixture(tmp_path)
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 300
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(
-            offset,
-            10,
-            "http-date-edge",
-            (now_tehran() - timedelta(seconds=age)).isoformat(),
-            None,
+    open_at = order.execute_at_dt
+    sampled_at = open_at - timedelta(seconds=age)
+    if offset is not None:
+        scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+            sampled_at=sampled_at,
+            offset_ms=float(offset),
+            rtt_ms=10.0,
         )
-    )
     details = {}
-    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
-    assert target == order.execute_at_dt + timedelta(milliseconds=expected)
+    target, applied = scheduler._resolve_effective_target(open_at, details)
+    assert target == open_at + timedelta(milliseconds=expected)
     assert applied == -expected
-    clock = scheduler.ledger.get_broker_clock_status()
     assert details["applied_ms"] == applied
-    assert details["source"] == clock.source
-    assert details["rtt_ms"] == clock.rtt_ms
-    assert details["checked_at"] == (clock.checked_at or None)
+    if offset is None:
+        assert details["source"] is None
+        assert details["rtt_ms"] is None
+        assert details["checked_at"] is None
+    else:
+        assert details["source"] == "http-date-edge"
+        assert details["rtt_ms"] == 10.0
+        assert details["checked_at"] == sampled_at.isoformat()
     if offset is not None and expected != 0:
         assert details["advance_suppressed"] is False
         assert details["requested_ms"] == offset
@@ -780,22 +786,23 @@ def test_effective_target_applies_clamped_offset(tmp_path, offset, age, expected
 
 
 def test_comp_edge_only_rejects_coarse_preserves_signed(tmp_path):
-    """False −803ms coarse must not Comp; fresh edge keeps signed apply + ledger."""
+    """A manual probe does not Comp. The pre-open average does, and stays signed."""
     scheduler, order = first_submit_fixture(tmp_path)
+    assert order is not None
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 3000
     checked = now_tehran().isoformat()
+    open_at = order.execute_at_dt
 
     scheduler.ledger.set_broker_clock_status(
         BrokerClockStatus(-803.15, 50.0, "http-date", checked, None)
     )
     details = {}
-    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    target, applied = scheduler._resolve_effective_target(open_at, details)
     assert applied == 0.0
-    assert target == order.execute_at_dt
-    assert details["reason"] == "coarse_rejected"
-    assert details["source"] == "http-date"
-    assert details["requested_ms"] == -803.15
+    assert target == open_at
+    assert details["reason"] == "missing_or_stale"
+    assert details["source"] is None
 
     edge_offset = 40.25
     stored, wrote = scheduler.ledger.set_broker_clock_status(
@@ -810,21 +817,32 @@ def test_comp_edge_only_rejects_coarse_preserves_signed(tmp_path):
     assert kept.source == "http-date-edge"
 
     details = {}
-    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    target, applied = scheduler._resolve_effective_target(open_at, details)
+    assert applied == 0.0
+    assert target == open_at
+
+    def _put(offset_ms: float) -> None:
+        scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+            sampled_at=open_at - timedelta(seconds=60),
+            offset_ms=offset_ms,
+            rtt_ms=12.0,
+        )
+
+    _put(edge_offset)
+    details = {}
+    target, applied = scheduler._resolve_effective_target(open_at, details)
     assert applied == edge_offset
-    assert target == order.execute_at_dt - timedelta(milliseconds=edge_offset)
+    assert target == open_at - timedelta(milliseconds=edge_offset)
     assert details["reason"] == "applied"
     assert details["source"] == "http-date-edge"
     assert details["applied_ms"] == edge_offset
 
     neg = -125.5
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(neg, 20.0, "http-date-edge", now_tehran().isoformat(), None)
-    )
+    _put(neg)
     details = {}
-    target, applied = scheduler._resolve_effective_target(order.execute_at_dt, details)
+    target, applied = scheduler._resolve_effective_target(open_at, details)
     assert applied == neg
-    assert target == order.execute_at_dt - timedelta(milliseconds=neg)
+    assert target == open_at - timedelta(milliseconds=neg)
     assert details["reason"] == "applied"
 
 
@@ -1121,11 +1139,16 @@ def _summary(scheduler: OrderScheduler, user_id: int, order_key: str) -> dict:
 
 
 async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monkeypatch):
-    """Fresh edge sample brackets the open by the round-trip; stale does not."""
+    """Pre-open average sets the gap. One stall or a manual probe does not."""
+    cluster = [(100.0, 40.0), (100.0, 42.0), (100.0, 38.0), (100.0, 41.0), (100.0, 800.0)]
+    assert average_edge_samples(cluster) == (100.0, 40.25)
+    assert average_edge_samples([(100.0, 40.0), (100.0, 800.0)]) is None
+
     scheduler, order = first_submit_fixture(tmp_path)
     assert order is not None
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 300
+    scheduler.settings.broker_clock_sync_enabled = True
     scheduler.ledger.import_orders(
         order.user_id,
         [
@@ -1144,45 +1167,79 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     stale_order = scheduler.ledger.get_order(order.user_id, "stale-open")
     assert stale_order is not None
     open_at = order.execute_at_dt
-    stale_checked = (now_tehran() - timedelta(seconds=1900)).isoformat()
+    # A fresh manual Probe, including an 800ms stall, must not place the clicks.
     scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(100.0, 80.0, "http-date-edge", stale_checked, None)
+        BrokerClockStatus(100.0, 800.0, "http-date-edge", now_tehran().isoformat(), None)
     )
-    stale_plan = scheduler._plan_open_clicks(open_at)
-    assert stale_plan.fresh is False
-    assert stale_plan.click_at == (open_at,)
-    assert stale_plan.one_way_ms is None
-    assert stale_plan.rtt_ms == 80.0
+    manual = scheduler._plan_open_clicks(open_at)
+    assert manual.fresh is False
+    assert manual.click_at == (open_at,)
+    assert manual.rtt_ms is None
+    assert manual.applied_offset_ms == 0.0
 
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(100.0, 80.0, "http-date", now_tehran().isoformat(), None)
+    samples = list(cluster)
+    calls = {"n": 0}
+
+    async def fake_measure(_url, *, sample_second_edge=False):
+        assert sample_second_edge is True
+        assert calls["n"] < len(samples)
+        offset_ms, rtt_ms = samples[calls["n"]]
+        calls["n"] += 1
+        return BrokerClockStatus(
+            offset_ms, rtt_ms, "http-date-edge", now_tehran().isoformat(), None
+        )
+
+    monkeypatch.setattr(
+        "lithium_easytrader.scheduler.measure_broker_clock_offset",
+        fake_measure,
     )
-    coarse = scheduler._plan_open_clicks(open_at)
-    assert coarse.fresh is False
-    assert len(coarse.click_at) == 1
+    now = now_tehran()
+    await scheduler._maybe_sample_open_edge(now + timedelta(seconds=300), now)
+    await scheduler._maybe_sample_open_edge(now + timedelta(seconds=10), now)
+    assert calls["n"] == 0
+    future = now + timedelta(seconds=90)
+    await scheduler._maybe_sample_open_edge(future, now)
+    assert calls["n"] == 5
+    await scheduler._maybe_sample_open_edge(future, now)
+    assert calls["n"] == 5
+    # The manual 800ms sample is still the only ledger row, and this open has no average.
+    assert scheduler.ledger.get_broker_clock_status().rtt_ms == 800.0
+    assert scheduler._plan_open_clicks(open_at).click_at == (open_at,)
+    collected = scheduler._plan_open_clicks(future)
+    assert collected.fresh is True
+    assert collected.rtt_ms == 40.25
+    assert collected.click_at[1] - collected.click_at[0] == timedelta(milliseconds=40.25)
+    assert collected.click_at[1] - collected.click_at[0] != timedelta(milliseconds=800)
 
-    checked = now_tehran().isoformat()
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(100.0, 80.0, "http-date-edge", checked, None)
+    # Outside the pre-open window (still inside the old 30 minute window).
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=400),
+        offset_ms=100.0,
+        rtt_ms=40.25,
+    )
+    assert scheduler._plan_open_clicks(open_at).click_at == (open_at,)
+
+    sampled_at = open_at - timedelta(seconds=120)
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=sampled_at,
+        offset_ms=100.0,
+        rtt_ms=40.25,
     )
     scheduler.settings.compensate_broker_clock_offset = False
     unshifted = scheduler._plan_open_clicks(open_at)
     assert unshifted.fresh is True
-    assert unshifted.click_at[1] - unshifted.click_at[0] == timedelta(milliseconds=80)
-    assert unshifted.click_at[0] == open_at - timedelta(milliseconds=40)
+    assert unshifted.click_at[1] - unshifted.click_at[0] == timedelta(milliseconds=40.25)
+    assert unshifted.click_at[0] == open_at - timedelta(milliseconds=20.125)
 
     scheduler.settings.compensate_broker_clock_offset = True
     fresh_plan = scheduler._plan_open_clicks(open_at)
     center = open_at - timedelta(milliseconds=100)
+    one_way = timedelta(milliseconds=20.125)
     assert fresh_plan.fresh is True
-    assert fresh_plan.one_way_ms == 40
-    assert fresh_plan.rtt_ms == 80
-    assert fresh_plan.sample_at == checked
-    assert fresh_plan.click_at == (
-        center - timedelta(milliseconds=40),
-        center + timedelta(milliseconds=40),
-    )
-    assert fresh_plan.click_at[1] - fresh_plan.click_at[0] == timedelta(milliseconds=80)
+    assert fresh_plan.one_way_ms == 20.125
+    assert fresh_plan.rtt_ms == 40.25
+    assert fresh_plan.sample_at == sampled_at.isoformat()
+    assert fresh_plan.click_at == (center - one_way, center + one_way)
 
     seen: list = []
 
@@ -1192,34 +1249,34 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
             return await super().execute_prepared_order(*args, **kwargs)
 
     scheduler.adapter = Recording()
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(100.0, 80.0, "http-date-edge", stale_checked, None)
-    )
+    scheduler._open_edges.pop(open_at.isoformat(), None)
     await scheduler._execute_order_lifecycle(stale_order)
     assert seen[-1] is None
     stale_summary = _summary(scheduler, order.user_id, "stale-open")
     assert stale_summary["open_click_fresh"] is False
     assert len(stale_summary["open_click_at"]) == 1
     assert stale_summary["open_click_one_way_ms"] is None
-    assert stale_summary["open_click_rtt_ms"] == 80.0
+    assert stale_summary["open_click_rtt_ms"] is None
     assert stale_summary["scheduled_at"] == stale_summary["open_click_at"][0]
 
-    scheduler.ledger.set_broker_clock_status(
-        BrokerClockStatus(100.0, 80.0, "http-date-edge", checked, None)
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=sampled_at,
+        offset_ms=100.0,
+        rtt_ms=40.25,
     )
     await scheduler._execute_order_lifecycle(order)
     assert seen[-1] is not None and len(seen[-1]) == 2
-    assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=80)
+    assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=40.25)
     fresh_summary = _summary(scheduler, order.user_id, order.order_key)
     fresh_clicks = [datetime.fromisoformat(item) for item in fresh_summary["open_click_at"]]
     scheduled = datetime.fromisoformat(fresh_summary["scheduled_at"])
     assert fresh_summary["open_click_fresh"] is True
-    assert fresh_summary["open_click_rtt_ms"] == 80.0
-    assert fresh_summary["open_click_one_way_ms"] == 40.0
-    assert fresh_summary["open_click_sample_at"] == checked
+    assert fresh_summary["open_click_rtt_ms"] == 40.25
+    assert fresh_summary["open_click_one_way_ms"] == 20.125
+    assert fresh_summary["open_click_sample_at"] == sampled_at.isoformat()
     assert fresh_summary["scheduled_at"] == open_at.isoformat()
-    assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=80)
-    assert fresh_clicks[0] == scheduled - timedelta(milliseconds=140)
+    assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=40.25)
+    assert fresh_clicks[0] == scheduled - timedelta(milliseconds=120.125)
 
     # The pair must leave on the round-trip, overlapping, with later retries after it.
     t1 = datetime.fromisoformat("2026-12-15T08:44:59.960+03:30")

@@ -44,6 +44,37 @@ class BrokerClockStatus:
     warning: str | None = None
 
 
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """Mean (offset_ms, rtt_ms) after dropping one stalled round-trip.
+
+    A sample whose RTT is more than twice the median of the others is a stall.
+    Fewer than two kept samples cannot set the opening gap.
+    """
+    # ponytail: 2× the other samples' median. A tighter estimator if stalls cluster.
+    if len(samples) < 2:
+        return None
+    kept: list[tuple[float, float]] = []
+    for index, sample in enumerate(samples):
+        others = [item[1] for other, item in enumerate(samples) if other != index]
+        if sample[1] > 2 * _median(others):
+            continue
+        kept.append(sample)
+    if len(kept) < 2:
+        return None
+    return (
+        sum(item[0] for item in kept) / len(kept),
+        sum(item[1] for item in kept) / len(kept),
+    )
+
+
 _PERSIAN_CHAR_MAP = str.maketrans("يك", "یک")
 
 

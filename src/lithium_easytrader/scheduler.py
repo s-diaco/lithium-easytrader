@@ -18,9 +18,9 @@ from .config import Settings
 from .ledger import Ledger, OrderRecord
 from .notifier import Notifier
 from .timeutil import (
-    BROKER_CLOCK_STATUS_FRESHNESS_S,
     BrokerClockStatus,
     ClockSyncStatus,
+    average_edge_samples,
     check_clock_sync,
     format_tehran,
     measure_broker_clock_offset,
@@ -31,6 +31,23 @@ from .timeutil import (
 logger = logging.getLogger(__name__)
 
 JobKey = tuple[int, str]
+
+
+# The scheduler measures its own edge samples a few minutes before the open.
+# A dashboard Probe stays a check and does not place these clicks.
+OPEN_EDGE_LEAD_S = 180
+OPEN_EDGE_PROBES = 5
+# Leave the last seconds for prewarm and the precision wait.
+OPEN_EDGE_MIN_REMAINING_S = 20
+
+
+@dataclass(frozen=True, slots=True)
+class OpenEdgeAverage:
+    """Averaged http-date-edge checks taken before one open instant."""
+
+    sampled_at: datetime
+    offset_ms: float
+    rtt_ms: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +104,7 @@ class SymbolOrderPacer:
 
 
 class OrderScheduler:
-    """Runs multi-stage (T-10m session check, T-60s prewarm, T precision click) across users."""
+    """Runs T-10m session check, T-3m edge average, T-60s prewarm, then the click."""
 
     def __init__(
         self,
@@ -115,6 +132,8 @@ class OrderScheduler:
         self._active_jobs: dict[JobKey, asyncio.Task[None]] = {}
         self._symbol_pacer = SymbolOrderPacer()
         self._user_nav_locks: dict[int, asyncio.Lock] = {}
+        self._open_edges: dict[str, OpenEdgeAverage] = {}
+        self._open_edge_tried: set[str] = set()
 
     def _user_nav_lock(self, user_id: int) -> asyncio.Lock:
         return self._user_nav_locks.setdefault(user_id, asyncio.Lock())
@@ -255,9 +274,9 @@ class OrderScheduler:
     async def probe_broker_clock(self, *, precise: bool = False) -> BrokerClockStatus:
         """Measure local vs d.easytrader.ir HTTP Date offset and store in ledger.
 
-        Coarse probes never displace a fresh ``http-date-edge`` sample. Comp only
-        applies edge samples (dashboard Probe Broker Clock); order path does not
-        run a blocking precise probe.
+        A dashboard Probe is a check. Opening clicks use the scheduler's own
+        pre-open edge average, not this stored sample. Coarse probes never
+        displace a fresh ``http-date-edge`` sample in the ledger.
         """
         status = await measure_broker_clock_offset(
             self.settings.broker_base_url,
@@ -268,104 +287,135 @@ class OrderScheduler:
             self._last_broker_clock_mono = time.monotonic()
         return stored
 
+    def _fresh_open_edge(self, open_at: datetime) -> OpenEdgeAverage | None:
+        """Average taken in the few minutes before this open, or nothing."""
+        edge = self._open_edges.get(open_at.isoformat())
+        if edge is None or edge.rtt_ms <= 0:
+            return None
+        lead_s = (open_at - edge.sampled_at).total_seconds()
+        if lead_s < -OPEN_EDGE_MIN_REMAINING_S or lead_s > OPEN_EDGE_LEAD_S + 15:
+            return None
+        return edge
+
+    async def _maybe_sample_open_edge(self, open_at: datetime, now: datetime) -> None:
+        """Run the pre-open batch once, and not in the last seconds before the open."""
+        if not self.settings.broker_clock_sync_enabled:
+            return
+        remaining_s = (open_at - now).total_seconds()
+        if now < open_at - timedelta(seconds=OPEN_EDGE_LEAD_S):
+            return
+        if remaining_s <= OPEN_EDGE_MIN_REMAINING_S:
+            return
+        await self._collect_open_edge(open_at)
+
+    async def _collect_open_edge(self, open_at: datetime) -> None:
+        """Several edge round-trips. One stalled sample must not set the gap."""
+        key = open_at.isoformat()
+        if key in self._open_edge_tried:
+            return
+        self._open_edge_tried.add(key)
+        readings: list[tuple[float, float]] = []
+        for _ in range(OPEN_EDGE_PROBES):
+            if self._stop_event.is_set():
+                break
+            status = await measure_broker_clock_offset(
+                self.settings.broker_base_url,
+                sample_second_edge=True,
+            )
+            if (
+                status.source == "http-date-edge"
+                and status.offset_ms is not None
+                and status.rtt_ms is not None
+                and status.rtt_ms > 0
+            ):
+                readings.append((float(status.offset_ms), float(status.rtt_ms)))
+        averaged = average_edge_samples(readings)
+        if averaged is None:
+            logger.info(
+                "Pre-open edge average unavailable for %s (%d samples)",
+                key,
+                len(readings),
+            )
+            return
+        offset_ms, rtt_ms = averaged
+        self._open_edges[key] = OpenEdgeAverage(
+            sampled_at=now_tehran(),
+            offset_ms=offset_ms,
+            rtt_ms=rtt_ms,
+        )
+        logger.info(
+            "Pre-open edge average offset_ms=%s rtt_ms=%s for %s",
+            round(offset_ms, 2),
+            round(rtt_ms, 2),
+            key,
+        )
+
     def _resolve_effective_target(
         self, target_dt: datetime, details: dict | None = None
     ) -> tuple[datetime, float]:
-        """Apply clamped offset only from a fresh ``http-date-edge`` sample."""
+        """Shift the open by the clamped pre-open average when compensation is on."""
+        raw = self._open_edges.get(target_dt.isoformat())
+        fresh = self._fresh_open_edge(target_dt)
         if details is not None:
             details.update(
-                requested_ms=None,
+                requested_ms=raw.offset_ms if raw else None,
                 clamped_ms=0.0,
                 applied_ms=0.0,
                 advance_suppressed=False,
-                source=None,
-                checked_at=None,
-                rtt_ms=None,
-                reason="disabled",
+                source="http-date-edge" if raw else None,
+                checked_at=raw.sampled_at.isoformat() if raw else None,
+                rtt_ms=raw.rtt_ms if raw else None,
+                reason=(
+                    "disabled"
+                    if not self.settings.compensate_broker_clock_offset
+                    else "missing_or_stale"
+                ),
             )
-        if not self.settings.compensate_broker_clock_offset:
-            if details is not None:
-                # Record the unused sample so a zero offset is explainable.
-                clock = self.ledger.get_broker_clock_status()
-                details.update(
-                    source=clock.source,
-                    checked_at=clock.checked_at or None,
-                    rtt_ms=clock.rtt_ms,
-                )
+        if not self.settings.compensate_broker_clock_offset or fresh is None:
             return target_dt, 0.0
-        broker_clock = self.ledger.get_broker_clock_status()
-        if details is not None:
-            details.update(
-                source=broker_clock.source,
-                checked_at=broker_clock.checked_at or None,
-                rtt_ms=broker_clock.rtt_ms,
-                requested_ms=broker_clock.offset_ms,
-                reason="missing_or_stale",
-            )
-        if broker_clock.offset_ms is None or not broker_clock.checked_at:
-            return target_dt, 0.0
-        try:
-            checked_dt = datetime.fromisoformat(broker_clock.checked_at)
-            if checked_dt.tzinfo is None:
-                checked_dt = checked_dt.replace(tzinfo=target_dt.tzinfo)
-            age_s = (now_tehran() - checked_dt).total_seconds()
-            if age_s > BROKER_CLOCK_STATUS_FRESHNESS_S or age_s < -60:
-                return target_dt, 0.0
-        except Exception:
-            return target_dt, 0.0
-
-        if broker_clock.source != "http-date-edge":
-            if details is not None:
-                details["reason"] = "coarse_rejected"
-            return target_dt, 0.0
-
         max_comp = float(self.settings.max_broker_clock_compensation_ms)
-        clamped_ms = max(-max_comp, min(max_comp, float(broker_clock.offset_ms)))
-        applied_ms = clamped_ms
+        clamped_ms = max(-max_comp, min(max_comp, fresh.offset_ms))
+        applied_ms = round(clamped_ms, 2)
         if details is not None:
             details.update(
-                requested_ms=broker_clock.offset_ms,
+                requested_ms=fresh.offset_ms,
                 clamped_ms=clamped_ms,
                 applied_ms=applied_ms,
                 advance_suppressed=False,
                 reason="applied",
             )
-        effective_dt = target_dt - timedelta(milliseconds=applied_ms)
-        return effective_dt, round(applied_ms, 2)
+        return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
     def _plan_open_clicks(self, open_at: datetime) -> OpenClickPlan:
-        """Fresh edge sample → pair around the Comp instant. Otherwise one click.
+        """Fresh pre-open average → pair around the compensated open. Else one click.
 
-        One-way is half the sample round-trip. Both clicks take the same clamped
-        offset Comp already applies to a single fire, so the pair is centered on
-        broker time. A missing, coarse, or stale sample does not invent a gap.
+        The average is the scheduler's own edge checks, not a dashboard Probe.
+        One-way is half that round-trip. No fresh average sends one click at the
+        scheduled open and does not invent a gap.
         """
-        center_at, applied_ms = self._resolve_effective_target(open_at)
-        clock = self.ledger.get_broker_clock_status()
-        sample_at = clock.checked_at or None
-        rtt_ms = clock.rtt_ms
-        fresh = self.ledger._fresh_edge_protects(clock) and rtt_ms is not None and rtt_ms > 0
-        if not fresh:
+        edge = self._fresh_open_edge(open_at)
+        if edge is None:
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
-                center_at=center_at,
-                click_at=(center_at,),
-                rtt_ms=rtt_ms,
+                center_at=open_at,
+                click_at=(open_at,),
+                rtt_ms=None,
                 one_way_ms=None,
-                sample_at=sample_at,
-                applied_offset_ms=applied_ms,
+                sample_at=None,
+                applied_offset_ms=0.0,
             )
-        one_way_ms = float(rtt_ms) / 2.0
+        center_at, applied_ms = self._resolve_effective_target(open_at)
+        one_way_ms = edge.rtt_ms / 2.0
         delta = timedelta(milliseconds=one_way_ms)
         return OpenClickPlan(
             fresh=True,
             open_at=open_at,
             center_at=center_at,
             click_at=(center_at - delta, center_at + delta),
-            rtt_ms=float(rtt_ms),
+            rtt_ms=edge.rtt_ms,
             one_way_ms=one_way_ms,
-            sample_at=sample_at,
+            sample_at=edge.sampled_at.isoformat(),
             applied_offset_ms=applied_ms,
         )
 
@@ -912,6 +962,7 @@ class OrderScheduler:
                         continue
 
                     target = order.execute_at_dt
+                    await self._maybe_sample_open_edge(target, now)
                     effective_target, _ = self._resolve_effective_target(target)
                     prewarm_at = effective_target - timedelta(seconds=self.settings.prewarm_seconds)
                     precheck_at = effective_target - timedelta(
@@ -953,9 +1004,13 @@ class OrderScheduler:
                     if now >= precheck_at and job_key not in self._checked_keys:
                         await self._run_precheck_if_needed(order)
 
-                    # Compute next earliest milestone
+                    # Compute next earliest milestone. The edge batch is between
+                    # precheck and prewarm; waking only at prewarm would skip it.
+                    edge_at = target - timedelta(seconds=OPEN_EDGE_LEAD_S)
                     if now < precheck_at and job_key not in self._checked_keys:
                         milestone = precheck_at
+                    elif now < edge_at:
+                        milestone = edge_at
                     elif now < prewarm_yield_at:
                         milestone = prewarm_yield_at
                     else:

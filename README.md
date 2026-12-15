@@ -12,12 +12,13 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Each user signs in directly from the **EasyTrader Session** card inside the Web Dashboard (**Log in to EasyTrader**, streaming an isolated per-user Chromium window over WebSocket where they enter credentials, CAPTCHA, and OTP), or can optionally run `lithium-easytrader login` locally and upload `storage_state.json` under **Advanced**.
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
+  - `T - 3m`: Several `http-date-edge` round-trips, averaged with a stalled sample dropped, for the opening clicks.
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
   - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes); optional clamped compensation may delay or advance dispatch within `MAX_BROKER_CLOCK_COMPENSATION_MS`, but only from a fresh dashboard **Probe Broker Clock** (`http-date-edge`) sample—not from coarse session-check probes.
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips and drops one stall. Optional clamped compensation uses that average, within `MAX_BROKER_CLOCK_COMPENSATION_MS`. A dashboard **Probe Broker Clock** stays a check and does not place the clicks.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -176,22 +177,23 @@ continuous monitoring or proof that the broker's clock agrees with the host.
 Reported clock errors are estimates, not guaranteed error bounds.
 
 HTTP `Date` is a web-server clock observation, **not an exchange admission clock**.
-With `COMPENSATE_BROKER_CLOCK_OFFSET=true`, only a fresh **`http-date-edge`**
-sample (dashboard **Probe Broker Clock**, within the same ~30 minute freshness
-window) is applied, clamped by `MAX_BROKER_CLOCK_COMPENSATION_MS`. Coarse
-`http-date` samples from session check / precheck are retained for diagnostics
-but never feed Comp, and cannot overwrite a fresh edge sample (including when a
-coarse probe finishes after an interleaved edge write). Pre-upgrade ledger rows
-that are only `http-date` are ignored for Comp until an operator runs Probe.
-The order path does **not** run a blocking precise probe. Positive edge offset
-(broker ahead of local) advances dispatch; negative delays it. Average
-Playwright click latency is not subtracted. A missing, coarse, or stale sample
-sends one click at that Comp instant and does not reuse a stale RTT. A fresh
-`http-date-edge` sample (same window) sends two clicks centered on the Comp
-instant: one-way (`rtt/2`) before it and one-way after, so the gap equals the
-sample round-trip. The second click is issued without waiting for the first
-Playwright click to return; both may be accepted. Further submit attempts
-beyond that opening one or two still wait on `retry_interval_ms`.
+A few minutes before the order's open, the scheduler runs several
+`http-date-edge` round-trip checks, drops a sample whose round-trip is far
+above the rest, and averages the rest. Only samples from that pre-open window
+place the opening clicks. A dashboard **Probe Broker Clock** remains a check:
+it still stores a ledger sample, and a coarse `http-date` probe still cannot
+overwrite a fresh edge sample there, but the order does not read that sample.
+The batch does not run at the trigger, and it is skipped when too little time
+remains before the open.
+
+With `COMPENSATE_BROKER_CLOCK_OFFSET=true`, that average offset is clamped by
+`MAX_BROKER_CLOCK_COMPENSATION_MS` and shifts the center (positive offset
+advances, negative delays). Average Playwright click latency is not subtracted.
+A fresh average sends two clicks at that center ± `rtt/2`, so the gap equals
+the averaged round-trip. The second click is issued without waiting for the
+first Playwright click to return; both may be accepted. No fresh average sends
+one click at the scheduled open and does not invent a gap. Further submit
+attempts beyond that opening one or two still wait on `retry_interval_ms`.
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
 receipt, acceptance, and queue position cannot be guaranteed by this
