@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.2...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* bracket the open with a fresh edge-sample pair ([#33](https://github.com/s-diaco/lithium-easytrader/issues/33)) ([bc555d1](https://github.com/s-diaco/lithium-easytrader/commit/bc555d130955258250db0d1985d13a7dd9de7c28))
+
 ## [0.3.2](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.1...v0.3.2) (2026-12-14)
 
 
