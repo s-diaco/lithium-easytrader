@@ -5,20 +5,22 @@ import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from lithium_easytrader.adapter import (
     AttemptTiming,
     ClickTiming,
+    EasyTraderAdapter,
     PrewarmResult,
     SessionCheckResult,
     SubmitOutcome,
 )
 from lithium_easytrader.auth import hash_password
-from lithium_easytrader.config import OrderInput, Settings
+from lithium_easytrader.config import OrderInput, SelectorsConfig, Settings
 from lithium_easytrader.ledger import Ledger
 from lithium_easytrader.scheduler import OrderScheduler
 from lithium_easytrader.timeutil import BrokerClockStatus, ClockSyncStatus, now_tehran
@@ -106,6 +108,8 @@ class FakeAdapter:
         should_continue=None,
         on_retry_rejection=None,
         first_dispatch_guard=None,
+        initial_click_at=None,
+        note_paced_submit=None,
     ) -> SubmitOutcome:
         _ = (
             page,
@@ -115,6 +119,8 @@ class FakeAdapter:
             retry_interval_ms,
             should_continue,
             on_retry_rejection,
+            initial_click_at,
+            note_paced_submit,
         )
         if not effective_dry_run and acquire_submit_slot is not None:
             async with acquire_submit_slot():
@@ -1103,3 +1109,192 @@ async def test_global_dry_run_cannot_turn_live_after_preparation(tmp_path, monke
     result = scheduler.ledger.get_order(order.user_id, order.order_key)
     assert result.status == "DRY_RUN_DONE"
     assert scheduler.adapter.exec_calls == [(order.user_id, order.order_key, True)]
+
+
+def _summary(scheduler: OrderScheduler, user_id: int, order_key: str) -> dict:
+    event = next(
+        log
+        for log in scheduler.ledger.list_audit_logs(user_id=user_id)
+        if log.event == "order_execution_summary" and log.order_key == order_key
+    )
+    return json.loads(event.details_json)
+
+
+async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monkeypatch):
+    """Fresh edge sample brackets the open by the round-trip; stale does not."""
+    scheduler, order = first_submit_fixture(tmp_path)
+    assert order is not None
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 300
+    scheduler.ledger.import_orders(
+        order.user_id,
+        [
+            OrderInput(
+                order_id="stale-open",
+                symbol="STALE",
+                side="buy",
+                quantity=1,
+                price=100,
+                execute_at=order.execute_at_dt,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    stale_order = scheduler.ledger.get_order(order.user_id, "stale-open")
+    assert stale_order is not None
+    open_at = order.execute_at_dt
+    stale_checked = (now_tehran() - timedelta(seconds=1900)).isoformat()
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(100.0, 80.0, "http-date-edge", stale_checked, None)
+    )
+    stale_plan = scheduler._plan_open_clicks(open_at)
+    assert stale_plan.fresh is False
+    assert stale_plan.click_at == (open_at,)
+    assert stale_plan.one_way_ms is None
+    assert stale_plan.rtt_ms == 80.0
+
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(100.0, 80.0, "http-date", now_tehran().isoformat(), None)
+    )
+    coarse = scheduler._plan_open_clicks(open_at)
+    assert coarse.fresh is False
+    assert len(coarse.click_at) == 1
+
+    checked = now_tehran().isoformat()
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(100.0, 80.0, "http-date-edge", checked, None)
+    )
+    scheduler.settings.compensate_broker_clock_offset = False
+    unshifted = scheduler._plan_open_clicks(open_at)
+    assert unshifted.fresh is True
+    assert unshifted.click_at[1] - unshifted.click_at[0] == timedelta(milliseconds=80)
+    assert unshifted.click_at[0] == open_at - timedelta(milliseconds=40)
+
+    scheduler.settings.compensate_broker_clock_offset = True
+    fresh_plan = scheduler._plan_open_clicks(open_at)
+    center = open_at - timedelta(milliseconds=100)
+    assert fresh_plan.fresh is True
+    assert fresh_plan.one_way_ms == 40
+    assert fresh_plan.rtt_ms == 80
+    assert fresh_plan.sample_at == checked
+    assert fresh_plan.click_at == (
+        center - timedelta(milliseconds=40),
+        center + timedelta(milliseconds=40),
+    )
+    assert fresh_plan.click_at[1] - fresh_plan.click_at[0] == timedelta(milliseconds=80)
+
+    seen: list = []
+
+    class Recording(FakeAdapter):
+        async def execute_prepared_order(self, *args, **kwargs):
+            seen.append(kwargs.get("initial_click_at"))
+            return await super().execute_prepared_order(*args, **kwargs)
+
+    scheduler.adapter = Recording()
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(100.0, 80.0, "http-date-edge", stale_checked, None)
+    )
+    await scheduler._execute_order_lifecycle(stale_order)
+    assert seen[-1] is None
+    stale_summary = _summary(scheduler, order.user_id, "stale-open")
+    assert stale_summary["open_click_fresh"] is False
+    assert len(stale_summary["open_click_at"]) == 1
+    assert stale_summary["open_click_one_way_ms"] is None
+    assert stale_summary["open_click_rtt_ms"] == 80.0
+    assert stale_summary["scheduled_at"] == stale_summary["open_click_at"][0]
+
+    scheduler.ledger.set_broker_clock_status(
+        BrokerClockStatus(100.0, 80.0, "http-date-edge", checked, None)
+    )
+    await scheduler._execute_order_lifecycle(order)
+    assert seen[-1] is not None and len(seen[-1]) == 2
+    assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=80)
+    fresh_summary = _summary(scheduler, order.user_id, order.order_key)
+    fresh_clicks = [datetime.fromisoformat(item) for item in fresh_summary["open_click_at"]]
+    scheduled = datetime.fromisoformat(fresh_summary["scheduled_at"])
+    assert fresh_summary["open_click_fresh"] is True
+    assert fresh_summary["open_click_rtt_ms"] == 80.0
+    assert fresh_summary["open_click_one_way_ms"] == 40.0
+    assert fresh_summary["open_click_sample_at"] == checked
+    assert fresh_summary["scheduled_at"] == open_at.isoformat()
+    assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=80)
+    assert fresh_clicks[0] == scheduled - timedelta(milliseconds=140)
+
+    # The pair must leave on the round-trip, overlapping, with later retries after it.
+    t1 = datetime.fromisoformat("2026-12-15T08:44:59.960+03:30")
+    t2 = t1 + timedelta(milliseconds=80)
+    wall = {"now": t1}
+    real_sleep = asyncio.sleep
+
+    def fake_now() -> datetime:
+        return wall["now"]
+
+    async def fake_sleep(seconds: float) -> None:
+        wall["now"] += timedelta(seconds=seconds)
+        await real_sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", fake_now)
+    monkeypatch.setattr("lithium_easytrader.adapter.asyncio.sleep", fake_sleep)
+    release_first = asyncio.Event()
+    second_in = asyncio.Event()
+    state = {"n": 0, "inflight": 0, "max_inflight": 0, "during": False}
+
+    async def click(**kwargs):
+        _ = kwargs
+        state["n"] += 1
+        state["inflight"] += 1
+        state["max_inflight"] = max(state["max_inflight"], state["inflight"])
+        try:
+            if state["n"] == 1:
+                await release_first.wait()
+            elif state["n"] == 2:
+                state["during"] = not release_first.is_set()
+                second_in.set()
+        finally:
+            state["inflight"] -= 1
+
+    class BracketProbe(EasyTraderAdapter):
+        def __init__(self, path: Path) -> None:
+            super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
+            self.locator = SimpleNamespace(click=click)
+
+        async def _resolve_submit_locator(self, *args, **kwargs):
+            return self.locator
+
+        async def _poll_submission_outcome(self, page):
+            return "UNKNOWN", "", ""
+
+        async def _capture_screenshot(self, *args):
+            return None
+
+        async def _mark_visible_indicators(self, *args):
+            return None
+
+    probe = BracketProbe(tmp_path)
+    task = asyncio.create_task(
+        probe.execute_prepared_order(
+            object(),
+            SimpleNamespace(user_id=1, order_key="bracket"),
+            effective_dry_run=False,
+            prepared=PrewarmResult(None, "#send", probe.locator, outcome_ready=True),
+            retry_max_attempts=3,
+            retry_window_ms=5000,
+            retry_interval_ms=350,
+            initial_click_at=(t1, t2),
+        )
+    )
+    await asyncio.wait_for(second_in.wait(), timeout=2)
+    assert state["during"] is True
+    assert state["max_inflight"] == 2
+    release_first.set()
+    outcome = await task
+    starts = [
+        datetime.fromisoformat(call.started_at)
+        for timing in outcome.attempt_timings
+        for call in timing.click_calls
+    ]
+    assert len(starts) == 3
+    assert starts[1] - starts[0] == timedelta(milliseconds=80)
+    later_ms = (starts[2] - starts[1]).total_seconds() * 1000
+    assert 300 <= later_ms <= 350

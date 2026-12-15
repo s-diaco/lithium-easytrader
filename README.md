@@ -156,8 +156,9 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
 
 ### First scheduled submission: not before `execute_at`
 
-The first live click is gated by the timezone-aware **host clock**: `execute_at`
-is a not-before time, not a broker-arrival promise. Preparation binds the normal
+The scheduled `execute_at` stays the open instant. With no fresh edge sample the
+first live click is gated by the timezone-aware **host clock**: that instant,
+after Comp, is a not-before time, not a broker-arrival promise. Preparation binds the normal
 Playwright locator and prepares outcome evidence before waiting. The scheduler
 waits cooperatively without busy-spinning, rechecks wall time after each monotonic
 sleep (including after a backward clock step), and keeps the durable atomic claim
@@ -183,8 +184,14 @@ but never feed Comp, and cannot overwrite a fresh edge sample (including when a
 coarse probe finishes after an interleaved edge write). Pre-upgrade ledger rows
 that are only `http-date` are ignored for Comp until an operator runs Probe.
 The order path does **not** run a blocking precise probe. Positive edge offset
-(broker ahead of local) advances dispatch; negative delays it. Neither average
-Playwright click latency nor network RTT is subtracted from `execute_at`.
+(broker ahead of local) advances dispatch; negative delays it. Average
+Playwright click latency is not subtracted. A missing, coarse, or stale sample
+sends one click at that Comp instant and does not reuse a stale RTT. A fresh
+`http-date-edge` sample (same window) sends two clicks centered on the Comp
+instant: one-way (`rtt/2`) before it and one-way after, so the gap equals the
+sample round-trip. The second click is issued without waiting for the first
+Playwright click to return; both may be accepted. Further submit attempts
+beyond that opening one or two still wait on `retry_interval_ms`.
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
 receipt, acceptance, and queue position cannot be guaranteed by this
@@ -192,7 +199,9 @@ implementation.
 
 `order_execution_summary` records `scheduled_not_before_at`, `effective_target_at`,
 clock health/source/observation time, requested/clamped/applied compensation with
-selected `source` / decision `reason`, `claim_started_at`, `claim_completed_at`,
+selected `source` / decision `reason`, `open_click_fresh`, `open_click_at`,
+`open_click_rtt_ms`, `open_click_one_way_ms`, `open_click_sample_at`,
+`claim_started_at`, `claim_completed_at`,
 `claim_duration_ms`, `final_gate_completed_at`, and `click_started_at`.
 `click_start_drift_ms` is relative to the original entered time, not a
 compensated deadline. `first_browser_event_ms`, when observed, is page-relative
@@ -208,12 +217,14 @@ and broker response time can delay a click. Independently scheduled orders run
 concurrently on separate pages; waiting for one result does not hold another
 order's response path. Same-user/symbol pacing still applies.
 
-Retries of one intended order require fresh rejection evidence and remaining
+The opening pair is not a retry and does not wait for rejection evidence. Later
+safety retries of one intended order require fresh rejection evidence and remaining
 attempt/time budget. The retry window is rechecked after pacing, immediately
-before dispatch. There are no catch-up bursts. A raised submit click is ambiguous:
+before those later clicks. There are no catch-up bursts. A raised submit click is ambiguous:
 it may have dispatched, so it is not followed by a fallback click. `UNKNOWN` is
 never automatically retried. This application has no verified broker-side
-idempotency contract, and overlapping retries could create duplicate orders.
+idempotency contract. The opening pair may both be accepted; later retries still
+do not overlap.
 
 The adapter arms a bounded DOM mutation journal during prewarm. The actual submit
 click starts a new evidence generation. Fresh notifications—including reused

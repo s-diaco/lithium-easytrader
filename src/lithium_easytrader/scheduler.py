@@ -8,7 +8,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -31,6 +31,20 @@ from .timeutil import (
 logger = logging.getLogger(__name__)
 
 JobKey = tuple[int, str]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenClickPlan:
+    """Opening clicks for one order. ``open_at`` stays the scheduled instant."""
+
+    fresh: bool
+    open_at: datetime
+    center_at: datetime
+    click_at: tuple[datetime, ...]
+    rtt_ms: float | None
+    one_way_ms: float | None
+    sample_at: str | None
+    applied_offset_ms: float
 
 
 class SymbolOrderPacer:
@@ -65,6 +79,11 @@ class SymbolOrderPacer:
             finally:
                 # A raised/cancelled click may still have reached the browser.
                 self._last_submit_mono[key] = time.perf_counter()
+
+    def mark_submitted(self, user_id: int, symbol: str) -> None:
+        """Stamp a click that overlapped another and did not hold the slot."""
+        key = (user_id, normalize_symbol_key(symbol))
+        self._last_submit_mono[key] = time.perf_counter()
 
 
 class OrderScheduler:
@@ -313,6 +332,42 @@ class OrderScheduler:
             )
         effective_dt = target_dt - timedelta(milliseconds=applied_ms)
         return effective_dt, round(applied_ms, 2)
+
+    def _plan_open_clicks(self, open_at: datetime) -> OpenClickPlan:
+        """Fresh edge sample → pair around the Comp instant. Otherwise one click.
+
+        One-way is half the sample round-trip. Both clicks take the same clamped
+        offset Comp already applies to a single fire, so the pair is centered on
+        broker time. A missing, coarse, or stale sample does not invent a gap.
+        """
+        center_at, applied_ms = self._resolve_effective_target(open_at)
+        clock = self.ledger.get_broker_clock_status()
+        sample_at = clock.checked_at or None
+        rtt_ms = clock.rtt_ms
+        fresh = self.ledger._fresh_edge_protects(clock) and rtt_ms is not None and rtt_ms > 0
+        if not fresh:
+            return OpenClickPlan(
+                fresh=False,
+                open_at=open_at,
+                center_at=center_at,
+                click_at=(center_at,),
+                rtt_ms=rtt_ms,
+                one_way_ms=None,
+                sample_at=sample_at,
+                applied_offset_ms=applied_ms,
+            )
+        one_way_ms = float(rtt_ms) / 2.0
+        delta = timedelta(milliseconds=one_way_ms)
+        return OpenClickPlan(
+            fresh=True,
+            open_at=open_at,
+            center_at=center_at,
+            click_at=(center_at - delta, center_at + delta),
+            rtt_ms=float(rtt_ms),
+            one_way_ms=one_way_ms,
+            sample_at=sample_at,
+            applied_offset_ms=applied_ms,
+        )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
         uid = order.user_id
@@ -654,14 +709,16 @@ class OrderScheduler:
                         )
                     )
 
+                dispatch_at = effective_target_dt
+
                 async def _first_dispatch_guard() -> bool:
                     nonlocal gate_completed_at
                     while not self._stop_event.is_set():
-                        await self._precision_wait_until(effective_target_dt)
+                        await self._precision_wait_until(dispatch_at)
                         if not await _should_continue_retry():
                             return False
                         # Policy checks may have yielded; revalidate the wall boundary last.
-                        if now_tehran() >= effective_target_dt:
+                        if now_tehran() >= dispatch_at:
                             gate_completed_at = now_tehran().isoformat()
                             return True
                     return False
@@ -670,7 +727,11 @@ class OrderScheduler:
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
                 )
-                await self._precision_wait_until(effective_target_dt)
+                click_plan = self._plan_open_clicks(target_dt)
+                # Not-before is the first opening click, which is earlier than the
+                # open when a fresh sample brackets that instant.
+                dispatch_at = click_plan.click_at[0]
+                await self._precision_wait_until(dispatch_at)
                 if self._stop_event.is_set():
                     return
 
@@ -715,6 +776,9 @@ class OrderScheduler:
                 t0 = time.perf_counter()
                 drift_ms = round((trigger_dt - effective_target_dt).total_seconds() * 1000.0, 2)
 
+                def _note_paced_submit() -> None:
+                    self._symbol_pacer.mark_submitted(uid, latest.symbol)
+
                 outcome = await self.adapter.execute_prepared_order(
                     page,
                     latest,
@@ -727,6 +791,8 @@ class OrderScheduler:
                     should_continue=_should_continue_retry,
                     on_retry_rejection=_on_retry_rejection,
                     first_dispatch_guard=_first_dispatch_guard,
+                    initial_click_at=click_plan.click_at if click_plan.fresh else None,
+                    note_paced_submit=_note_paced_submit,
                 )
                 completed_dt = now_tehran()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -771,6 +837,11 @@ class OrderScheduler:
                             "final_gate_completed_at": gate_completed_at,
                             "clock_health": clock_details,
                             "clock_compensation": compensation_details,
+                            "open_click_fresh": click_plan.fresh,
+                            "open_click_at": [moment.isoformat() for moment in click_plan.click_at],
+                            "open_click_rtt_ms": click_plan.rtt_ms,
+                            "open_click_one_way_ms": click_plan.one_way_ms,
+                            "open_click_sample_at": click_plan.sample_at,
                             "scheduled_not_before_at": target_dt.isoformat(),
                             "first_browser_event_ms": next(
                                 (
