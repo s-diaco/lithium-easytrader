@@ -404,6 +404,11 @@ def create_app(
                 if broker_clock.warning
                 else ""
             ),
+            "pair_host_centered_warning": (
+                services.settings.open_click_mode == "pair"
+                and services.settings.broker_clock_sync_enabled
+                and not services.settings.compensate_broker_clock_offset
+            ),
             "now_tehran_str": format_tehran(now_t),
             "now_utc_str": now_u.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "server_epoch_ms": to_epoch_ms(now_t),
@@ -1227,6 +1232,18 @@ def create_app(
     ) -> Response:
         lang = _request_lang(request)
         status = await services.scheduler.probe_broker_clock(precise=True)
+        services.ledger.add_audit_log(
+            "broker_clock_probed",
+            user_id=user.id,
+            level="INFO" if status.offset_ms is not None else "WARNING",
+            details={
+                "source": status.source,
+                "offset_ms": status.offset_ms,
+                "rtt_ms": status.rtt_ms,
+                "checked_at": status.checked_at,
+                "warning": status.warning,
+            },
+        )
         if status.offset_ms is not None and status.rtt_ms is not None:
             flash = (
                 "success",

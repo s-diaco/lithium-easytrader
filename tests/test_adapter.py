@@ -4,6 +4,7 @@ import asyncio
 import functools
 import glob
 import http.server
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -80,16 +81,21 @@ def mock_broker_url() -> Iterator[str]:
 
 def _find_chromium_executable() -> str:
     # Prefer standard Playwright bundled browser if installed, else check local cache
-    candidates = sorted(
-        glob.glob(str(Path.home() / ".cache/ms-playwright/chromium-*/chrome-linux*/chrome"))
-        + glob.glob(
-            str(
-                Path.home()
-                / ".cache/ms-playwright/chromium_headless_shell-*"
-                / "chrome-linux*/chrome-headless-shell"
+    roots = []
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path:
+        roots.append(Path(env_path))
+    roots.append(Path.home() / ".cache/ms-playwright")
+    candidates: list[str] = []
+    for root in roots:
+        candidates.extend(
+            sorted(
+                glob.glob(str(root / "chromium-*/chrome-linux*/chrome"))
+                + glob.glob(
+                    str(root / "chromium_headless_shell-*" / "chrome-linux*/chrome-headless-shell")
+                )
             )
         )
-    )
     return candidates[0] if candidates else ""
 
 
@@ -679,6 +685,19 @@ async def test_outcome_monitor_freshness_and_transient_evidence(tmp_path):
             evidence = await monitor.read()
             assert evidence.status == "UNKNOWN"
             assert evidence.reason == "weak_error_indicator"
+            await monitor.close()
+
+        async with browser.page_lease() as page:
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(page, [".ok"], [':text("خطا")'], ["#submit"])
+            await page.evaluate("""() => document.querySelector('button').onclick = () => {
+                document.body.insertAdjacentHTML('beforeend',
+                    '<div class="ok">filled</div><div>خطا</div>');
+            }""")
+            await page.click("button")
+            evidence = await monitor.read()
+            assert evidence.status == "SUBMITTED", evidence.reason
+            assert evidence.reason == "fresh_indicator"
     finally:
         await browser.shutdown()
 
@@ -757,3 +776,643 @@ async def test_local_click_gap_measurements(tmp_path, capsys):
                     )
     finally:
         await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_in_page_pair_gap_and_disabled_button(tmp_path):
+    """DOM clicks keep the gap. A button that disables itself swallows the second."""
+    from lithium_easytrader.adapter import PAIR_CLICK_JS
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                    });
+                }"""
+            )
+            payload = await page.locator("#send").evaluate(PAIR_CLICK_JS, [20, 60])
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 2
+            assert 25 <= clicks[1] - clicks[0] <= 90
+            assert payload["events"][0]["dispatched"] is True
+            assert payload["events"][1]["dispatched"] is True
+
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    const btn = document.querySelector('#send');
+                    btn.addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        btn.disabled = true;
+                        setTimeout(() => { btn.disabled = false; }, 300);
+                    });
+                }"""
+            )
+            payload = await page.locator("#send").evaluate(PAIR_CLICK_JS, [15, 55])
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
+            assert payload["events"][0]["dispatched"] is True
+            assert payload["events"][1]["dispatched"] is False
+            assert payload["events"][1]["disabled"] is True
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_opening_pair_preserves_first_click_fill_across_second_click(tmp_path):
+    """Click 1 inserting .ok before Click 2 inserts .err still resolves SUBMITTED."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=500,
+            confirm_poll_ms=30,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    let count = 0;
+                    document.querySelector('#send').addEventListener('click', () => {
+                        count += 1;
+                        const html = count === 1
+                            ? '<div class="ok">filled</div>'
+                            : '<div class="err">duplicate</div>';
+                        document.body.insertAdjacentHTML('beforeend', html);
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=15)
+            t2 = t1 + timedelta(milliseconds=60)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-fill-first"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            assert [t.outcome for t in outcome.attempt_timings] == ["SUBMITTED", "SUBMITTED"]
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pair_poll_does_not_busy_spin_on_early_failed(tmp_path):
+    """When prefer_submitted=True watches after FAILED, wait() must sleep instead of spinning."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=500,
+            confirm_poll_ms=50,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    document.querySelector('#send').addEventListener('click', () => {
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="err">rejected</div>'
+                        );
+                    });
+                }"""
+            )
+            await adapter._prepare_outcome_monitor(page)
+            monitor = adapter._monitors[page]
+            read_calls = {"n": 0}
+            orig_read = monitor.read
+
+            async def counted_read(*, prefer_submitted: bool = False):
+                read_calls["n"] += 1
+                return await orig_read(prefer_submitted=prefer_submitted)
+
+            monitor.read = counted_read  # type: ignore[method-assign]
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=25)
+            prepared = PrewarmResult(None, "#send", page.locator("#send"), outcome_ready=True)
+
+            async def allow() -> bool:
+                return True
+
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-no-spin"),
+                effective_dry_run=False,
+                prepared=prepared,
+                first_dispatch_guard=allow,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "FAILED"
+            assert read_calls["n"] <= 20
+            assert outcome.attempt_timings[-1].matched_selector == ".err"
+            assert outcome.attempt_timings[-1].reason == "fresh_indicator"
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pair_poll_overflow_returns_unknown(tmp_path):
+    """Overflowed journal must return UNKNOWN even with prefer_submitted=True or prior FAILED."""
+    from lithium_easytrader.adapter import _PREFER_SUBMITTED
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.outcomes import OutcomeEvidence, OutcomeMonitor
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content('<button id="submit">send</button>')
+            monitor = await OutcomeMonitor.install(page, [".ok"], [".err"], ["#submit"])
+            await page.evaluate(
+                """() => document.querySelector('button').onclick = () => {
+                    document.body.insertAdjacentHTML('beforeend', '<div class="ok">filled</div>');
+                    for (let n = 0; n < 80; n++) {
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="err">e' + n + '</div>'
+                        );
+                    }
+                }"""
+            )
+            await page.click("button")
+            evidence = await monitor.read(prefer_submitted=True)
+            assert evidence.status == "UNKNOWN"
+            assert evidence.reason == "conflicting_or_overflowed_evidence"
+    finally:
+        await browser.shutdown()
+
+    adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500, confirm_poll_ms=20), tmp_path)
+
+    class _OverflowAfterFailedMonitor:
+        def __init__(self) -> None:
+            self.n = 0
+            self.last = OutcomeEvidence()
+
+        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
+            _ = prefer_submitted
+            self.n += 1
+            if self.n == 1:
+                self.last = OutcomeEvidence(
+                    status="FAILED", selector=".err", text="rejected", reason="fresh_indicator"
+                )
+            else:
+                self.last = OutcomeEvidence(
+                    status="UNKNOWN", reason="conflicting_or_overflowed_evidence"
+                )
+            return self.last
+
+        async def wait(self, seconds: float) -> None:
+            _ = seconds
+
+    page = object()
+    adapter._monitors[page] = _OverflowAfterFailedMonitor()
+    token = _PREFER_SUBMITTED.set(True)
+    try:
+        status, _sel, _text = await adapter._poll_submission_outcome(page)
+    finally:
+        _PREFER_SUBMITTED.reset(token)
+    assert status == "UNKNOWN"
+
+
+@pytest.mark.asyncio
+async def test_fallback_poll_prefer_submitted_waits_for_later_fill(tmp_path):
+    """Fallback polling without monitor waits past early FAILED when prefer_submitted=True."""
+    from lithium_easytrader.adapter import _PREFER_SUBMITTED
+    from lithium_easytrader.config import SelectorsConfig
+
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=500,
+            confirm_poll_ms=20,
+        ),
+        tmp_path,
+    )
+    calls = {"n": 0}
+
+    async def fake_find(page, candidates):
+        _ = page
+        is_err = candidates == adapter.selectors.error_indicators
+        if is_err:
+            calls["n"] += 1
+            return (".err", "rejected")
+        if calls["n"] >= 2:
+            return (".ok", "filled")
+        return None
+
+    adapter._find_fresh_visible_indicator = fake_find  # type: ignore[method-assign]
+    token = _PREFER_SUBMITTED.set(True)
+    try:
+        status, sel, text = await adapter._poll_submission_outcome(object())
+    finally:
+        _PREFER_SUBMITTED.reset(token)
+    assert (status, sel, text) == ("SUBMITTED", ".ok", "filled")
+
+    async def err_only(page, candidates):
+        _ = page
+        if candidates == adapter.selectors.error_indicators:
+            return (".err", "rejected")
+        return None
+
+    adapter_fail = EasyTraderAdapter(
+        SelectorsConfig(
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=500,
+            confirm_poll_ms=20,
+        ),
+        tmp_path,
+    )
+    adapter_fail._find_fresh_visible_indicator = err_only  # type: ignore[method-assign]
+    token = _PREFER_SUBMITTED.set(True)
+    try:
+        status, sel, text = await adapter_fail._poll_submission_outcome(object())
+    finally:
+        _PREFER_SUBMITTED.reset(token)
+    assert (status, sel, text) == ("FAILED", ".err", "rejected")
+
+
+@pytest.mark.asyncio
+async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
+    """Sync throw or evaluate error yields UNKNOWN; disabled second click skips cleanly."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=500,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        # Part A: Synchronous throw inside btn.click() resolves PAIR_CLICK_JS and returns UNKNOWN.
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                "() => { document.querySelector('#send').click = "
+                "() => { throw new Error('boom'); }; }"
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=30)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-js-throw"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "UNKNOWN"
+            assert outcome.attempt_timings[0].reason == "click_call_exception"
+            assert outcome.attempt_timings[0].click_calls[0].result == "RAISED"
+
+        # Part C: Button disables itself on Click 1 -> attempts=1, attempt 2 SKIPPED.
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    const btn = document.querySelector('#send');
+                    btn.addEventListener('click', () => {
+                        btn.disabled = true;
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="ok">filled</div>'
+                        );
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=30)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-disable-second"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 1
+            assert outcome.attempt_timings[0].outcome == "SUBMITTED"
+            assert outcome.attempt_timings[1].outcome == "SKIPPED"
+            assert outcome.attempt_timings[1].reason == "submit_button_disabled"
+            assert outcome.attempt_timings[1].click_calls == []
+    finally:
+        await browser.shutdown()
+
+    # Part B: submit_loc.evaluate() raising after dispatch starts returns UNKNOWN (never FAILED).
+    async def failing_eval(script, delays):
+        _ = (script, delays)
+        raise RuntimeError("Target closed")
+
+    failing_loc = SimpleNamespace(evaluate=failing_eval)
+    unit_adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500), tmp_path)
+
+    async def fake_resolve(*args, **kwargs):
+        _ = (args, kwargs)
+        return failing_loc
+
+    async def fake_shot(*args):
+        _ = args
+        return None
+
+    unit_adapter._resolve_submit_locator = fake_resolve  # type: ignore[method-assign]
+    unit_adapter._capture_screenshot = fake_shot  # type: ignore[method-assign]
+    t1 = now_tehran() + timedelta(milliseconds=10)
+    t2 = t1 + timedelta(milliseconds=30)
+    prepared = PrewarmResult(None, "#send", failing_loc, outcome_ready=True)
+
+    async def allow() -> bool:
+        return True
+
+    unit_outcome = await unit_adapter.execute_prepared_order(
+        SimpleNamespace(),
+        SimpleNamespace(user_id=1, order_key="pair-eval-raise"),
+        effective_dry_run=False,
+        prepared=prepared,
+        first_dispatch_guard=allow,
+        retry_max_attempts=2,
+        initial_click_at=(t1, t2),
+    )
+    assert unit_outcome.status == "UNKNOWN"
+    assert unit_outcome.attempts == 1
+    assert unit_outcome.attempt_timings[0].click_calls[0].result == "RAISED"
+    assert unit_outcome.attempt_timings[0].reason == "click_call_exception"
+
+
+@pytest.mark.asyncio
+async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
+    """Single in-page click fails fast without prefer_submitted; pair is capped at 1 attempt."""
+    import time
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=800,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="err">rejected</div>'
+                        );
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            started = time.perf_counter()
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="in-page-single-fail"),
+                effective_dry_run=False,
+                retry_max_attempts=1,
+                retry_window_ms=0,
+                initial_click_at=(t1,),
+            )
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
+            assert outcome.status == "FAILED"
+            assert outcome.attempts == 1
+            assert len(outcome.attempt_timings) == 1
+            assert len(outcome.attempt_timings[0].click_calls) == 1
+            assert elapsed_ms < 500.0
+
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate(
+                """() => {
+                    window.__clicks = [];
+                    document.querySelector('#send').addEventListener('click', () => {
+                        window.__clicks.push(performance.now());
+                        document.body.insertAdjacentHTML(
+                            'beforeend', '<div class="ok">filled</div>'
+                        );
+                    });
+                }"""
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=40)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="pair-capped-at-1"),
+                effective_dry_run=False,
+                retry_max_attempts=1,
+                initial_click_at=(t1, t2),
+            )
+            clicks = await page.evaluate("() => window.__clicks")
+            assert len(clicks) == 1
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 1
+            assert len(outcome.attempt_timings) == 1
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_path):
+    """Capture button disabled transitions, pair toast signals, and sanitized HTTP metadata."""
+    import http.server
+    import json
+    import threading
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html = b"""<!doctype html><html><body>
+    <button id="send">send</button>
+    <script>
+      let hits = 0;
+      const btn = document.querySelector('#send');
+      btn.addEventListener('click', () => {
+        hits += 1;
+        if (hits === 1) {
+          fetch('/ping?ignore=1').catch(() => {});
+          fetch('/submit?secret=first', {
+            method: 'POST',
+            body: JSON.stringify({token: 'hidden1'}),
+          }).then(() => {
+            document.body.insertAdjacentHTML('beforeend', '<div class="err">early reject</div>');
+          });
+        } else {
+          btn.disabled = true;
+          fetch('/submit?secret=second', {
+            method: 'POST',
+            body: JSON.stringify({token: 'hidden2'}),
+          }).then(() => {
+            document.body.insertAdjacentHTML('beforeend', '<div class="ok">filled ok</div>');
+          });
+        }
+      });
+    </script></body></html>"""
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"ok":true}' if self.path.startswith("/ping") else html
+            ctype = "application/json" if self.path.startswith("/ping") else "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            body = b'{"accepted":true}'
+            self.send_response_only(201)
+            self.send_header("Date", "Tue, 15 Dec 2026 05:15:00 GMT")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=1000,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.goto(
+                f"http://127.0.0.1:{port}/?token=topsecret",
+                wait_until="domcontentloaded",
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=35)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="telemetry-e2e"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            first, second = outcome.attempt_timings
+            assert first.click_calls[0].dispatch_method == "in_page_js"
+            assert first.click_calls[0].button_disabled_before is False
+            assert first.click_calls[0].button_disabled_after is False
+            assert second.click_calls[0].dispatch_method == "in_page_js"
+            assert second.click_calls[0].button_disabled_before is False
+            assert second.click_calls[0].button_disabled_after is True
+            assert first.click_trusted is False
+            assert second.click_trusted is False
+            assert first.matched_text == "filled ok"
+            assert second.matched_text == "filled ok"
+            assert first.observed_signals == []
+            assert [s["status"] for s in second.observed_signals] == ["FAILED", "SUBMITTED"]
+            assert [s["text"] for s in second.observed_signals] == ["early reject", "filled ok"]
+            assert all(
+                s["after_click_ms"] is not None and s["after_click_ms"] >= 0
+                for s in second.observed_signals
+            )
+            assert len(outcome.http_responses) == 2
+            for item in outcome.http_responses:
+                assert item["method"] == "POST"
+                assert item["host"] == f"127.0.0.1:{port}"
+                assert item["path"] == "/submit"
+                assert item["status"] == 201
+                assert item["date_header"] == "Tue, 15 Dec 2026 05:15:00 GMT"
+                assert item["received_at"] is not None
+                assert item["response_rtt_ms"] is not None and item["response_rtt_ms"] >= 0
+            serialized = json.dumps(list(outcome.http_responses))
+            assert "secret" not in serialized
+            assert "hidden" not in serialized
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+

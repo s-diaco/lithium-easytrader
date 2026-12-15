@@ -210,3 +210,19 @@ orders:
     yaml_ids = [item.order_id for item in loaded.orders]
     assert len(set(yaml_ids)) == 3
     assert all(ORDER_ID_RE.match(oid) for oid in yaml_ids)
+
+
+def test_settings_open_click_mode_defaults_and_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPEN_CLICK_MODE", raising=False)
+    assert Settings().open_click_mode == "single"
+    assert Settings(open_click_mode="  IN_PAGE ").open_click_mode == "in_page"
+    assert Settings(open_click_mode="Pair").open_click_mode == "pair"
+    assert Settings(open_click_mode="   ").open_click_mode == "single"
+    assert Settings.model_validate({"open_click_mode": None}).open_click_mode == "single"
+    with pytest.raises(ValidationError):
+        Settings(open_click_mode="triple")
+    with pytest.raises(ValidationError):
+        Settings(open_click_mode=123)
+

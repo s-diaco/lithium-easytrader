@@ -18,6 +18,7 @@ from .timeutil import now_tehran, parse_execute_at
 logger = logging.getLogger(__name__)
 
 OrderSide = Literal["buy", "sell"]
+OpenClickMode = Literal["single", "in_page", "pair"]
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_INSECURE_SECRET = "change-me-generate-a-long-random-secret"
 
@@ -220,6 +221,7 @@ class Settings(BaseSettings):
     broker_clock_sync_enabled: bool = True
     compensate_broker_clock_offset: bool = False
     max_broker_clock_compensation_ms: int = Field(default=3_000, ge=0, le=10_000)
+    open_click_mode: OpenClickMode = "single"
 
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""
@@ -239,6 +241,16 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
 
     _ephemeral_secret: str | None = None
+
+    @field_validator("open_click_mode", mode="before")
+    @classmethod
+    def normalize_open_click_mode(cls, value: object) -> object:
+        if value is None:
+            return "single"
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "single"
+        return value
 
     @property
     def db_path(self) -> Path:

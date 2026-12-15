@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import email.utils
+import math
 import re
 import subprocess
 import sys
@@ -42,6 +43,59 @@ class BrokerClockStatus:
     source: Literal["http-date", "http-date-edge", "unavailable"]
     checked_at: str
     warning: str | None = None
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2
+
+
+def filter_edge_samples(samples: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Return non-outlier (offset_ms, rtt_ms) edge samples, or [] if fewer than 2 stay."""
+    valid = [
+        (float(offset), float(rtt))
+        for offset, rtt in samples
+        if math.isfinite(offset) and math.isfinite(rtt) and rtt > 0
+    ]
+    if len(valid) < 2:
+        return []
+    kept: list[tuple[float, float]] = []
+    for index, sample in enumerate(valid):
+        others = [item[1] for other, item in enumerate(valid) if other != index]
+        if sample[1] > 2 * _median(others):
+            continue
+        kept.append(sample)
+    if len(kept) >= 3:
+        kept_rtts = [item[1] for item in kept]
+        threshold = max(50.0, _median(kept_rtts))
+        offset_kept: list[tuple[float, float]] = []
+        for index, sample in enumerate(kept):
+            other_offsets = [item[0] for other, item in enumerate(kept) if other != index]
+            if abs(sample[0] - _median(other_offsets)) > threshold:
+                continue
+            offset_kept.append(sample)
+        kept = offset_kept
+    if len(kept) < 2:
+        return []
+    return kept
+
+
+def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """Mean (offset_ms, rtt_ms) after dropping stalled round-trips and offset outliers.
+
+    A sample whose RTT is more than twice the median of the others is a stall.
+    Fewer than two kept samples cannot set the opening gap.
+    """
+    kept = filter_edge_samples(samples)
+    if not kept:
+        return None
+    return (
+        sum(item[0] for item in kept) / len(kept),
+        sum(item[1] for item in kept) / len(kept),
+    )
 
 
 _PERSIAN_CHAR_MAP = str.maketrans("يك", "یک")
