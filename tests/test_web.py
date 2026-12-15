@@ -1492,3 +1492,105 @@ async def test_orders_table_preserves_scroll_and_fits_both_themes_and_languages(
     finally:
         server.should_exit = True
         await server_task
+
+
+def test_activity_export_csv_includes_broker_probes_edge_averages_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    import csv
+    import http.server
+    import io
+    import json
+    import threading
+
+    class _ClockHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            self.send_response(200)
+            self.send_header("Date", "Tue, 15 Dec 2026 05:15:00 GMT")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            self.do_HEAD()
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ClockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = Settings(
+            data_dir=tmp_path / "data",
+            artifacts_dir=tmp_path / "artifacts",
+            selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
+            broker_base_url=f"http://127.0.0.1:{port}/",
+            dashboard_username="admin",
+            dashboard_password_hash=hash_password("TestPass1234!"),
+            session_secret_key="test-session-secret-key-at-least-32-chars",
+            session_cookie_secure=False,
+        )
+        app = create_app(settings, start_scheduler=False)
+        client = TestClient(app)
+        with client:
+            csrf = _login_client(client, "admin", "TestPass1234!")
+            probe = client.post(
+                "/diagnostics/broker-clock",
+                data={"csrf_token": csrf},
+                headers={"HX-Request": "true"},
+            )
+            assert probe.status_code == 200
+            ledger = app.state.services.ledger
+            admin = ledger.get_user_by_username("admin")
+            assert admin is not None
+            ledger.add_audit_log(
+                "open_edge_average_ready",
+                user_id=None,
+                level="INFO",
+                details={"probes_kept": 4, "probes_dropped": 1, "offset_ms": 12.5},
+            )
+            ledger.add_audit_log(
+                "order_execution_summary",
+                user_id=admin.id,
+                order_key="ord-csv-1",
+                details={
+                    "symbol": "فولاد",
+                    "http_responses": [{"method": "POST", "path": "/submit", "status": 200}],
+                },
+            )
+            ledger.add_audit_log(
+                "order_attempt_timing",
+                user_id=admin.id,
+                order_key="ord-csv-1",
+                details={
+                    "attempt": 1,
+                    "click_calls": [{"button_disabled_after": True}],
+                    "observed_signals": [{"status": "SUBMITTED", "after_click_ms": 4.2}],
+                },
+            )
+            exported = client.get("/activity/export")
+            assert exported.status_code == 200
+            rows = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
+            by_event = {row["event"]: row for row in rows}
+            assert "broker_clock_probed" in by_event
+            assert "open_edge_average_ready" in by_event
+            assert "order_execution_summary" in by_event
+            assert "order_attempt_timing" in by_event
+
+            probed = json.loads(by_event["broker_clock_probed"]["details_json"])
+            assert "source" in probed and "checked_at" in probed
+            edge = json.loads(by_event["open_edge_average_ready"]["details_json"])
+            assert edge["probes_kept"] == 4
+            assert edge["probes_dropped"] == 1
+            summary = json.loads(by_event["order_execution_summary"]["details_json"])
+            assert summary["symbol"] == "فولاد"
+            assert summary["http_responses"] == [
+                {"method": "POST", "path": "/submit", "status": 200}
+            ]
+            timing = json.loads(by_event["order_attempt_timing"]["details_json"])
+            assert timing["click_calls"][0]["button_disabled_after"] is True
+            assert timing["observed_signals"][0]["after_click_ms"] == 4.2
+    finally:
+        server.shutdown()
+        server.server_close()
+

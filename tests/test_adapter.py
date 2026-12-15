@@ -1278,3 +1278,141 @@ async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
     finally:
         await browser.shutdown()
 
+
+@pytest.mark.asyncio
+async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_path):
+    """Capture button disabled transitions, pair toast signals, and sanitized HTTP metadata."""
+    import http.server
+    import json
+    import threading
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html = b"""<!doctype html><html><body>
+    <button id="send">send</button>
+    <script>
+      let hits = 0;
+      const btn = document.querySelector('#send');
+      btn.addEventListener('click', () => {
+        hits += 1;
+        if (hits === 1) {
+          fetch('/ping?ignore=1').catch(() => {});
+          fetch('/submit?secret=first', {
+            method: 'POST',
+            body: JSON.stringify({token: 'hidden1'}),
+          }).then(() => {
+            document.body.insertAdjacentHTML('beforeend', '<div class="err">early reject</div>');
+          });
+        } else {
+          btn.disabled = true;
+          fetch('/submit?secret=second', {
+            method: 'POST',
+            body: JSON.stringify({token: 'hidden2'}),
+          }).then(() => {
+            document.body.insertAdjacentHTML('beforeend', '<div class="ok">filled ok</div>');
+          });
+        }
+      });
+    </script></body></html>"""
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"ok":true}' if self.path.startswith("/ping") else html
+            ctype = "application/json" if self.path.startswith("/ping") else "text/html"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            body = b'{"accepted":true}'
+            self.send_response_only(201)
+            self.send_header("Date", "Tue, 15 Dec 2026 05:15:00 GMT")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=1000,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.goto(
+                f"http://127.0.0.1:{port}/?token=topsecret",
+                wait_until="domcontentloaded",
+            )
+            t1 = now_tehran() + timedelta(milliseconds=10)
+            t2 = t1 + timedelta(milliseconds=35)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="telemetry-e2e"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                initial_click_at=(t1, t2),
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            first, second = outcome.attempt_timings
+            assert first.click_calls[0].dispatch_method == "in_page_js"
+            assert first.click_calls[0].button_disabled_before is False
+            assert first.click_calls[0].button_disabled_after is False
+            assert second.click_calls[0].dispatch_method == "in_page_js"
+            assert second.click_calls[0].button_disabled_before is False
+            assert second.click_calls[0].button_disabled_after is True
+            assert first.click_trusted is False
+            assert second.click_trusted is False
+            assert first.matched_text == "filled ok"
+            assert second.matched_text == "filled ok"
+            assert first.observed_signals == []
+            assert [s["status"] for s in second.observed_signals] == ["FAILED", "SUBMITTED"]
+            assert [s["text"] for s in second.observed_signals] == ["early reject", "filled ok"]
+            assert all(
+                s["after_click_ms"] is not None and s["after_click_ms"] >= 0
+                for s in second.observed_signals
+            )
+            assert len(outcome.http_responses) == 2
+            for item in outcome.http_responses:
+                assert item["method"] == "POST"
+                assert item["host"] == f"127.0.0.1:{port}"
+                assert item["path"] == "/submit"
+                assert item["status"] == 201
+                assert item["date_header"] == "Tue, 15 Dec 2026 05:15:00 GMT"
+                assert item["received_at"] is not None
+                assert item["response_rtt_ms"] is not None and item["response_rtt_ms"] >= 0
+            serialized = json.dumps(list(outcome.http_responses))
+            assert "secret" not in serialized
+            assert "hidden" not in serialized
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+

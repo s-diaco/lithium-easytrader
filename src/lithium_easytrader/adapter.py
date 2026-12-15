@@ -78,8 +78,11 @@ PAIR_CLICK_JS = """(btn, delays) => new Promise((resolve) => {
                     try { btn.removeEventListener('click', onHit, {capture: true}); } catch (_) {}
                 }
             }
+            const disabled_after = Boolean(btn && btn.disabled);
             const completed = performance.now();
-            events[index] = {started, completed, dispatched, disabled, connected, error};
+            events[index] = {
+                started, completed, dispatched, disabled, disabled_after, connected, error
+            };
             if (--left === 0) {
                 if (isPair) {
                     window.__leOutcome?.disarmPair?.();
@@ -183,6 +186,9 @@ class ClickTiming:
     completed_at: str | None = None
     duration_ms: float | None = None
     result: str = "IN_PROGRESS"
+    dispatch_method: str = "playwright"
+    button_disabled_before: bool | None = None
+    button_disabled_after: bool | None = None
 
 
 @dataclass(slots=True)
@@ -207,6 +213,9 @@ class AttemptTiming:
     browser_click_ms: float | None = None
     browser_generation: int = 0
     retry_window_remaining_ms: float | None = None
+    matched_text: str = ""
+    click_trusted: bool | None = None
+    observed_signals: list[dict[str, object]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -236,6 +245,7 @@ class SubmitOutcome:
     screenshot_name: str | None
     attempts: int = 1
     attempt_timings: tuple[AttemptTiming, ...] = ()
+    http_responses: tuple[dict[str, object], ...] = ()
 
 
 @asynccontextmanager
@@ -913,12 +923,86 @@ class EasyTraderAdapter:
         page, capped by ``retry_max_attempts``.
         """
         trace = _ExecutionTrace()
+        http_events: list[dict[str, object]] = []
+        req_map: dict[int, tuple[dict[str, object], float]] = {}
+        listeners_attached = False
+        mutating_methods = ("POST", "PUT", "PATCH")
+
+        def _on_request(req: object) -> None:
+            with suppress(Exception):
+                method = str(getattr(req, "method", "") or "").upper()
+                if method not in mutating_methods or len(http_events) >= 16:
+                    return
+                parsed = urlparse(str(getattr(req, "url", "") or ""))
+                now_mono = time.perf_counter()
+                entry: dict[str, object] = {
+                    "method": method,
+                    "host": parsed.netloc,
+                    "path": parsed.path,
+                    "sent_at": now_tehran().isoformat(),
+                    "sent_offset_ms": round((now_mono - trace.started_mono) * 1000.0, 2),
+                    "status": None,
+                    "date_header": None,
+                    "received_at": None,
+                    "response_rtt_ms": None,
+                }
+                http_events.append(entry)
+                req_map[id(req)] = (entry, now_mono)
+
+        def _on_response(resp: object) -> None:
+            with suppress(Exception):
+                req = getattr(resp, "request", None)
+                method = str(getattr(req, "method", "") or "").upper()
+                if method not in mutating_methods:
+                    return
+                now_mono = time.perf_counter()
+                matched = req_map.get(id(req)) if req is not None else None
+                if matched is not None:
+                    entry, sent_mono = matched
+                    rtt_ms: float | None = round((now_mono - sent_mono) * 1000.0, 2)
+                elif len(http_events) < 16:
+                    parsed = urlparse(str(getattr(resp, "url", "") or ""))
+                    entry = {
+                        "method": method,
+                        "host": parsed.netloc,
+                        "path": parsed.path,
+                        "sent_at": None,
+                        "sent_offset_ms": None,
+                        "status": None,
+                        "date_header": None,
+                        "received_at": None,
+                        "response_rtt_ms": None,
+                    }
+                    http_events.append(entry)
+                    rtt_ms = None
+                else:
+                    return
+                raw_status = getattr(resp, "status", None)
+                headers = getattr(resp, "headers", None)
+                date_val = None
+                if isinstance(headers, dict):
+                    date_val = headers.get("date")
+                    if date_val is None:
+                        date_val = next(
+                            (v for k, v in headers.items() if str(k).lower() == "date"),
+                            None,
+                        )
+                entry["status"] = int(raw_status) if raw_status is not None else None
+                entry["date_header"] = str(date_val) if date_val is not None else None
+                entry["received_at"] = now_tehran().isoformat()
+                entry["response_rtt_ms"] = rtt_ms
+
         try:
             scheduled_ready = (
                 first_dispatch_guard is not None and prepared is not None and prepared.outcome_ready
             )
             if not effective_dry_run and not scheduled_ready:
                 await self._prepare_outcome_monitor(page)
+            if not effective_dry_run and hasattr(page, "on") and hasattr(page, "remove_listener"):
+                with suppress(Exception):
+                    page.on("request", _on_request)
+                    page.on("response", _on_response)
+                    listeners_attached = True
             outcome = await self._execute_prepared_order(
                 page,
                 order,
@@ -937,13 +1021,22 @@ class EasyTraderAdapter:
             for attempt_timing in trace.attempts:
                 if attempt_timing.outcome == "IN_PROGRESS":
                     attempt_timing.outcome = outcome.status
-            return replace(outcome, attempt_timings=tuple(trace.attempts))
+            return replace(
+                outcome,
+                attempt_timings=tuple(trace.attempts),
+                http_responses=tuple(http_events),
+            )
         except BaseException:
             for attempt_timing in trace.attempts:
                 if attempt_timing.outcome == "IN_PROGRESS":
                     attempt_timing.outcome = "INTERRUPTED"
             raise
         finally:
+            if listeners_attached:
+                with suppress(Exception):
+                    page.remove_listener("request", _on_request)
+                with suppress(Exception):
+                    page.remove_listener("response", _on_response)
             monitor = self._monitors.pop(page, None)
             if monitor is not None:
                 with suppress(Exception):
@@ -1088,6 +1181,7 @@ class EasyTraderAdapter:
             monitor = self._monitors.get(page)
             timing.reason = "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
             timing.matched_selector = match_sel
+            timing.matched_text = (match_text or "")[:200]
             timing.evidence_source = "native_locator"
             if monitor is not None:
                 evidence = monitor.last
@@ -1096,16 +1190,22 @@ class EasyTraderAdapter:
                 timing.browser_observed_ms = evidence.observed_ms
                 timing.browser_click_ms = evidence.click_ms
                 timing.browser_generation = evidence.generation
+                timing.click_trusted = evidence.click_trusted
+                timing.observed_signals = [dict(item) for item in evidence.signals]
+                if evidence.text and not timing.matched_text:
+                    timing.matched_text = evidence.text[:200]
             for sib in siblings:
                 sib.outcome = timing.outcome
                 sib.outcome_detected_at = timing.outcome_detected_at
                 if not sib.reason:
                     sib.reason = timing.reason
                 sib.matched_selector = timing.matched_selector
+                sib.matched_text = timing.matched_text
                 sib.evidence_source = timing.evidence_source
                 sib.browser_observed_ms = timing.browser_observed_ms
                 sib.browser_click_ms = timing.browser_click_ms
                 sib.browser_generation = timing.browser_generation
+                sib.click_trusted = timing.click_trusted
 
             if outcome_status == "SUBMITTED":
                 decided_status = "SUBMITTED"
@@ -1269,6 +1369,13 @@ class EasyTraderAdapter:
                                 completed_at=completed.isoformat(),
                                 duration_ms=round(max(0.0, ev_completed - ev_started), 3),
                                 result="RAISED" if ev.get("error") else "RETURNED",
+                                dispatch_method="in_page_js",
+                                button_disabled_before=(
+                                    bool(ev["disabled"]) if "disabled" in ev else None
+                                ),
+                                button_disabled_after=(
+                                    bool(ev["disabled_after"]) if "disabled_after" in ev else None
+                                ),
                             )
 
                         timing.click_calls.clear()

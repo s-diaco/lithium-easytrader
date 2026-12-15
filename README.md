@@ -259,11 +259,16 @@ A message with no observable DOM change can still be missed. Selectors must stil
 be verified against the actual broker UI; this is not broker response/history
 reconciliation. `SUBMITTED` means observed submission acceptance, **not a fill**.
 
-Inspect structured `order_attempt_timing` and `order_execution_summary` audit
-events through the existing audit log. They distinguish scheduler claim drift
-from first click-call drift and include phase durations, click-call gaps,
-retry-window remaining, matched selector, evidence source, and reason code.
-Examples include `fresh_indicator`, `no_fresh_signal`, `weak_error_indicator`,
+Inspect structured `open_edge_average_ready`, `broker_clock_probed`,
+`order_attempt_timing`, and `order_execution_summary` audit events through
+the dashboard **Activity** panel or admin CSV export (`/activity/export`).
+They distinguish scheduler claim drift from first click-call drift and include
+phase durations, click-call gaps, dispatch method, button-disable transitions,
+matched selector and truncated matched text, up to 8 observed DOM signals with
+post-click elapsed times, retry-window remaining, non-sensitive mutating HTTP
+request/response metadata (host, path without query strings, status, `Date`
+header, and response RTT), and reason codes. Examples include
+`fresh_indicator`, `no_fresh_signal`, `weak_error_indicator`,
 `conflicting_or_overflowed_evidence`, `observer_unavailable`,
 `click_call_exception`, `retry_aborted`, and `retry_window_expired`.
 
@@ -273,8 +278,8 @@ separate clock domain. **None is a broker receipt or network-send timestamp.**
 Diagnostic audit records are persisted after order finalization, so their
 `observed_at`/captured timestamps—not the later audit creation time—describe the
 event. Buffered diagnostics may be lost on a process crash; durable ledger claims
-and UNKNOWN recovery remain the execution safeguards. Arbitrary broker message
-text and raw broker requests/responses are not included in timing logs.
+and UNKNOWN recovery remain the execution safeguards. Request/response bodies,
+cookies, auth headers, and query strings are not logged.
 
 ### Browser resources
 

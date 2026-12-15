@@ -168,6 +168,8 @@ class OutcomeEvidence:
     observed_ms: float | None = None
     click_ms: float | None = None
     generation: int = 0
+    click_trusted: bool | None = None
+    signals: tuple[dict[str, object], ...] = ()
 
 
 class OutcomeMonitor:
@@ -225,9 +227,37 @@ class OutcomeMonitor:
         self._last_dropped = bool(data.get("dropped", False))
         entries = data["journal"]
         clicks = data["clicks"]
+        click_trusted = bool(clicks[-1]["trusted"]) if clicks and "trusted" in clicks[-1] else None
+        click_by_gen = {
+            c.get("generation"): c.get("observed_ms")
+            for c in clicks
+            if c.get("observed_ms") is not None
+        }
+        fallback_click_ms = clicks[-1].get("observed_ms") if clicks else None
+        signals_list: list[dict[str, object]] = []
+        for entry in entries[-8:]:
+            obs_ms = entry.get("observed_ms")
+            ref_ms = click_by_gen.get(entry.get("generation"), fallback_click_ms)
+            after_click_ms = (
+                round(float(obs_ms) - float(ref_ms), 2)
+                if obs_ms is not None and ref_ms is not None
+                else None
+            )
+            signals_list.append(
+                {
+                    "status": str(entry.get("status", "")),
+                    "selector": str(entry.get("selector", "")),
+                    "text": str(entry.get("text", ""))[:200],
+                    "generation": int(entry.get("generation", 0)),
+                    "observed_ms": obs_ms,
+                    "after_click_ms": after_click_ms,
+                }
+            )
         common = {
             "generation": data["generation"],
             "click_ms": clicks[-1]["observed_ms"] if clicks else None,
+            "click_trusted": click_trusted,
+            "signals": tuple(signals_list),
         }
         if data["dropped"]:
             self.last = OutcomeEvidence(reason="conflicting_or_overflowed_evidence", **common)

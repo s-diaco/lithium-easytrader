@@ -2120,3 +2120,126 @@ async def test_open_click_pair_reconciles_retry_max_attempts_at_claim(tmp_path, 
     assert summary["open_click_at"] == [center_at.isoformat()]
     assert "open_click_pair_requires_two_attempts" in summary["clock_compensation"]["warning"]
 
+
+async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, monkeypatch):
+    """Pre-open edge averages and summary logs include full self-contained diagnostics."""
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.open_click_mode = "pair"
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 500
+
+    readings = [(100.0, 40.0), (102.0, 42.0), (98.0, 38.0), (100.0, 40.0), (100.0, 900.0)]
+    idx = {"n": 0}
+
+    async def fake_measure(_url, *, sample_second_edge=False):
+        _ = sample_second_edge
+        offset_ms, rtt_ms = readings[idx["n"]]
+        idx["n"] += 1
+        return BrokerClockStatus(
+            offset_ms, rtt_ms, "http-date-edge", now_tehran().isoformat(), None
+        )
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", fake_measure)
+    now = now_tehran()
+    future = now + timedelta(seconds=90)
+    await scheduler._maybe_sample_open_edge(future, now)
+
+    edge_log = next(
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "open_edge_average_ready"
+    )
+    edge_details = json.loads(edge_log.details_json)
+    assert edge_details["probes_attempted"] == 5
+    assert edge_details["probes_valid"] == 5
+    assert edge_details["probes_kept"] == 4
+    assert edge_details["probes_dropped"] == 1
+    assert len(edge_details["samples"]) == 5
+    assert edge_details["offset_ms"] == 100.0
+    assert edge_details["rtt_ms"] == 40.0
+    assert edge_details["one_way_ms"] == 20.0
+
+    # Schedule an immediately runnable order sharing pre-warmed timing metadata.
+    open_at = order.execute_at_dt
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=50.0,
+        rtt_ms=40.0,
+    )
+    scheduler.ledger.import_orders(
+        order.user_id,
+        [
+            OrderInput(
+                order_id="summary-enriched",
+                symbol="فولاد",
+                side="buy",
+                quantity=25,
+                price=4500,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    enriched_order = scheduler.ledger.get_order(order.user_id, "summary-enriched")
+    assert enriched_order is not None
+
+    class EnrichedAdapter(FakeAdapter):
+        async def execute_prepared_order(self, *args, **kwargs):
+            _ = (args, kwargs)
+            t1_iso = open_at.isoformat()
+            t2_iso = (open_at + timedelta(milliseconds=40)).isoformat()
+            return SubmitOutcome(
+                status="SUBMITTED",
+                detail="Order submitted",
+                screenshot_name="shot.png",
+                attempts=2,
+                attempt_timings=(
+                    AttemptTiming(
+                        1,
+                        t1_iso,
+                        350,
+                        0,
+                        500,
+                        outcome="SUBMITTED",
+                        click_calls=[
+                            ClickTiming(
+                                t1_iso, 0.0, None, t1_iso, 1.0, "RETURNED", "in_page_js", False
+                            )
+                        ],
+                    ),
+                    AttemptTiming(
+                        2,
+                        t2_iso,
+                        350,
+                        0,
+                        500,
+                        outcome="SUBMITTED",
+                        click_calls=[
+                            ClickTiming(
+                                t2_iso, 40.0, 40.0, t2_iso, 1.0, "RETURNED", "in_page_js", False
+                            )
+                        ],
+                    ),
+                ),
+                http_responses=({"method": "POST", "path": "/api/orders", "status": 200},),
+            )
+
+    scheduler.adapter = EnrichedAdapter()
+    await scheduler._execute_order_lifecycle(enriched_order)
+    summary = _summary(scheduler, order.user_id, "summary-enriched")
+    assert summary["symbol"] == "فولاد"
+    assert summary["side"] == "buy"
+    assert summary["quantity"] == 25
+    assert summary["price"] == 4500
+    assert summary["dry_run"] is False
+    assert summary["retry_max_attempts"] == 2
+    assert summary["submit_attempts"] == 2
+    assert summary["result_screenshot"] == "shot.png"
+    assert isinstance(summary["trigger_drift_ms"], float)
+    assert isinstance(summary["exec_duration_ms"], float)
+    assert len(summary["click_starts_at"]) == 2
+    assert summary["click_gaps_ms"] == [40.0]
+    assert summary["http_responses"] == [{"method": "POST", "path": "/api/orders", "status": 200}]
+
+

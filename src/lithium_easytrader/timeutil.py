@@ -53,19 +53,15 @@ def _median(values: list[float]) -> float:
     return (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, float] | None:
-    """Mean (offset_ms, rtt_ms) after dropping stalled round-trips and offset outliers.
-
-    A sample whose RTT is more than twice the median of the others is a stall.
-    Fewer than two kept samples cannot set the opening gap.
-    """
+def filter_edge_samples(samples: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Return non-outlier (offset_ms, rtt_ms) edge samples, or [] if fewer than 2 stay."""
     valid = [
         (float(offset), float(rtt))
         for offset, rtt in samples
         if math.isfinite(offset) and math.isfinite(rtt) and rtt > 0
     ]
     if len(valid) < 2:
-        return None
+        return []
     kept: list[tuple[float, float]] = []
     for index, sample in enumerate(valid):
         others = [item[1] for other, item in enumerate(valid) if other != index]
@@ -83,6 +79,18 @@ def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, flo
             offset_kept.append(sample)
         kept = offset_kept
     if len(kept) < 2:
+        return []
+    return kept
+
+
+def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """Mean (offset_ms, rtt_ms) after dropping stalled round-trips and offset outliers.
+
+    A sample whose RTT is more than twice the median of the others is a stall.
+    Fewer than two kept samples cannot set the opening gap.
+    """
+    kept = filter_edge_samples(samples)
+    if not kept:
         return None
     return (
         sum(item[0] for item in kept) / len(kept),

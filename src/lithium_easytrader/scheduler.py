@@ -23,6 +23,7 @@ from .timeutil import (
     ClockSyncStatus,
     average_edge_samples,
     check_clock_sync,
+    filter_edge_samples,
     format_tehran,
     measure_broker_clock_offset,
     normalize_symbol_key,
@@ -390,8 +391,12 @@ class OrderScheduler:
                         and status.rtt_ms > 0
                     ):
                         readings.append((float(status.offset_ms), float(status.rtt_ms)))
+                kept = filter_edge_samples(readings)
+                raw_samples = [
+                    {"offset_ms": round(o, 2), "rtt_ms": round(r, 2)} for o, r in readings
+                ]
                 averaged = average_edge_samples(readings)
-                if averaged is None:
+                if averaged is None or len(kept) < 2:
                     attempt = self._open_edge_attempts.get(key, 1)
                     logger.warning(
                         "Pre-open edge average unavailable for %s (%d samples, attempt %d)",
@@ -402,14 +407,37 @@ class OrderScheduler:
                     self.ledger.add_audit_log(
                         "open_edge_average_unavailable",
                         level="WARNING",
-                        details={"open_at": key, "samples": len(readings), "attempt": attempt},
+                        details={
+                            "open_at": key,
+                            "samples": raw_samples,
+                            "probes_attempted": OPEN_EDGE_PROBES,
+                            "probes_valid": len(readings),
+                            "attempt": attempt,
+                        },
                     )
                     return
                 offset_ms, rtt_ms = averaged
+                sampled_at = now_tehran()
                 self._open_edges[key] = OpenEdgeAverage(
-                    sampled_at=now_tehran(),
+                    sampled_at=sampled_at,
                     offset_ms=offset_ms,
                     rtt_ms=rtt_ms,
+                )
+                self.ledger.add_audit_log(
+                    "open_edge_average_ready",
+                    level="INFO",
+                    details={
+                        "open_at": key,
+                        "sampled_at": sampled_at.isoformat(),
+                        "offset_ms": round(offset_ms, 2),
+                        "rtt_ms": round(rtt_ms, 2),
+                        "one_way_ms": round(rtt_ms / 2.0, 2),
+                        "probes_attempted": OPEN_EDGE_PROBES,
+                        "probes_valid": len(readings),
+                        "probes_kept": len(kept),
+                        "probes_dropped": len(readings) - len(kept),
+                        "samples": raw_samples,
+                    },
                 )
                 logger.info(
                     "Pre-open edge average offset_ms=%s rtt_ms=%s for %s",
@@ -1125,6 +1153,19 @@ class OrderScheduler:
                         level="INFO",
                         details={
                             "status": outcome.status,
+                            "symbol": latest.symbol,
+                            "side": latest.side,
+                            "quantity": latest.quantity,
+                            "price": latest.price,
+                            "dry_run": effective_dry_run,
+                            "retry_max_attempts": latest.retry_max_attempts,
+                            "retry_window_ms": latest.retry_window_ms,
+                            "retry_interval_ms": effective_interval_ms,
+                            "submit_attempts": outcome.attempts,
+                            "trigger_drift_ms": drift_ms,
+                            "exec_duration_ms": duration_ms,
+                            "result_screenshot": outcome.screenshot_name,
+                            "detail": outcome.detail,
                             "scheduled_at": target_dt.isoformat(),
                             "effective_target_at": effective_target_dt.isoformat(),
                             "claimed_at": claim_completed_at.isoformat(),
@@ -1157,6 +1198,17 @@ class OrderScheduler:
                             ),
                             "browser_timestamp_kind": "performance.now_relative_to_page",
                             "click_started_at": first_call.started_at if first_call else None,
+                            "click_starts_at": [
+                                call.started_at
+                                for t in outcome.attempt_timings
+                                for call in t.click_calls
+                            ],
+                            "click_gaps_ms": [
+                                call.gap_ms
+                                for t in outcome.attempt_timings
+                                for call in t.click_calls
+                                if call.gap_ms is not None
+                            ],
                             "click_start_drift_ms": round(
                                 (
                                     datetime.fromisoformat(first_call.started_at) - target_dt
@@ -1169,6 +1221,7 @@ class OrderScheduler:
                             "click_invocations": sum(
                                 len(t.click_calls) for t in outcome.attempt_timings
                             ),
+                            "http_responses": list(outcome.http_responses),
                             "reason": outcome.attempt_timings[-1].reason
                             if outcome.attempt_timings
                             else "dry_run_or_no_diagnostics",
