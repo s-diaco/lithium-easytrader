@@ -39,6 +39,8 @@ OPEN_EDGE_LEAD_S = 180
 OPEN_EDGE_PROBES = 5
 # Leave the last seconds for prewarm and the precision wait.
 OPEN_EDGE_MIN_REMAINING_S = 20
+# Above this averaged RTT, the opening pair is too wide; fall back to one click.
+OPEN_EDGE_MAX_RTT_MS = 500.0
 # Claim is about 5–21ms and the dispatch gate about 1–10ms. Arm the page
 # timers before the first click so that work does not shrink the gap.
 OPEN_CLICK_ARM_LEAD_MS = 40
@@ -102,11 +104,6 @@ class SymbolOrderPacer:
                 # A raised/cancelled click may still have reached the browser.
                 self._last_submit_mono[key] = time.perf_counter()
 
-    def mark_submitted(self, user_id: int, symbol: str) -> None:
-        """Stamp a click that overlapped another and did not hold the slot."""
-        key = (user_id, normalize_symbol_key(symbol))
-        self._last_submit_mono[key] = time.perf_counter()
-
 
 class OrderScheduler:
     """Runs T-10m session check, T-3m edge average, T-60s prewarm, then the click."""
@@ -140,6 +137,7 @@ class OrderScheduler:
         self._open_edges: dict[str, OpenEdgeAverage] = {}
         self._open_edge_attempts: dict[str, int] = {}
         self._open_edge_tasks: dict[str, asyncio.Task[None]] = {}
+        self._open_edge_sem = asyncio.Semaphore(1)
 
     def _user_nav_lock(self, user_id: int) -> asyncio.Lock:
         return self._user_nav_locks.setdefault(user_id, asyncio.Lock())
@@ -163,7 +161,12 @@ class OrderScheduler:
         now = now_tehran()
         for order in self.ledger.list_pending_enabled_orders():
             target = order.execute_at_dt
-            effective_target, _ = self._resolve_effective_target(target)
+            is_dry = self.settings.force_dry_run or order.dry_run
+            effective_target = (
+                self._resolve_effective_target(target)[0]
+                if is_dry
+                else self._plan_open_clicks(target).center_at
+            )
             prewarm_at = effective_target - timedelta(
                 seconds=self.settings.prewarm_seconds + lead_seconds
             )
@@ -316,6 +319,29 @@ class OrderScheduler:
             return False
         return remaining_s > OPEN_EDGE_MIN_REMAINING_S
 
+    def _prune_open_edges(self, now: datetime) -> None:
+        cutoff = now - timedelta(seconds=max(60.0, self.settings.late_grace_seconds + 30.0))
+        keys = (
+            set(self._open_edges)
+            | set(self._open_edge_attempts)
+            | set(self._open_edge_tasks)
+        )
+        for key in keys:
+            try:
+                open_dt = datetime.fromisoformat(key)
+                if open_dt.tzinfo is None:
+                    open_dt = open_dt.replace(tzinfo=now.tzinfo)
+            except ValueError:
+                open_dt = None
+            if open_dt is not None and open_dt >= cutoff:
+                continue
+            task = self._open_edge_tasks.get(key)
+            if task is not None and not task.done():
+                continue
+            self._open_edge_tasks.pop(key, None)
+            self._open_edges.pop(key, None)
+            self._open_edge_attempts.pop(key, None)
+
     async def _maybe_sample_open_edge(self, open_at: datetime, now: datetime) -> None:
         """Await one batch. The scheduler loop does not call this."""
         key = open_at.isoformat()
@@ -347,47 +373,52 @@ class OrderScheduler:
         key = open_at.isoformat()
         readings: list[tuple[float, float]] = []
         try:
-            for _ in range(OPEN_EDGE_PROBES):
-                if self._stop_event.is_set():
-                    break
-                status = await measure_broker_clock_offset(
-                    self.settings.broker_base_url,
-                    sample_second_edge=True,
+            async with self._open_edge_sem:
+                if self._stop_event.is_set() or key in self._open_edges:
+                    return
+                if not self._open_edge_due(open_at, now_tehran()):
+                    return
+                for _ in range(OPEN_EDGE_PROBES):
+                    if self._stop_event.is_set():
+                        break
+                    status = await measure_broker_clock_offset(
+                        self.settings.broker_base_url,
+                        sample_second_edge=True,
+                    )
+                    if (
+                        status.source == "http-date-edge"
+                        and status.offset_ms is not None
+                        and status.rtt_ms is not None
+                        and status.rtt_ms > 0
+                    ):
+                        readings.append((float(status.offset_ms), float(status.rtt_ms)))
+                averaged = average_edge_samples(readings)
+                if averaged is None:
+                    attempt = self._open_edge_attempts.get(key, 1)
+                    logger.warning(
+                        "Pre-open edge average unavailable for %s (%d samples, attempt %d)",
+                        key,
+                        len(readings),
+                        attempt,
+                    )
+                    self.ledger.add_audit_log(
+                        "open_edge_average_unavailable",
+                        level="WARNING",
+                        details={"open_at": key, "samples": len(readings), "attempt": attempt},
+                    )
+                    return
+                offset_ms, rtt_ms = averaged
+                self._open_edges[key] = OpenEdgeAverage(
+                    sampled_at=now_tehran(),
+                    offset_ms=offset_ms,
+                    rtt_ms=rtt_ms,
                 )
-                if (
-                    status.source == "http-date-edge"
-                    and status.offset_ms is not None
-                    and status.rtt_ms is not None
-                    and status.rtt_ms > 0
-                ):
-                    readings.append((float(status.offset_ms), float(status.rtt_ms)))
-            averaged = average_edge_samples(readings)
-            if averaged is None:
-                attempt = self._open_edge_attempts.get(key, 1)
-                logger.warning(
-                    "Pre-open edge average unavailable for %s (%d samples, attempt %d)",
+                logger.info(
+                    "Pre-open edge average offset_ms=%s rtt_ms=%s for %s",
+                    round(offset_ms, 2),
+                    round(rtt_ms, 2),
                     key,
-                    len(readings),
-                    attempt,
                 )
-                self.ledger.add_audit_log(
-                    "open_edge_average_unavailable",
-                    level="WARNING",
-                    details={"open_at": key, "samples": len(readings), "attempt": attempt},
-                )
-                return
-            offset_ms, rtt_ms = averaged
-            self._open_edges[key] = OpenEdgeAverage(
-                sampled_at=now_tehran(),
-                offset_ms=offset_ms,
-                rtt_ms=rtt_ms,
-            )
-            logger.info(
-                "Pre-open edge average offset_ms=%s rtt_ms=%s for %s",
-                round(offset_ms, 2),
-                round(rtt_ms, 2),
-                key,
-            )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -432,32 +463,46 @@ class OrderScheduler:
         return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
     def _plan_open_clicks(self, open_at: datetime) -> OpenClickPlan:
-        """Fresh average → pair on broker time. Otherwise one click.
+        """Fresh average -> pair on broker time. Otherwise (or RTT > cap) one click.
 
         The pair center uses the clamped average offset even when compensation is
         off: a host-centered pair misses when the host error is larger than
-        one-way. No fresh average stays on the compensation flag. The attempt
-        budget does not drop the pair; the broker rejects a doubled order.
-        A dashboard Probe is not this average.
+        one-way. No fresh average or RTT above ``OPEN_EDGE_MAX_RTT_MS`` stays on
+        one click governed by the compensation flag. A dashboard Probe is not
+        this average.
         """
         edge = self._fresh_open_edge(open_at)
         if edge is None:
+            return OpenClickPlan(
+                fresh=False,
+                open_at=open_at,
+                center_at=open_at,
+                click_at=(open_at,),
+                rtt_ms=None,
+                one_way_ms=None,
+                sample_at=None,
+                applied_offset_ms=0.0,
+                center_reason="host_clock",
+                host_error_exceeds_one_way=False,
+            )
+        one_way_ms = edge.rtt_ms / 2.0
+        host_error_exceeds_one_way = abs(edge.offset_ms) > one_way_ms
+        if edge.rtt_ms > OPEN_EDGE_MAX_RTT_MS:
             center_at, applied_ms = self._resolve_effective_target(open_at)
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
                 center_at=center_at,
                 click_at=(center_at,),
-                rtt_ms=None,
-                one_way_ms=None,
-                sample_at=None,
+                rtt_ms=edge.rtt_ms,
+                one_way_ms=one_way_ms,
+                sample_at=edge.sampled_at.isoformat(),
                 applied_offset_ms=applied_ms,
                 center_reason="applied" if applied_ms else "host_clock",
-                host_error_exceeds_one_way=False,
+                host_error_exceeds_one_way=host_error_exceeds_one_way,
             )
         applied_ms = self._clamp_offset_ms(edge.offset_ms)
         center_at = open_at - timedelta(milliseconds=applied_ms)
-        one_way_ms = edge.rtt_ms / 2.0
         delta = timedelta(milliseconds=one_way_ms)
         return OpenClickPlan(
             fresh=True,
@@ -471,7 +516,7 @@ class OrderScheduler:
             center_reason=(
                 "applied" if self.settings.compensate_broker_clock_offset else "pair_centered"
             ),
-            host_error_exceeds_one_way=abs(edge.offset_ms) > one_way_ms,
+            host_error_exceeds_one_way=host_error_exceeds_one_way,
         )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
@@ -598,7 +643,12 @@ class OrderScheduler:
         state_path = self.settings.user_storage_state_path(uid)
         effective_dry_run = self.settings.force_dry_run or order.dry_run
         target_dt = order.execute_at_dt
-        effective_target_dt, applied_offset_ms = self._resolve_effective_target(target_dt)
+        if effective_dry_run:
+            effective_target_dt, applied_offset_ms = self._resolve_effective_target(target_dt)
+        else:
+            initial_plan = self._plan_open_clicks(target_dt)
+            effective_target_dt = initial_plan.center_at
+            applied_offset_ms = initial_plan.applied_offset_ms
 
         try:
             # Guard: missed window?
@@ -828,20 +878,73 @@ class OrderScheduler:
                             return True
                     return False
 
+                if not effective_dry_run and self.settings.broker_clock_sync_enabled:
+                    edge_key = target_dt.isoformat()
+                    edge_wait_deadline = target_dt - timedelta(
+                        milliseconds=self.settings.max_broker_clock_compensation_ms + 1500
+                    )
+                    if edge_key not in self._open_edges:
+                        self._schedule_open_edge(target_dt, now_tehran())
+                    for _ in range(2):
+                        if self._fresh_open_edge(target_dt) is not None:
+                            break
+                        edge_task = self._open_edge_tasks.get(edge_key)
+                        if edge_task is None:
+                            break
+                        remain_s = (edge_wait_deadline - now_tehran()).total_seconds()
+                        if remain_s <= 0:
+                            break
+                        if not edge_task.done():
+                            with contextlib.suppress(TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    asyncio.shield(edge_task), timeout=remain_s
+                                )
+                        if self._fresh_open_edge(target_dt) is not None:
+                            break
+                        if (
+                            edge_task.done()
+                            and self._open_edge_due(target_dt, now_tehran())
+                            and self._open_edge_attempts.get(edge_key, 0) < 2
+                        ):
+                            self._schedule_open_edge(target_dt, now_tehran())
+                        else:
+                            break
+
                 compensation_details: dict = {}
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
                 )
                 click_plan = self._plan_open_clicks(target_dt)
-                send_pair = len(click_plan.click_at) >= 2
+                send_pair = (not effective_dry_run) and len(click_plan.click_at) >= 2
+                if send_pair:
+                    effective_target_dt = click_plan.center_at
+                    applied_offset_ms = click_plan.applied_offset_ms
                 # Claim and the gate run before the first click so they do not
                 # eat the gap. A single click is still claimed at its own time.
-                dispatch_at = click_plan.click_at[0] - (
-                    timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS) if send_pair else timedelta(0)
+                dispatch_at = (
+                    click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
+                    if send_pair
+                    else effective_target_dt
                 )
-                if click_plan.center_reason == "pair_centered":
+                if (
+                    not effective_dry_run
+                    and click_plan.rtt_ms is not None
+                    and click_plan.rtt_ms > OPEN_EDGE_MAX_RTT_MS
+                ):
+                    logger.warning(
+                        "Pre-open edge RTT %.1f ms exceeds %.1f ms cap for %s; "
+                        "falling back to single click",
+                        click_plan.rtt_ms,
+                        OPEN_EDGE_MAX_RTT_MS,
+                        okey,
+                    )
+                    compensation_details["warning"] = "open_edge_rtt_too_high"
+                if send_pair and click_plan.center_reason == "pair_centered":
+                    raw_edge = self._open_edges.get(target_dt.isoformat())
                     compensation_details.update(
-                        requested_ms=click_plan.applied_offset_ms,
+                        requested_ms=(
+                            raw_edge.offset_ms if raw_edge else click_plan.applied_offset_ms
+                        ),
                         clamped_ms=click_plan.applied_offset_ms,
                         applied_ms=click_plan.applied_offset_ms,
                         reason="pair_centered",
@@ -856,11 +959,16 @@ class OrderScheduler:
                         click_plan.applied_offset_ms,
                     )
                 elif (
-                    click_plan.center_reason == "host_clock"
+                    not effective_dry_run
+                    and click_plan.center_reason == "host_clock"
                     and click_plan.host_error_exceeds_one_way
                 ):
-                    compensation_details["warning"] = (
+                    host_warn = (
                         "host offset exceeds one-way; this single click stays on the host clock"
+                    )
+                    existing_warn = compensation_details.get("warning")
+                    compensation_details["warning"] = (
+                        f"{existing_warn}: {host_warn}" if existing_warn else host_warn
                     )
                     logger.warning(
                         "Host offset exceeds one-way for %s; compensation is off "
@@ -912,9 +1020,6 @@ class OrderScheduler:
                 t0 = time.perf_counter()
                 drift_ms = round((trigger_dt - effective_target_dt).total_seconds() * 1000.0, 2)
 
-                def _note_paced_submit() -> None:
-                    self._symbol_pacer.mark_submitted(uid, latest.symbol)
-
                 outcome = await self.adapter.execute_prepared_order(
                     page,
                     latest,
@@ -928,7 +1033,6 @@ class OrderScheduler:
                     on_retry_rejection=_on_retry_rejection,
                     first_dispatch_guard=_first_dispatch_guard,
                     initial_click_at=click_plan.click_at if send_pair else None,
-                    note_paced_submit=_note_paced_submit,
                 )
                 completed_dt = now_tehran()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -958,6 +1062,17 @@ class OrderScheduler:
                         (call for timing in outcome.attempt_timings for call in timing.click_calls),
                         None,
                     )
+                    summary_open_fresh = False if effective_dry_run else click_plan.fresh
+                    summary_open_at = (
+                        [effective_target_dt.isoformat()]
+                        if effective_dry_run
+                        else [moment.isoformat() for moment in click_plan.click_at]
+                    )
+                    summary_center_reason = (
+                        ("applied" if applied_offset_ms else "host_clock")
+                        if effective_dry_run
+                        else click_plan.center_reason
+                    )
                     self.ledger.add_audit_log(
                         "order_execution_summary",
                         user_id=uid,
@@ -974,12 +1089,12 @@ class OrderScheduler:
                             "final_gate_completed_at": gate_completed_at,
                             "clock_health": clock_details,
                             "clock_compensation": compensation_details,
-                            "open_click_fresh": click_plan.fresh,
-                            "open_click_at": [moment.isoformat() for moment in click_plan.click_at],
+                            "open_click_fresh": summary_open_fresh,
+                            "open_click_at": summary_open_at,
                             "open_click_rtt_ms": click_plan.rtt_ms,
                             "open_click_one_way_ms": click_plan.one_way_ms,
                             "open_click_sample_at": click_plan.sample_at,
-                            "open_click_center_reason": click_plan.center_reason,
+                            "open_click_center_reason": summary_center_reason,
                             "open_click_host_error_exceeds_one_way": (
                                 click_plan.host_error_exceeds_one_way
                             ),
@@ -1042,6 +1157,7 @@ class OrderScheduler:
             try:
                 orders = self.ledger.list_pending_enabled_orders()
                 now = now_tehran()
+                self._prune_open_edges(now)
                 next_wake_seconds: float | None = 30.0
                 kill_by_user: dict[int, bool] = {}
 
@@ -1053,8 +1169,12 @@ class OrderScheduler:
                         continue
 
                     target = order.execute_at_dt
-                    self._schedule_open_edge(target, now)
-                    effective_target, _ = self._resolve_effective_target(target)
+                    is_dry = self.settings.force_dry_run or order.dry_run
+                    effective_target = (
+                        self._resolve_effective_target(target)[0]
+                        if is_dry
+                        else self._plan_open_clicks(target).center_at
+                    )
                     prewarm_at = effective_target - timedelta(seconds=self.settings.prewarm_seconds)
                     precheck_at = effective_target - timedelta(
                         seconds=self.settings.precheck_seconds
@@ -1079,6 +1199,8 @@ class OrderScheduler:
                     if kill_by_user[uid]:
                         continue
 
+                    self._schedule_open_edge(target, now)
+
                     prewarm_yield_at = prewarm_at - timedelta(seconds=10)
                     if now >= prewarm_yield_at and self._on_prewarm_starting is not None:
                         with contextlib.suppress(Exception):
@@ -1096,16 +1218,22 @@ class OrderScheduler:
                         await self._run_precheck_if_needed(order)
 
                     # Compute next earliest milestone. The edge batch is between
-                    # precheck and prewarm; waking only at prewarm would skip it.
-                    edge_at = target - timedelta(seconds=OPEN_EDGE_LEAD_S)
+                    # precheck and prewarm; waking only at prewarm could skip it.
+                    milestones = [prewarm_at]
                     if now < precheck_at and job_key not in self._checked_keys:
-                        milestone = precheck_at
-                    elif now < edge_at:
-                        milestone = edge_at
-                    elif now < prewarm_yield_at:
-                        milestone = prewarm_yield_at
-                    else:
-                        milestone = prewarm_at
+                        milestones.append(precheck_at)
+                    edge_at = target - timedelta(seconds=OPEN_EDGE_LEAD_S)
+                    edge_key = target.isoformat()
+                    if (
+                        self.settings.broker_clock_sync_enabled
+                        and edge_key not in self._open_edges
+                        and self._open_edge_attempts.get(edge_key, 0) < 2
+                        and now < edge_at
+                    ):
+                        milestones.append(edge_at)
+                    if now < prewarm_yield_at:
+                        milestones.append(prewarm_yield_at)
+                    milestone = min(milestones)
                     wait_s = max(0.05, (milestone - now).total_seconds())
                     if next_wake_seconds is None or wait_s < next_wake_seconds:
                         next_wake_seconds = wait_s

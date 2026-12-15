@@ -940,9 +940,35 @@ def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Pa
             assert probe_resp.status_code == 200
             assert "Broker clock offset:" in probe_resp.text
             assert "http-date" in probe_resp.text
+            assert UI_TEXT["diag_pair_center"][0] in probe_resp.text
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_diag_pair_center_warning_respects_broker_clock_sync_enabled(tmp_path: Path) -> None:
+    for sync_enabled in (True, False):
+        sub = tmp_path / ("sync_on" if sync_enabled else "sync_off")
+        settings = Settings(
+            data_dir=sub / "data",
+            artifacts_dir=sub / "artifacts",
+            selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
+            dashboard_username="admin",
+            dashboard_password_hash=hash_password("TestPass1234!"),
+            session_secret_key="test-session-secret-key-at-least-32-chars",
+            session_cookie_secure=False,
+            broker_clock_sync_enabled=sync_enabled,
+            compensate_broker_clock_offset=False,
+        )
+        client = TestClient(create_app(settings, start_scheduler=False))
+        with client:
+            _login_client(client, "admin", "TestPass1234!")
+            dash = client.get("/")
+            assert dash.status_code == 200
+            if sync_enabled:
+                assert UI_TEXT["diag_pair_center"][0] in dash.text
+            else:
+                assert UI_TEXT["diag_pair_center"][0] not in dash.text
 
 
 def test_app_logo_served_and_rendered(tmp_path: Path) -> None:

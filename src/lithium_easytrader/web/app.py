@@ -405,7 +405,8 @@ def create_app(
                 else ""
             ),
             "pair_centers_without_compensation": (
-                not services.settings.compensate_broker_clock_offset
+                services.settings.broker_clock_sync_enabled
+                and not services.settings.compensate_broker_clock_offset
             ),
             "now_tehran_str": format_tehran(now_t),
             "now_utc_str": now_u.strftime("%Y-%m-%d %H:%M:%S UTC"),

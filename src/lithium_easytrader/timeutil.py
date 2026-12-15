@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import email.utils
+import math
 import re
 import subprocess
 import sys
@@ -53,20 +54,34 @@ def _median(values: list[float]) -> float:
 
 
 def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, float] | None:
-    """Mean (offset_ms, rtt_ms) after dropping one stalled round-trip.
+    """Mean (offset_ms, rtt_ms) after dropping stalled round-trips and offset outliers.
 
     A sample whose RTT is more than twice the median of the others is a stall.
     Fewer than two kept samples cannot set the opening gap.
     """
-    # ponytail: 2× the other samples' median. A tighter estimator if stalls cluster.
-    if len(samples) < 2:
+    valid = [
+        (float(offset), float(rtt))
+        for offset, rtt in samples
+        if math.isfinite(offset) and math.isfinite(rtt) and rtt > 0
+    ]
+    if len(valid) < 2:
         return None
     kept: list[tuple[float, float]] = []
-    for index, sample in enumerate(samples):
-        others = [item[1] for other, item in enumerate(samples) if other != index]
+    for index, sample in enumerate(valid):
+        others = [item[1] for other, item in enumerate(valid) if other != index]
         if sample[1] > 2 * _median(others):
             continue
         kept.append(sample)
+    if len(kept) >= 3:
+        kept_rtts = [item[1] for item in kept]
+        threshold = max(50.0, _median(kept_rtts))
+        offset_kept: list[tuple[float, float]] = []
+        for index, sample in enumerate(kept):
+            other_offsets = [item[0] for other, item in enumerate(kept) if other != index]
+            if abs(sample[0] - _median(other_offsets)) > threshold:
+                continue
+            offset_kept.append(sample)
+        kept = offset_kept
     if len(kept) < 2:
         return None
     return (

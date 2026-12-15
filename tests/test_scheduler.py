@@ -116,7 +116,6 @@ class FakeAdapter:
         on_retry_rejection=None,
         first_dispatch_guard=None,
         initial_click_at=None,
-        note_paced_submit=None,
     ) -> SubmitOutcome:
         _ = (
             page,
@@ -127,7 +126,6 @@ class FakeAdapter:
             should_continue,
             on_retry_rejection,
             initial_click_at,
-            note_paced_submit,
         )
         if not effective_dry_run and acquire_submit_slot is not None:
             async with acquire_submit_slot():
@@ -1315,12 +1313,34 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         _ = (script, arg)
         return 5_000.0
 
-    async def loc_eval(script, targets):
+    async def loc_eval(script, delays):
         _ = script
         state["evals"] += 1
-        state["gap"] = targets[1] - targets[0]
-        wall["now"] += timedelta(milliseconds=state["gap"])
-        return list(targets)
+        state["gap"] = delays[1] - delays[0]
+        wall["now"] += timedelta(milliseconds=delays[1])
+        origin = 5_000.0
+        return {
+            "origin": origin,
+            "resolved_at": origin + delays[1],
+            "events": [
+                {
+                    "started": origin + delays[0],
+                    "completed": origin + delays[0],
+                    "dispatched": True,
+                    "disabled": False,
+                    "connected": True,
+                    "error": None,
+                },
+                {
+                    "started": origin + delays[1],
+                    "completed": origin + delays[1],
+                    "dispatched": True,
+                    "disabled": False,
+                    "connected": True,
+                    "error": None,
+                },
+            ],
+        }
 
     async def extra_click(**kwargs):
         _ = kwargs
@@ -1486,3 +1506,310 @@ async def test_pair_poll_keeps_a_later_fill(tmp_path):
     status, selector, _text = await adapter._poll_submission_outcome(page)
     assert status == "FAILED"
     assert selector == ".err"
+
+
+async def test_pair_first_dispatch_guard_runs_after_pacing_and_aborts_cleanly(tmp_path):
+    scheduler, order = first_submit_fixture(tmp_path)
+    events: list[str] = []
+    allowed = {"ok": True}
+
+    async def loc_eval(script, delays):
+        raise AssertionError("PAIR_CLICK_JS must not run when guard aborts")
+
+    class GuardAdapter(EasyTraderAdapter):
+        def __init__(self, path: Path) -> None:
+            super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
+            self.locator = SimpleNamespace(evaluate=loc_eval)
+
+        async def check_session(self, page) -> SessionCheckResult:
+            _ = page
+            return SessionCheckResult(True, "valid", "ok", "https://d.easytrader.ir/")
+
+        async def prewarm_order(self, page, order_rec) -> PrewarmResult:
+            _ = (page, order_rec)
+            return PrewarmResult(None, "#send", self.locator, outcome_ready=True)
+
+        async def _resolve_submit_locator(self, *args, **kwargs):
+            return self.locator
+
+        async def _capture_screenshot(self, *args):
+            return None
+
+    scheduler.adapter = GuardAdapter(tmp_path)
+    order_at = order.execute_at_dt
+    scheduler._open_edges[order_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=order_at - timedelta(seconds=60),
+        offset_ms=50.0,
+        rtt_ms=40.0,
+    )
+
+    @asynccontextmanager
+    async def slot():
+        events.append("pacing")
+        allowed["ok"] = False
+        yield
+
+    async def guard() -> bool:
+        events.append("guard")
+        return allowed["ok"]
+
+    outcome = await scheduler.adapter.execute_prepared_order(
+        object(),
+        order,
+        effective_dry_run=False,
+        prepared=PrewarmResult(None, "#send", scheduler.adapter.locator, outcome_ready=True),
+        acquire_submit_slot=slot,
+        first_dispatch_guard=guard,
+        initial_click_at=(
+            order_at - timedelta(milliseconds=20),
+            order_at + timedelta(milliseconds=20),
+        ),
+    )
+    assert events == ["pacing", "guard"]
+    assert outcome.status == "FAILED"
+    assert outcome.attempts == 0
+    assert len(outcome.attempt_timings) == 1
+    assert outcome.attempt_timings[0].reason == "first_dispatch_aborted"
+    assert outcome.attempt_timings[0].outcome == "FAILED"
+
+
+async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tmp_path):
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.compensate_broker_clock_offset = False
+    scheduler.settings.max_broker_clock_compensation_ms = 300
+    recorded_timings: list[AttemptTiming] = []
+
+    class PairSummaryAdapter(EasyTraderAdapter):
+        def __init__(self, path: Path) -> None:
+            super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
+            self.locator = SimpleNamespace(evaluate=self._loc_eval)
+
+        async def _loc_eval(self, script, delays):
+            _ = script
+            origin = 1000.0
+            return {
+                "origin": origin,
+                "resolved_at": origin + delays[1],
+                "events": [
+                    {
+                        "started": origin + delays[0],
+                        "completed": origin + delays[0],
+                        "dispatched": True,
+                        "disabled": False,
+                        "connected": True,
+                        "error": None,
+                    },
+                    {
+                        "started": origin + delays[1],
+                        "completed": origin + delays[1],
+                        "dispatched": True,
+                        "disabled": False,
+                        "connected": True,
+                        "error": None,
+                    },
+                ],
+            }
+
+        async def check_session(self, page) -> SessionCheckResult:
+            _ = page
+            return SessionCheckResult(True, "valid", "ok", "https://d.easytrader.ir/")
+
+        async def prewarm_order(self, page, order_rec) -> PrewarmResult:
+            _ = (page, order_rec)
+            return PrewarmResult(None, "#send", self.locator, outcome_ready=True)
+
+        async def _resolve_submit_locator(self, *args, **kwargs):
+            return self.locator
+
+        async def _poll_submission_outcome(self, page, **kwargs):
+            _ = (page, kwargs)
+            return "SUBMITTED", ".ok", "filled"
+
+        async def _capture_screenshot(self, *args):
+            return None
+
+        async def execute_prepared_order(self, *args, **kwargs):
+            out = await super().execute_prepared_order(*args, **kwargs)
+            recorded_timings.extend(out.attempt_timings)
+            return out
+
+    scheduler.adapter = PairSummaryAdapter(tmp_path)
+    open_at = order.execute_at_dt
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=5000.0,
+        rtt_ms=40.0,
+    )
+    await scheduler._execute_order_lifecycle(order)
+    summary = _summary(scheduler, order.user_id, order.order_key)
+    assert summary["clock_compensation"]["requested_ms"] == 5000.0
+    assert summary["clock_compensation"]["clamped_ms"] == 300.0
+    assert summary["clock_compensation"]["applied_ms"] == 300.0
+    assert summary["clock_compensation"]["reason"] == "pair_centered"
+    assert summary["effective_target_at"] == (open_at - timedelta(milliseconds=300)).isoformat()
+    assert len(recorded_timings) == 2
+    assert [t.outcome for t in recorded_timings] == ["SUBMITTED", "SUBMITTED"]
+
+
+async def test_open_edge_high_rtt_falls_back_to_single_click(tmp_path):
+    scheduler, order = first_submit_fixture(tmp_path)
+    open_at = order.execute_at_dt
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=400.0,
+        rtt_ms=650.0,
+    )
+    scheduler.settings.compensate_broker_clock_offset = False
+    plan_off = scheduler._plan_open_clicks(open_at)
+    assert plan_off.fresh is False
+    assert plan_off.click_at == (open_at,)
+    assert plan_off.center_reason == "host_clock"
+    assert plan_off.host_error_exceeds_one_way is True
+
+    seen: list = []
+
+    class Recording(FakeAdapter):
+        async def execute_prepared_order(self, *args, **kwargs):
+            seen.append(kwargs.get("initial_click_at"))
+            return await super().execute_prepared_order(*args, **kwargs)
+
+    scheduler.adapter = Recording()
+    await scheduler._execute_order_lifecycle(order)
+    assert seen[-1] is None
+    summary = _summary(scheduler, order.user_id, order.order_key)
+    assert "open_edge_rtt_too_high" in summary["clock_compensation"]["warning"]
+    assert "host offset exceeds one-way" in summary["clock_compensation"]["warning"]
+
+    scheduler.settings.compensate_broker_clock_offset = True
+    plan_on = scheduler._plan_open_clicks(open_at)
+    assert plan_on.fresh is False
+    assert plan_on.click_at == (open_at - timedelta(milliseconds=400),)
+    assert plan_on.center_reason == "applied"
+
+
+async def test_execute_lifecycle_awaits_inflight_open_edge_task(tmp_path, monkeypatch):
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.max_broker_clock_compensation_ms = 500
+    now = now_tehran()
+    open_at = now + timedelta(seconds=25)
+    scheduler.ledger.import_orders(
+        order.user_id,
+        [
+            OrderInput(
+                order_id="inflight-edge",
+                symbol="فولاد",
+                side="buy",
+                quantity=1,
+                price=100,
+                execute_at=open_at,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    live_order = scheduler.ledger.get_order(order.user_id, "inflight-edge")
+    assert live_order is not None
+
+    ready = asyncio.Event()
+
+    async def fake_measure(_url, *, sample_second_edge=False):
+        _ = sample_second_edge
+        await ready.wait()
+        return BrokerClockStatus(60.0, 40.0, "http-date-edge", now_tehran().isoformat(), None)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", fake_measure)
+    seen: list = []
+
+    class Recording(FakeAdapter):
+        async def prewarm_order(self, page, order_rec):
+            ready.set()
+            return await super().prewarm_order(page, order_rec)
+
+        async def execute_prepared_order(self, *args, **kwargs):
+            seen.append(kwargs.get("initial_click_at"))
+            return await super().execute_prepared_order(*args, **kwargs)
+
+    scheduler.adapter = Recording()
+    # Keep pre-dispatch wait short by stopping just before trigger after checking click_at;
+    # wait only ~0.05s by replacing _precision_wait_until once dispatch_at is reached.
+    monkeypatch.setattr(scheduler, "_precision_wait_until", lambda _dt: asyncio.sleep(0))
+    scheduler._schedule_open_edge(live_order.execute_at_dt, now)
+    await scheduler._execute_order_lifecycle(live_order)
+    assert seen[-1] is not None and len(seen[-1]) == 2
+
+
+async def test_run_loop_skips_open_edge_for_kill_switch_and_prunes_stale_edges(
+    tmp_path, monkeypatch
+):
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.prewarm_seconds = 10
+    scheduler.settings.precheck_seconds = 30
+    calls = {"n": 0}
+
+    async def fake_measure(_url, *, sample_second_edge=False):
+        _ = sample_second_edge
+        calls["n"] += 1
+        return BrokerClockStatus(0.0, 20.0, "http-date-edge", now_tehran().isoformat(), None)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", fake_measure)
+    scheduler.ledger.set_kill_switch(order.user_id, True)
+    future = now_tehran() + timedelta(seconds=90)
+    scheduler.ledger.import_orders(
+        order.user_id,
+        [
+            OrderInput(
+                order_id="killed-order",
+                symbol="فولاد",
+                side="buy",
+                quantity=1,
+                price=100,
+                execute_at=future,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    scheduler.start()
+    try:
+        await asyncio.sleep(0.15)
+        assert calls["n"] == 0
+        assert scheduler._open_edge_tasks == {}
+    finally:
+        await scheduler.stop()
+
+    now = now_tehran()
+    stale_key = (now - timedelta(seconds=120)).isoformat()
+    fresh_key = (now + timedelta(seconds=120)).isoformat()
+    running_key = (now - timedelta(seconds=120, microseconds=1)).isoformat()
+
+    done_task = asyncio.create_task(asyncio.sleep(0))
+    await done_task
+    gate = asyncio.Event()
+    running_task = asyncio.create_task(gate.wait())
+    try:
+        scheduler._open_edges[stale_key] = OpenEdgeAverage(now, 10.0, 20.0)
+        scheduler._open_edge_attempts[stale_key] = 1
+        scheduler._open_edge_tasks[stale_key] = done_task
+        scheduler._open_edges[fresh_key] = OpenEdgeAverage(now, 10.0, 20.0)
+        scheduler._open_edge_attempts[fresh_key] = 1
+        scheduler._open_edge_tasks[running_key] = running_task
+
+        scheduler._prune_open_edges(now)
+        assert stale_key not in scheduler._open_edges
+        assert stale_key not in scheduler._open_edge_attempts
+        assert stale_key not in scheduler._open_edge_tasks
+        assert fresh_key in scheduler._open_edges
+        assert running_key in scheduler._open_edge_tasks
+    finally:
+        gate.set()
+        await running_task
+
+
+def test_average_edge_samples_filters_offset_and_invalid_rtts():
+    assert average_edge_samples([(100.0, 0.0), (100.0, -5.0), (100.0, float("nan"))]) is None
+    assert average_edge_samples([(100.0, 40.0), (100.0, float("inf"))]) is None
+    assert average_edge_samples(
+        [(100.0, 40.0), (102.0, 42.0), (98.0, 38.0), (700.0, 41.0)]
+    ) == (100.0, 40.0)

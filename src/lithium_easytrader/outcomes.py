@@ -17,6 +17,7 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         try {document.querySelectorAll(selector); return true;} catch (_) {return false;}
     });
     let generation = 0, active = false, sequence = 0, dropped = false;
+    let pairRemaining = 0, pairStarted = false;
     let journal = [], clicks = [], wake = null;
     const visible = el => {
         if (!el.isConnected) return false;
@@ -37,6 +38,7 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         return r.target === el || el.contains(r.target);
     });
     const inspect = (records = []) => {
+        const prevSeq = sequence, prevDropped = dropped;
         const current = new Map(tracked);
         for (const item of css) {
             for (const el of document.querySelectorAll(item.css_selector || item.selector)) {
@@ -62,7 +64,9 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
             }
             states.set(el, next);
         }
-        if (wake) {const resolve = wake; wake = null; resolve();}
+        if (wake && (sequence > prevSeq || dropped !== prevDropped)) {
+            const resolve = wake; wake = null; resolve();
+        }
     };
     for (const item of groups) {
         try {
@@ -78,13 +82,34 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         const resolved = buttonSelectors.some(selector => event.target.closest?.(selector));
         if (!bound && !resolved) return;
         const pending = observer.takeRecords();
+        if (pairStarted && pairRemaining > 0) {
+            inspect(pending);
+            pairRemaining--;
+            if (pairRemaining === 0) pairStarted = false;
+            generation++;
+            clicks.push({generation, observed_ms: performance.now(), trusted: event.isTrusted});
+            clicks = clicks.slice(-32);
+            return;
+        }
         active = false; inspect(pending);
         generation++; journal = []; dropped = false; active = true;
+        if (pairRemaining > 0) {
+            pairRemaining--;
+            pairStarted = pairRemaining > 0;
+        }
         clicks.push({generation, observed_ms: performance.now(), trusted: event.isTrusted});
         clicks = clicks.slice(-32);
     };
     document.addEventListener('click', onClick, true);
     window.__leOutcome = {
+        armPair(count = 2) {
+            pairRemaining = Math.max(0, Number(count) || 0);
+            pairStarted = false;
+        },
+        disarmPair() {
+            pairRemaining = 0;
+            pairStarted = false;
+        },
         register(elements, item) {
             // Native selectors can stop matching a reused toast. Do not retain
             // its former status (e.g. a rejection node now showing acceptance).
@@ -111,16 +136,18 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         bind(elements) {for (const el of elements) buttons.add(el);},
         read() {
             inspect(observer.takeRecords());
-            return {generation, journal, clicks, dropped};
+            return {generation, sequence, journal, clicks, dropped};
         },
-        wait(ms) {
-            if (journal.length || dropped) return Promise.resolve();
+        wait(ms, afterSeq = 0, afterDropped = false) {
+            if (sequence > afterSeq || (dropped && !afterDropped)) return Promise.resolve();
             return new Promise(resolve => {
-            const timer = setTimeout(() => {wake = null; resolve();}, ms);
-            wake = () => {clearTimeout(timer); resolve();};
-        });},
+                const timer = setTimeout(() => {wake = null; resolve();}, ms);
+                wake = () => {clearTimeout(timer); resolve();};
+            });
+        },
         stop() {
             observer.disconnect(); document.removeEventListener('click', onClick, true);
+            pairRemaining = 0; pairStarted = false;
             if (wake) wake();
             tracked.clear(); buttons.clear(); journal = []; clicks = [];
             delete window.__leOutcome;
@@ -148,6 +175,8 @@ class OutcomeMonitor:
         self.page = page
         self.fallback: list[dict[str, str]] = []
         self.last = OutcomeEvidence()
+        self._last_sequence: int = 0
+        self._last_dropped: bool = False
 
     @classmethod
     async def install(
@@ -192,12 +221,17 @@ class OutcomeMonitor:
         if data is None:
             self.last = OutcomeEvidence(reason="observer_unavailable")
             return self.last
+        self._last_sequence = int(data.get("sequence", 0))
+        self._last_dropped = bool(data.get("dropped", False))
         entries = data["journal"]
         clicks = data["clicks"]
         common = {
             "generation": data["generation"],
             "click_ms": clicks[-1]["observed_ms"] if clicks else None,
         }
+        if data["dropped"]:
+            self.last = OutcomeEvidence(reason="conflicting_or_overflowed_evidence", **common)
+            return self.last
 
         def weak_failure(entry: dict) -> bool:
             selector = str(entry.get("selector", ""))
@@ -211,7 +245,7 @@ class OutcomeMonitor:
         )
         # A weak خطا match is not a second status. A pair treats a real fill as
         # the result even when the other click was rejected.
-        if submitted and (prefer_submitted or (not data["dropped"] and not strong_failed)):
+        if submitted and (prefer_submitted or not strong_failed):
             entry = submitted[-1]
             self.last = OutcomeEvidence(
                 status="SUBMITTED",
@@ -224,7 +258,7 @@ class OutcomeMonitor:
             return self.last
         decisive = [entry for entry in entries if not weak_failure(entry)]
         statuses = {entry["status"] for entry in decisive}
-        if data["dropped"] or len(statuses) > 1:
+        if len(statuses) > 1:
             self.last = OutcomeEvidence(reason="conflicting_or_overflowed_evidence", **common)
         elif decisive:
             entry = decisive[-1]
@@ -252,7 +286,10 @@ class OutcomeMonitor:
         return self.last
 
     async def wait(self, seconds: float) -> None:
-        await self.page.evaluate("ms => window.__leOutcome?.wait(ms)", seconds * 1000)
+        await self.page.evaluate(
+            "([ms, seq, dropped]) => window.__leOutcome?.wait(ms, seq, dropped)",
+            [seconds * 1000, self._last_sequence, self._last_dropped],
+        )
 
     async def close(self) -> None:
         await self.page.evaluate("() => window.__leOutcome?.stop()")

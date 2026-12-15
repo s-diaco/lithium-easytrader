@@ -16,9 +16,9 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
   - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
-  - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across both bounded early-rejection retries and concurrent same-symbol orders.
+  - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across bounded early-rejection retries and concurrent same-symbol orders (a fresh pre-open opening pair is intentionally spaced by the averaged `rtt` inside the page, after which the 300 ms+ pacing applies).
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops one stall. That opening pair is centered on the offset even when compensation is off; one click, when there is no fresh average, still follows the compensation flag. A dashboard **Probe Broker Clock** stays a check and does not place the clicks.
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops outliers. When averaged `rtt <= 500 ms`, the opening pair is centered on the clamped offset even when compensation is off; if `rtt > 500 ms`, it falls back to one click controlled by the compensation flag, and if no fresh average is available it stays on the host clock. A dashboard **Probe Broker Clock** stays a check and does not place the clicks.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -158,8 +158,8 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
 ### First scheduled submission: not before `execute_at`
 
 The scheduled `execute_at` stays the open instant. With no fresh edge sample the
-first live click is gated by the timezone-aware **host clock**: that instant,
-after Comp, is a not-before time, not a broker-arrival promise. Preparation binds the normal
+first live click is gated by the timezone-aware **host clock** (no offset is
+applied), which is a not-before time, not a broker-arrival promise. Preparation binds the normal
 Playwright locator and prepares outcome evidence before waiting. The scheduler
 waits cooperatively without busy-spinning, rechecks wall time after each monotonic
 sleep (including after a backward clock step), and keeps the durable atomic claim
@@ -178,8 +178,8 @@ Reported clock errors are estimates, not guaranteed error bounds.
 
 HTTP `Date` is a web-server clock observation, **not an exchange admission clock**.
 A few minutes before the order's open, the scheduler runs several
-`http-date-edge` round-trip checks, drops a sample whose round-trip is far
-above the rest, and averages the rest. Only samples from that pre-open window
+`http-date-edge` round-trip checks, drops round-trip stalls and offset outliers,
+and averages the rest. Only samples from that pre-open window
 place the opening clicks. A dashboard **Probe Broker Clock** remains a check:
 it still stores a ledger sample, and a coarse `http-date` probe still cannot
 overwrite a fresh edge sample there, but the order does not read that sample.
@@ -187,18 +187,21 @@ The batch runs in the background, not on the scheduler loop, and it is skipped
 when too little time remains before the open. A failed batch is tried once
 more and logged as a warning.
 
-The pair is centered on that clamped average offset even when
-`COMPENSATE_BROKER_CLOCK_OFFSET` is off, because a host-centered pair misses
-when the host error is larger than one-way. The flag still controls a single
-click: with it on, one click uses the same clamped offset; with it off, one
-click stays on the scheduled open. Positive offset advances, negative delays.
-Average Playwright click latency is not subtracted.
+When a fresh pre-open average has `rtt <= 500 ms`, the opening pair is centered
+on that clamped average offset even when `COMPENSATE_BROKER_CLOCK_OFFSET` is off,
+because a host-centered pair misses when the host error is larger than one-way.
+When averaged `rtt > 500 ms`, the scheduler falls back to one click controlled by
+`COMPENSATE_BROKER_CLOCK_OFFSET` (applying the clamped offset if on, or staying on
+the host clock if off). When no fresh pre-open average is available at all, one
+click stays on the scheduled host-clock open regardless of the flag. Positive
+offset advances, negative delays. Average Playwright click latency is not
+subtracted.
 
-A fresh average sends two clicks at center ± `rtt/2`, so the gap equals the
-averaged round-trip, even when `retry_max_attempts` is 1. Both are scheduled
-inside the page. The broker rejects a second fill of the same order. No fresh
-average sends one click and does not invent a gap. Further submit attempts
-beyond that opening pair still wait on `retry_interval_ms`.
+A fresh average (`rtt <= 500 ms`) sends two clicks at center ± `rtt/2`, so the
+gap equals the averaged round-trip, even when `retry_max_attempts` is 1. Both
+are scheduled inside the page. No fresh average (or `rtt > 500 ms`) sends one
+click and does not invent a gap. Further submit attempts beyond that opening pair
+still wait on `retry_interval_ms`.
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
 receipt, acceptance, and queue position cannot be guaranteed by this
@@ -231,8 +234,10 @@ attempt/time budget. The retry window is rechecked after pacing, immediately
 before those later clicks. There are no catch-up bursts. A raised submit click is ambiguous:
 it may have dispatched, so it is not followed by a fallback click. `UNKNOWN` is
 never automatically retried. This application has no verified broker-side
-idempotency contract. The opening pair may both be accepted; later retries still
-do not overlap.
+idempotency contract: the opening pair relies on broker/exchange rejection of a
+pre-open or duplicate click and should be verified on a live session before relying
+on it, as both clicks could be accepted if the broker does not deduplicate them.
+Later retries still do not overlap.
 
 The adapter arms a bounded DOM mutation journal during prewarm. The actual submit
 click starts a new evidence generation. Fresh notifications—including reused
