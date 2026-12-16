@@ -54,6 +54,13 @@ cd /root/selfhost_stack && docker compose up -d --no-build lithium-easytrader'
 
 ### Full Rebuild Path (when `pyproject.toml` or `Dockerfile` DID change)
 
+Before a rebuild that hits `apt-get` or the Playwright browser download, probe mirrors from the VPS. Throughput moves: on the 2026-12-16 deploy of 0.6.1, `deb.debian.org` was about 180 B/s (an earlier deploy saw about 13 KB/s), and the official Playwright CDN returned 403/400.
+
+When the default is slow or blocked, prefer these for that build only. Apply them in a temporary Dockerfile (delete it after the image is tagged) or as `--build-arg`. Leave the repo `Dockerfile` unchanged.
+
+- Debian apt, including `debian-security`: `https://mirror.arvancloud.ir` (fastest probe that also served security).
+- Playwright: `PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright`. `https://npmmirror.com/mirrors/playwright` also worked and was slower on the confirmation sample. The repo `Dockerfile` already accepts this build arg.
+
 ```bash
 ssh root@193.111.234.251 "cd /root/lithium-easytrader && git pull origin main && cd /root/selfhost_stack && docker compose up -d --build lithium-easytrader"
 ```
