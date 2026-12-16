@@ -220,12 +220,11 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "open_click_single": ("Single click (host/comp)", "تک‌کلیک"),
     "open_click_in_page": ("Single in-page timer", "تک‌کلیک زمان‌سنج درون‌صفحه"),
     "open_click_pair": ("Opening pair (center ± RTT/2)", "جفت کلیک آغاز (مرکز ± RTT/2)"),
-    "safety_clock_comp": ("Clock compensation", "جبران اختلاف ساعت"),
-    "diag_exec_settings": ("Execution timing settings", "تنظیمات زمان‌بندی اجرا"),
-    "diag_exec_hint": (
-        "Admin-only live overrides applied immediately to upcoming scheduled orders and persisted across restarts.",
-        "تغییرات مدیریتی که بلافاصله برای سفارش‌های زمان‌بندی‌شده بعدی اعمال شده و پس از راه‌اندازی مجدد نیز حفظ می‌شوند.",
+    "safety_open_click_hint": (
+        "Saved for the next open. No restart.",
+        "برای گشایش بعدی ذخیره می‌شود. نیازی به راه‌اندازی دوباره نیست.",
     ),
+    "safety_clock_comp": ("Clock compensation", "جبران اختلاف ساعت"),
     "diag_clock_comp_hint": (
         "Shift opening clicks by measured broker clock offset (keep off for exchange-open timing unless verified).",
         "جابه‌جایی زمان کلیک گشایش بر اساس اختلاف ساعت کارگزاری (برای گشایش بازار خاموش نگه دارید مگر با بررسی دقیق).",

@@ -217,34 +217,6 @@
   {# ============================ Diagnostics #}
   <section class="panel" id="panel-diag" role="tabpanel" aria-labelledby="nav-diag" data-title="{{ t.nav_diag }}" data-sub="{{ t.sub_diag }}" hidden>
     <div id="diag-live" class="cards-3">{% include "partials/_diag_cards.html" %}</div>
-    {% if user.is_admin %}
-    <form class="card" id="exec-settings-form" hx-post="/diagnostics/execution-settings" hx-target="#status-strip" hx-disabled-elt="find button[type=submit]" method="post" action="/diagnostics/execution-settings">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <div class="card-head">
-        <span class="badge-ic">{{ icon('sliders') }}</span>
-        <h2>{{ t.diag_exec_settings }}</h2>
-      </div>
-      <p class="muted">{{ t.diag_exec_hint }}</p>
-      <div class="grid-2">
-        <label class="field">
-          <span class="field-label">{{ t.safety_open_click }}</span>
-          <select name="open_click_mode" id="exec-open-click-mode">
-            <option value="single" {% if settings.open_click_mode == 'single' %}selected{% endif %}>{{ t.open_click_single }}</option>
-            <option value="in_page" {% if settings.open_click_mode == 'in_page' %}selected{% endif %}>{{ t.open_click_in_page }}</option>
-            <option value="pair" {% if settings.open_click_mode == 'pair' %}selected{% endif %}>{{ t.open_click_pair }}</option>
-          </select>
-        </label>
-        <label class="switch switch--warn">
-          <input type="checkbox" name="compensate_broker_clock_offset" id="exec-clock-comp" value="true" {% if settings.compensate_broker_clock_offset %}checked{% endif %}>
-          <span class="track"></span>
-          <span><b>{{ t.safety_clock_comp }}</b><small>{{ t.diag_clock_comp_hint }}</small></span>
-        </label>
-      </div>
-      <div class="form-foot">
-        <button type="submit" class="btn btn-primary">{{ icon('save') }}<span>{{ t.save }}</span></button>
-      </div>
-    </form>
-    {% endif %}
     <form class="card" hx-post="/diagnostics/selectors" hx-target="#probe-region" hx-disabled-elt="find button[type=submit]" method="post" action="/diagnostics/selectors">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="card-head"><span class="badge-ic tone-accent">{{ icon('crosshair') }}</span><h2>{{ t.diag_sel }}</h2></div>

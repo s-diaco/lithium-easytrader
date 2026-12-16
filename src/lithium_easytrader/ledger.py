@@ -770,6 +770,8 @@ class Ledger:
                 """
                 SELECT key, value FROM app_state
                 WHERE key IN (
+                    'open_click_mode',
+                    'compensate_broker_clock_offset',
                     'runtime_open_click_mode',
                     'runtime_compensate_broker_clock_offset'
                 )
@@ -777,10 +779,14 @@ class Ledger:
             ).fetchall()
         data = {str(r["key"]): str(r["value"]).strip().lower() for r in rows}
         out: dict[str, Any] = {}
-        mode = data.get("runtime_open_click_mode", "")
+        mode = data.get("open_click_mode", "")
+        if mode not in ("single", "in_page", "pair"):
+            mode = data.get("runtime_open_click_mode", "")
         if mode in ("single", "in_page", "pair"):
             out["open_click_mode"] = mode
-        comp = data.get("runtime_compensate_broker_clock_offset", "")
+        comp = data.get("compensate_broker_clock_offset", "")
+        if comp not in ("true", "false"):
+            comp = data.get("runtime_compensate_broker_clock_offset", "")
         if comp in ("true", "false"):
             out["compensate_broker_clock_offset"] = comp == "true"
         return out
@@ -797,9 +803,9 @@ class Ledger:
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
         now_iso = now_tehran().isoformat()
         pairs = (
-            ("runtime_open_click_mode", mode),
+            ("open_click_mode", mode),
             (
-                "runtime_compensate_broker_clock_offset",
+                "compensate_broker_clock_offset",
                 "true" if compensate_broker_clock_offset else "false",
             ),
         )

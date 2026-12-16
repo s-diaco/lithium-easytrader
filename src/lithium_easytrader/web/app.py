@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast, get_args
 from urllib.parse import urlparse
 
 import yaml
@@ -44,7 +44,14 @@ from ..auth import (
     verify_user_password,
 )
 from ..browser import BrowserManager, save_storage_state_atomic
-from ..config import OrderInput, OrdersFile, Settings, generate_order_id, load_selectors
+from ..config import (
+    OpenClickMode,
+    OrderInput,
+    OrdersFile,
+    Settings,
+    generate_order_id,
+    load_selectors,
+)
 from ..interactive_login import InteractiveLoginConflictError, InteractiveLoginManager
 from ..ledger import Ledger, UserRecord, UserRole
 from ..notifier import build_notifier
@@ -73,8 +80,17 @@ STATIC_DIR = WEB_DIR / "static"
 SESSION_COOKIE_NAME = "le_session"
 LANG_COOKIE_NAME = "le_lang"
 THEME_COOKIE_NAME = "le_theme"
+OPEN_CLICK_MODE_STATE_KEY = "open_click_mode"
 SAFE_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
 ARTIFACT_OWNER_RE = re.compile(r"^u(\d+)__")
+
+
+def _parse_open_click_mode(value: str) -> OpenClickMode | None:
+    """Normalize a dashboard open-click choice. Empty or unknown values are rejected."""
+    cleaned = value.strip().lower()
+    if cleaned in get_args(OpenClickMode):
+        return cast(OpenClickMode, cleaned)
+    return None
 
 
 class AppServices:
@@ -1279,29 +1295,70 @@ def create_app(
             )
         return RedirectResponse(url="/", status_code=303)
 
+    @app.post("/diagnostics/open-click-mode")
+    async def set_open_click_mode_route(
+        request: Request,
+        user: AdminCsrfUser,
+        open_click_mode: str = Form(""),
+    ) -> Response:
+        """Persist the opening-click strategy for the next planned open."""
+        lang = _request_lang(request)
+        mode = _parse_open_click_mode(open_click_mode)
+        if mode is None:
+            flash: tuple[str, str] = ("error", format_text(lang, "flash_open_click_invalid"))
+            status_code = 422
+        else:
+            services.ledger.set_state(OPEN_CLICK_MODE_STATE_KEY, mode)
+            services.settings.open_click_mode = mode
+            services.scheduler.notify_changed()
+            services.ledger.add_audit_log(
+                "open_click_mode_changed",
+                user_id=user.id,
+                details={"open_click_mode": mode},
+            )
+            flash = (
+                "success",
+                format_text(
+                    lang,
+                    "flash_open_click_saved",
+                    mode=get_translations(lang)[f"open_click_{mode}"],
+                ),
+            )
+            status_code = 200
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/status.html",
+                dashboard_context(request, user, flash=flash),
+                status_code=status_code,
+            )
+        return RedirectResponse(url="/#diag", status_code=303)
+
     @app.post("/diagnostics/execution-settings")
     async def update_execution_settings_route(
         request: Request,
         user: AdminCsrfUser,
-        open_click_mode: str = Form("single"),
+        open_click_mode: str | None = Form(None),
         compensate_broker_clock_offset: str = Form(""),
     ) -> Response:
+        """Persist runtime execution timing controls (open click mode & clock compensation)."""
         lang = _request_lang(request)
-        mode = open_click_mode.strip().lower()
-        if mode not in ("single", "in_page", "pair"):
-            flash = ("error", format_text(lang, "flash_exec_mode_invalid"))
-            if _is_htmx(request):
-                return templates.TemplateResponse(
-                    request,
-                    "partials/status.html",
-                    dashboard_context(request, user, flash=flash),
-                    status_code=422,
-                )
-            return RedirectResponse(url="/#diag", status_code=303)
+        if open_click_mode is None:
+            chosen_mode: OpenClickMode = services.settings.open_click_mode
+        else:
+            parsed_mode = _parse_open_click_mode(open_click_mode)
+            if parsed_mode is None:
+                flash = ("error", format_text(lang, "flash_exec_mode_invalid"))
+                if _is_htmx(request):
+                    return templates.TemplateResponse(
+                        request,
+                        "partials/status.html",
+                        dashboard_context(request, user, flash=flash),
+                        status_code=422,
+                    )
+                return RedirectResponse(url="/#diag", status_code=303)
+            chosen_mode = parsed_mode
 
-        chosen_mode = (
-            "in_page" if mode == "in_page" else ("pair" if mode == "pair" else "single")
-        )
         comp = compensate_broker_clock_offset.strip().lower() in ("true", "1", "on", "yes")
         services.ledger.set_runtime_execution_settings(
             open_click_mode=chosen_mode,
@@ -1326,6 +1383,7 @@ def create_app(
                 request,
                 "partials/status.html",
                 dashboard_context(request, user, flash=flash),
+                status_code=200,
             )
         return RedirectResponse(url="/#diag", status_code=303)
 

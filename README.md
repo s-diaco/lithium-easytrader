@@ -214,9 +214,11 @@ orders (`single` by default):
   with `open_click_fallback_reason` recorded. Further submit attempts beyond the
   opening click(s) still wait on `retry_interval_ms` (`>= 300 ms`).
 
-Admins can inspect and update `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET`
-live in the Dashboard **Diagnostics** tab under **Execution timing settings**; changes
-apply immediately to upcoming orders and persist across restarts in SQLite `app_state`.
+An admin can change `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET`
+independently from Diagnostics → Safety settings. Choices are stored in the
+ledger and override `.env` until changed again, including after a process
+restart. The running scheduler reads them when it plans the next open, so no
+restart is required for changes to take effect.
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker

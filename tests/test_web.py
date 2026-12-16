@@ -16,6 +16,7 @@ from lithium_easytrader import __version__
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.browser import _ContextSlot
 from lithium_easytrader.config import ORDER_ID_RE, Settings
+from lithium_easytrader.timeutil import now_tehran
 from lithium_easytrader.web.app import create_app
 from lithium_easytrader.web.i18n import TRANSLATIONS, get_translations
 from lithium_easytrader.web.ui_text import JS_KEYS, UI_TEXT
@@ -991,6 +992,110 @@ def test_diag_pair_center_warning_respects_open_click_mode_and_sync(
             assert UI_TEXT["diag_pair_host_center"][0] not in dash.text
 
 
+def test_admin_open_click_mode_persists_for_the_scheduler(tmp_path: Path) -> None:
+    def make_settings() -> Settings:
+        return Settings(
+            data_dir=tmp_path / "data",
+            artifacts_dir=tmp_path / "artifacts",
+            selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
+            dashboard_username="admin",
+            dashboard_password_hash=hash_password("TestPass1234!"),
+            session_secret_key="test-session-secret-key-at-least-32-chars",
+            session_cookie_secure=False,
+            force_dry_run=True,
+            open_click_mode="single",
+            broker_clock_sync_enabled=True,
+            compensate_broker_clock_offset=False,
+        )
+
+    settings = make_settings()
+    client = TestClient(create_app(settings, start_scheduler=False))
+    with client:
+        csrf = _login_client(client, "admin", "TestPass1234!")
+        page = client.get("/")
+        assert 'action="/diagnostics/open-click-mode"' in page.text
+        assert 'value="single" checked' in page.text
+        assert 'value="in_page"' in page.text
+        assert 'value="pair"' in page.text
+        assert UI_TEXT["safety_open_click_hint"][0] in page.text
+        assert 'data-theme="light"' in page.text
+
+        def post_mode(mode: str):
+            return client.post(
+                "/diagnostics/open-click-mode",
+                data={"csrf_token": csrf, "open_click_mode": mode},
+                headers={"HX-Request": "true"},
+            )
+
+        paired = post_mode("pair")
+        assert paired.status_code == 200
+        assert 'value="pair" checked' in paired.text
+        assert UI_TEXT["diag_pair_host_center"][0] in paired.text
+        saved_pair = TRANSLATIONS["en"]["flash_open_click_saved"].format(
+            mode=UI_TEXT["open_click_pair"][0]
+        )
+        assert saved_pair in paired.text
+        assert settings.open_click_mode == "pair"
+
+        saved = post_mode("in_page")
+        assert saved.status_code == 200
+        assert 'value="in_page" checked' in saved.text
+        assert UI_TEXT["diag_pair_host_center"][0] not in saved.text
+        services = client.app.state.services
+        assert services.scheduler.settings is settings
+        assert services.scheduler.settings.open_click_mode == "in_page"
+        assert services.ledger.get_state("open_click_mode") == "in_page"
+        plan = services.scheduler._plan_open_clicks(now_tehran())
+        assert plan.mode == "in_page"
+
+        rejected = post_mode("triple")
+        assert rejected.status_code == 422
+        assert TRANSLATIONS["en"]["flash_open_click_invalid"] in rejected.text
+        assert settings.open_click_mode == "in_page"
+
+        client.cookies.set("le_lang", "fa")
+        client.cookies.set("le_theme", "dark")
+        fa_dark = client.get("/")
+        assert 'lang="fa"' in fa_dark.text
+        assert 'dir="rtl"' in fa_dark.text
+        assert 'data-theme="dark"' in fa_dark.text
+        assert UI_TEXT["safety_open_click"][1] in fa_dark.text
+        assert UI_TEXT["open_click_in_page"][1] in fa_dark.text
+        assert UI_TEXT["safety_open_click_hint"][1] in fa_dark.text
+        assert 'value="in_page" checked' in fa_dark.text
+
+        client.cookies.set("le_lang", "en")
+        client.cookies.set("le_theme", "light")
+        created = client.post(
+            "/admin/users",
+            data={
+                "csrf_token": csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert created.status_code == 200
+        client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+        alice_csrf = _login_client(client, "alice", "AlicePass123!")
+        user_page = client.get("/")
+        assert 'action="/diagnostics/open-click-mode"' not in user_page.text
+        assert UI_TEXT["open_click_in_page"][0] in user_page.text
+        denied = client.post(
+            "/diagnostics/open-click-mode",
+            data={"csrf_token": alice_csrf, "open_click_mode": "pair"},
+            headers={"HX-Request": "true"},
+        )
+        assert denied.status_code == 403
+        assert settings.open_click_mode == "in_page"
+
+    restarted = make_settings()
+    restarted_app = create_app(restarted, start_scheduler=False)
+    assert restarted.open_click_mode == "in_page"
+    assert restarted_app.state.services.scheduler.settings.open_click_mode == "in_page"
+
+
 def test_app_logo_served_and_rendered(tmp_path: Path) -> None:
     client, _ = _make_client(tmp_path)
     with client:
@@ -1601,7 +1706,8 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         admin_csrf = _login_client(admin_client, "admin", "TestPass1234!")
         dash = admin_client.get("/")
         assert dash.status_code == 200
-        assert 'id="exec-settings-form"' in dash.text
+        assert 'id="clock-comp-form"' in dash.text
+        assert 'action="/diagnostics/execution-settings"' in dash.text
         assert UI_TEXT["safety_clock_comp"][0] in dash.text
 
         bad = admin_client.post(
@@ -1622,6 +1728,22 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert TRANSLATIONS["en"]["flash_exec_settings_saved"] in pair_resp.text
         assert UI_TEXT["open_click_pair"][0] in pair_resp.text
         assert UI_TEXT["diag_pair_host_center"][0] in pair_resp.text
+        ledger = admin_client.app.state.services.ledger
+        assert ledger.get_state("open_click_mode") == "pair"
+        assert ledger.get_state("compensate_broker_clock_offset") == "false"
+
+        # Toggling compensation alone preserves current open_click_mode ("pair") and drops warning
+        comp_only = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "compensate_broker_clock_offset": "true"},
+            headers={"HX-Request": "true"},
+        )
+        assert comp_only.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_mode == "pair"
+        assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+        assert ledger.get_state("open_click_mode") == "pair"
+        assert ledger.get_state("compensate_broker_clock_offset") == "true"
+        assert UI_TEXT["diag_pair_host_center"][0] not in comp_only.text
 
         # Switch to in_page + compensation=true and verify audit log & live settings
         saved = admin_client.post(
@@ -1638,7 +1760,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert admin_client.app.state.services.settings.open_click_mode == "in_page"
         assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
 
-        audit_logs = admin_client.app.state.services.ledger.list_audit_logs()
+        audit_logs = ledger.list_audit_logs()
         updated_log = next(a for a in audit_logs if a.event == "execution_settings_updated")
         assert '"open_click_mode": "in_page"' in updated_log.details_json
         assert '"compensate_broker_clock_offset": true' in updated_log.details_json
@@ -1659,7 +1781,8 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
             alice_csrf = _login_client(alice_client, "alice", "AlicePass123!")
             alice_dash = alice_client.get("/")
             assert alice_dash.status_code == 200
-            assert 'id="exec-settings-form"' not in alice_dash.text
+            assert 'id="clock-comp-form"' not in alice_dash.text
+            assert 'action="/diagnostics/execution-settings"' not in alice_dash.text
             denied = alice_client.post(
                 "/diagnostics/execution-settings",
                 data={"csrf_token": alice_csrf, "open_click_mode": "single"},
