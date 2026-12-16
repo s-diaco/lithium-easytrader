@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.6.0...v0.6.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* prevent weak DOM error indicators from preempting broker API outcomes ([#41](https://github.com/s-diaco/lithium-easytrader/issues/41)) ([659dd9f](https://github.com/s-diaco/lithium-easytrader/commit/659dd9fce75cedd52101dbd6bbae54adf2125d98))
+
+
+### Documentation
+
+* add production VPS live market-hours test findings ([#39](https://github.com/s-diaco/lithium-easytrader/issues/39)) ([6c810e2](https://github.com/s-diaco/lithium-easytrader/commit/6c810e2cb1428a2f173789684f3d0f676ddd6ed1))
+
 ## [0.6.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.5.0...v0.6.0) (2026-12-16)
 
 

@@ -1,3 +1,3 @@
 """lithium-easytrader: Low-memory scheduled order executor for EasyTrader."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
