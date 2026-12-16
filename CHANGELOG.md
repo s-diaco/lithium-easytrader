@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.5.0...v0.6.0) (2026-12-16)
+
+
+### Features
+
+* add OMS server-time clock sync, order API outcome parsing, and UI timing settings ([#37](https://github.com/s-diaco/lithium-easytrader/issues/37)) ([f199ff4](https://github.com/s-diaco/lithium-easytrader/commit/f199ff4dcfcc1fff09422fd24746b6728dd20c97))
+
 ## [0.5.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.4.0...v0.5.0) (2026-12-16)
 
 
