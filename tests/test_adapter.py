@@ -4,6 +4,7 @@ import asyncio
 import functools
 import glob
 import http.server
+import json
 import os
 import threading
 import time
@@ -15,13 +16,14 @@ import pytest
 from lithium_easytrader.adapter import (
     EasyTraderAdapter,
     PrewarmResult,
+    _parse_oms_order_payload,
     is_auth_callback_url,
     is_login_redirect_url,
     normalize_numeric_text,
 )
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.browser import BrowserManager
-from lithium_easytrader.config import OrderInput, load_selectors
+from lithium_easytrader.config import OrderInput, SelectorsConfig, load_selectors
 from lithium_easytrader.ledger import Ledger
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -1410,6 +1412,238 @@ async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_pat
             serialized = json.dumps(list(outcome.http_responses))
             assert "secret" not in serialized
             assert "hidden" not in serialized
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+def test_parse_oms_order_payload_sanitized_outcomes() -> None:
+    rej = _parse_oms_order_payload(
+        {
+            "isSuccessful": False,
+            "id": "secret-order-id-123",
+            "message": "8701: ساعت مجاز ثبت سفارش از 08:45 تا 12:30 است. ",
+            "omsError": [
+                {
+                    "error": "8701: ساعت مجاز ثبت سفارش از 08:45 تا 12:30 است.",
+                    "code": 8701,
+                    "name": "OmsCustomError",
+                }
+            ],
+        },
+        status_code=200,
+    )
+    assert rej.status == "FAILED"
+    assert rej.selector == "api:order:OmsCustomError:8701"
+    assert "8701" in rej.text
+    assert rej.api_summary["isSuccessful"] is False
+    assert rej.api_summary["oms_errors"] == [{"code": 8701, "name": "OmsCustomError"}]
+    dumped_rej = json.dumps(rej.api_summary)
+    assert "id" not in rej.api_summary
+    assert "secret-order-id-123" not in dumped_rej
+    assert "secret-order-id-123" not in rej.text
+
+    ok = _parse_oms_order_payload(
+        {"isSuccessful": True, "id": "secret-acc-456", "message": "Registered", "omsError": []},
+        status_code=200,
+    )
+    assert ok.status == "SUBMITTED"
+    assert ok.selector == "api:order:http_200:ok"
+    assert "secret-acc-456" not in json.dumps(ok.api_summary)
+
+    # Ambiguous HTTP 5xx without explicit failure stays UNKNOWN (status=None)
+    assert _parse_oms_order_payload(None, status_code=502).status is None
+    assert _parse_oms_order_payload({}, status_code=504).status is None
+    assert _parse_oms_order_payload({"isSuccessful": False}, status_code=500).status == "FAILED"
+
+    # Explicit 4xx rejection
+    bad = _parse_oms_order_payload(None, status_code=400)
+    assert bad.status == "FAILED"
+    assert bad.selector == "api:order:http_400"
+
+
+def test_api_outcome_buffer_cursor_isolation_and_late_submitted() -> None:
+    from lithium_easytrader.adapter import _ApiOutcomeBuffer
+
+    buf = _ApiOutcomeBuffer(started_mono=time.perf_counter())
+    buf.first_click_cursor = buf.mark()
+    seq1 = buf.alloc_seq(101)
+    cursor_attempt2 = buf.mark()
+    assert cursor_attempt2 == 1
+
+    # Late rejection for attempt 1 must not fail attempt 2
+    buf.record(seq=seq1, status="FAILED", selector="api:order:OmsCustomError:8701", text="8701")
+    assert buf.evaluate(cursor_attempt2, prefer_submitted=False) is None
+
+    # Late acceptance from attempt 1 must immediately settle as SUBMITTED even on attempt 2's poll
+    buf_ok = _ApiOutcomeBuffer(started_mono=time.perf_counter())
+    buf_ok.first_click_cursor = buf_ok.mark()
+    s1 = buf_ok.alloc_seq(201)
+    cur2 = buf_ok.mark()
+    buf_ok.record(seq=s1, status="SUBMITTED", selector="api:order:http_200:ok", text="ok")
+    res = buf_ok.evaluate(cur2, prefer_submitted=False)
+    assert res is not None
+    assert res[0] == ("SUBMITTED", "api:order:http_200:ok", "ok")
+
+
+@pytest.mark.asyncio
+async def test_chromium_order_api_json_outcome_and_prewarm_server_time(tmp_path) -> None:
+    """Real Chromium validates prewarm oms_server_time and API JSON 8701 retry -> SUBMITTED."""
+    from dataclasses import asdict
+    from types import SimpleNamespace
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html = b"""<!doctype html><html><body>
+    <div id="auth">ready</div>
+    <button id="buy" type="button">Buy</button>
+    <input id="qty" type="text">
+    <input id="price" type="text">
+    <button id="send" type="button">Send</button>
+    <script>
+      fetch('/easy/api/account/server-time/' + Date.now()).catch(() => {});
+      let hits = 0;
+      document.querySelector('#send').addEventListener('click', () => {
+        hits += 1;
+        fetch('/core/api/v2/order?token=hidden-qs', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({attempt: hits, token: 'hidden-req-tok'}),
+        }).catch(() => {});
+      });
+    </script></body></html>"""
+
+    post_calls = {"n": 0}
+
+    class _OmsHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/easy/api/account/server-time/"):
+                body = b'{"diff": 123, "serverTimestamp": 1771305000123}'
+                ctype = "application/json"
+            else:
+                body = html
+                ctype = "text/html; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            post_calls["n"] += 1
+            if post_calls["n"] == 1:
+                body = json.dumps(
+                    {
+                        "isSuccessful": False,
+                        "id": "secret-id-1",
+                        "message": "8701: ساعت مجاز ثبت سفارش",
+                        "omsError": [
+                            {
+                                "code": 8701,
+                                "name": "OmsCustomError",
+                                "error": "8701: ساعت مجاز",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+            else:
+                body = json.dumps(
+                    {
+                        "isSuccessful": True,
+                        "id": "secret-order-id-999",
+                        "message": "registered",
+                        "omsError": [],
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OmsHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            trade_url=f"http://127.0.0.1:{port}/",
+            authenticated_indicators=["#auth"],
+            buy_tab=["#buy"],
+            quantity_input=["#qty"],
+            price_input=["#price"],
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=1000,
+            confirm_poll_ms=20,
+        ),
+        tmp_path / "shots",
+    )
+    fake_order = SimpleNamespace(
+        user_id=1,
+        order_key="api-e2e-1",
+        symbol="\u0641\u0648\u0644\u0627\u062f",
+        side="buy",
+        quantity=10,
+        price=5000,
+    )
+    try:
+        async with browser.page_lease() as page:
+            prepared = await adapter.prewarm_order(page, fake_order)
+            assert prepared.oms_server_time is not None
+            assert prepared.oms_server_time["status"] == 200
+            assert prepared.oms_server_time["diff_ms"] == 123.0
+            assert prepared.oms_server_time["server_timestamp_ms"] == 1771305000123
+
+            outcome = await adapter.execute_prepared_order(
+                page,
+                fake_order,
+                effective_dry_run=False,
+                prepared=prepared,
+                retry_max_attempts=3,
+                retry_window_ms=3000,
+                retry_interval_ms=300,
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            first, second = outcome.attempt_timings
+            assert first.outcome == "FAILED"
+            assert first.evidence_source == "broker_api"
+            assert first.matched_selector == "api:order:OmsCustomError:8701"
+            assert second.outcome == "SUBMITTED"
+            assert second.evidence_source == "broker_api"
+            assert second.matched_selector == "api:order:http_200:ok"
+
+            assert len(outcome.http_responses) == 2
+            assert outcome.http_responses[0]["path"] == "/core/api/v2/order"
+            assert outcome.http_responses[0]["isSuccessful"] is False
+            assert outcome.http_responses[0]["oms_errors"] == [
+                {"code": 8701, "name": "OmsCustomError"}
+            ]
+            assert outcome.http_responses[1]["isSuccessful"] is True
+
+            serialized = json.dumps(
+                {
+                    "http": list(outcome.http_responses),
+                    "timings": [asdict(t) for t in outcome.attempt_timings],
+                }
+            )
+            assert "secret-order-id-999" not in serialized
+            assert "secret-id-1" not in serialized
+            assert "hidden-req-tok" not in serialized
+            assert "hidden-qs" not in serialized
     finally:
         await browser.shutdown()
         server.shutdown()

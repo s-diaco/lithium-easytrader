@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -21,6 +22,11 @@ TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 STA_UNSYNC = 0x0040
 # Shared freshness for Comp apply + coarse-vs-edge ledger protection (seconds).
 BROKER_CLOCK_STATUS_FRESHNESS_S = 1800
+DEFAULT_EASYTRADER_SERVER_TIME_URL = (
+    "https://api-mts.orbis.easytrader.ir/easy/api/account/server-time"
+)
+BrokerClockSource = Literal["oms-server-time", "http-date-edge", "http-date", "unavailable"]
+HIGH_PRECISION_CLOCK_SOURCES = ("oms-server-time", "http-date-edge")
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,11 +42,11 @@ class ClockSyncStatus:
 
 @dataclass(frozen=True, slots=True)
 class BrokerClockStatus:
-    """Represents measured clock offset between local host and EasyTrader HTTP server."""
+    """Represents measured clock offset between local host and EasyTrader server."""
 
     offset_ms: float | None
     rtt_ms: float | None
-    source: Literal["http-date", "http-date-edge", "unavailable"]
+    source: BrokerClockSource
     checked_at: str
     warning: str | None = None
 
@@ -295,16 +301,85 @@ async def _probe_http_date_once(
     return broker_dt, offset_ms, rtt_ms, local_mid_epoch
 
 
+def resolve_broker_server_time_url(base_url: str, configured_url: str = "") -> str | None:
+    """Resolve the EasyTrader millisecond server-time endpoint, or None to disable."""
+    raw = configured_url.strip()
+    if raw.lower() in ("off", "none", "false", "disabled"):
+        return None
+    if raw:
+        return raw
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if host == "easytrader.ir" or host.endswith(".easytrader.ir"):
+        return DEFAULT_EASYTRADER_SERVER_TIME_URL
+    return None
+
+
+async def _probe_oms_server_time_once(
+    client: httpx.AsyncClient, server_time_url: str
+) -> tuple[float, float] | None:
+    """Probe EasyTrader OMS millisecond server-time endpoint -> (offset_ms, rtt_ms)."""
+    t0_mono = time.perf_counter()
+    t0_utc = datetime.now(UTC)
+    client_ms = int(t0_utc.timestamp() * 1000)
+    resp = await client.get(
+        f"{server_time_url.rstrip('/')}/{client_ms}",
+        headers={"Accept": "application/json"},
+    )
+    t1_mono = time.perf_counter()
+    rtt_ms = (t1_mono - t0_mono) * 1000.0
+    if resp.status_code != 200 or rtt_ms <= 0:
+        return None
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        return None
+    raw_ts = payload.get("serverTimestamp")
+    if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+        return None
+    server_ts = float(raw_ts)
+    if not math.isfinite(server_ts) or server_ts <= 1_500_000_000_000.0:
+        return None
+    local_mid_ms = t0_utc.timestamp() * 1000.0 + (rtt_ms / 2.0)
+    return server_ts - local_mid_ms, rtt_ms
+
+
 async def measure_broker_clock_offset(
     url: str,
     *,
     timeout_s: float = 3.0,
     sample_second_edge: bool = False,
+    server_time_url: str | None = None,
 ) -> BrokerClockStatus:
-    """Measure local vs EasyTrader HTTP Date offset (positive means broker is ahead)."""
+    """Measure local vs EasyTrader offset (prefers 1ms OMS server-time, falls back to HTTP Date)."""
     checked_at = now_tehran().isoformat()
+    if server_time_url is None:
+        st_url = resolve_broker_server_time_url(url, "")
+    elif not server_time_url.strip():
+        st_url = None
+    else:
+        st_url = resolve_broker_server_time_url(url, server_time_url)
     try:
         async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as client:
+            if st_url is not None:
+                st_samples: list[tuple[float, float]] = []
+                for _ in range(3):
+                    try:
+                        st_probe = await _probe_oms_server_time_once(client, st_url)
+                    except Exception:
+                        st_probe = None
+                    if st_probe is None:
+                        break
+                    st_samples.append(st_probe)
+                if st_samples:
+                    warm_st = st_samples[1:] if len(st_samples) > 1 else st_samples
+                    best_st_offset, best_st_rtt = min(warm_st, key=lambda item: item[1])
+                    return BrokerClockStatus(
+                        offset_ms=round(best_st_offset, 2),
+                        rtt_ms=round(best_st_rtt, 2),
+                        source="oms-server-time",
+                        checked_at=now_tehran().isoformat(),
+                        warning=None,
+                    )
+
             samples: list[tuple[datetime, float, float, float]] = []
             for _ in range(3):
                 probe = await _probe_http_date_once(client, url)

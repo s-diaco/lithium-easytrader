@@ -197,6 +197,7 @@ class Settings(BaseSettings):
     artifacts_dir: Path = Path("artifacts")
     selectors_file: Path = Path("selectors.yaml")
     broker_base_url: str = "https://d.easytrader.ir/"
+    broker_server_time_url: str = ""
 
     dashboard_username: str = "admin"
     dashboard_password_hash: str = ""

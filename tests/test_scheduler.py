@@ -2243,3 +2243,86 @@ async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, mo
     assert summary["http_responses"] == [{"method": "POST", "path": "/api/orders", "status": 200}]
 
 
+async def test_scheduler_oms_server_time_open_edge_and_prewarm_audit(tmp_path, monkeypatch):
+    """Pre-open OMS server-time samples propagate source='oms-server-time' & prewarm logs."""
+    scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.broker_server_time_url = "https://mock-st.local/easy/api/account/server-time"
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 500
+
+    readings = [(110.0, 18.0), (114.0, 20.0), (112.0, 19.0), (114.0, 19.0), (110.0, 900.0)]
+    calls: list[dict] = []
+
+    async def fake_measure(url, *, sample_second_edge=False, server_time_url=None):
+        calls.append({"url": url, "edge": sample_second_edge, "st_url": server_time_url})
+        offset_ms, rtt_ms = readings[len(calls) - 1]
+        return BrokerClockStatus(
+            offset_ms, rtt_ms, "oms-server-time", now_tehran().isoformat(), None
+        )
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.measure_broker_clock_offset", fake_measure)
+    now = now_tehran()
+    future = now + timedelta(seconds=90)
+    await scheduler._maybe_sample_open_edge(future, now)
+
+    assert len(calls) == 5
+    assert all(c["st_url"] == scheduler.settings.broker_server_time_url for c in calls)
+    edge = scheduler._open_edges[future.isoformat()]
+    assert edge.source == "oms-server-time"
+
+    edge_log = next(
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "open_edge_average_ready"
+    )
+    edge_details = json.loads(edge_log.details_json)
+    assert edge_details["source"] == "oms-server-time"
+    assert edge_details["offset_ms"] == 112.5
+
+    resolved_details: dict = {}
+    scheduler._resolve_effective_target(future, resolved_details)
+    assert resolved_details["source"] == "oms-server-time"
+    assert resolved_details["applied_ms"] == 112.5
+
+    class PrewarmTimeAdapter(FakeAdapter):
+        async def prewarm_order(self, page, order_arg):
+            _ = (page, order_arg)
+            return PrewarmResult(
+                screenshot_name="pw.png",
+                submit_selector="#send",
+                outcome_ready=True,
+                oms_server_time={"status": 200, "diff_ms": 112.0, "server_timestamp_ms": 123456789},
+            )
+
+    scheduler.adapter = PrewarmTimeAdapter()
+    scheduler.ledger.import_orders(
+        order.user_id,
+        [
+            OrderInput(
+                order_id="prewarm-st",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=1000,
+                execute_at=now + timedelta(seconds=1),
+                dry_run=True,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    pw_order = scheduler.ledger.get_order(order.user_id, "prewarm-st")
+    assert pw_order is not None
+    await scheduler._execute_order_lifecycle(pw_order)
+    pw_log = next(
+        a
+        for a in scheduler.ledger.list_audit_logs()
+        if a.order_key == "prewarm-st" and a.event == "order_prewarmed"
+    )
+    pw_details = json.loads(pw_log.details_json)
+    assert pw_details["oms_server_time"] == {
+        "status": 200,
+        "diff_ms": 112.0,
+        "server_timestamp_ms": 123456789,
+    }
+
+

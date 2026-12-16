@@ -19,6 +19,7 @@ from .config import Settings
 from .ledger import Ledger, OrderRecord
 from .notifier import Notifier
 from .timeutil import (
+    HIGH_PRECISION_CLOCK_SOURCES,
     BrokerClockStatus,
     ClockSyncStatus,
     average_edge_samples,
@@ -50,11 +51,12 @@ OPEN_CLICK_ARM_LEAD_MS = 40
 
 @dataclass(frozen=True, slots=True)
 class OpenEdgeAverage:
-    """Averaged http-date-edge checks taken before one open instant."""
+    """Averaged pre-open clock/RTT checks taken before one open instant."""
 
     sampled_at: datetime
     offset_ms: float
     rtt_ms: float
+    source: str = "http-date-edge"
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,16 +287,24 @@ class OrderScheduler:
         return result
 
     async def probe_broker_clock(self, *, precise: bool = False) -> BrokerClockStatus:
-        """Measure local vs d.easytrader.ir HTTP Date offset and store in ledger.
+        """Measure local vs broker server clock offset and store in ledger.
 
         A dashboard Probe is a check. Opening clicks use the scheduler's own
         pre-open edge average, not this stored sample. Coarse probes never
-        displace a fresh ``http-date-edge`` sample in the ledger.
+        displace a fresh high-precision sample in the ledger.
         """
-        status = await measure_broker_clock_offset(
-            self.settings.broker_base_url,
-            sample_second_edge=precise,
-        )
+        st_url = self.settings.broker_server_time_url.strip()
+        if st_url:
+            status = await measure_broker_clock_offset(
+                self.settings.broker_base_url,
+                sample_second_edge=precise,
+                server_time_url=st_url,
+            )
+        else:
+            status = await measure_broker_clock_offset(
+                self.settings.broker_base_url,
+                sample_second_edge=precise,
+            )
         stored, _wrote = self.ledger.set_broker_clock_status(status)
         if status.offset_ms is not None:
             self._last_broker_clock_mono = time.monotonic()
@@ -371,6 +381,8 @@ class OrderScheduler:
         """Several edge round-trips. One stalled sample must not set the gap."""
         key = open_at.isoformat()
         readings: list[tuple[float, float]] = []
+        sources: list[str] = []
+        st_url = self.settings.broker_server_time_url.strip()
         try:
             async with self._open_edge_sem:
                 if self._stop_event.is_set() or key in self._open_edges:
@@ -380,17 +392,25 @@ class OrderScheduler:
                 for _ in range(OPEN_EDGE_PROBES):
                     if self._stop_event.is_set():
                         break
-                    status = await measure_broker_clock_offset(
-                        self.settings.broker_base_url,
-                        sample_second_edge=True,
-                    )
+                    if st_url:
+                        status = await measure_broker_clock_offset(
+                            self.settings.broker_base_url,
+                            sample_second_edge=True,
+                            server_time_url=st_url,
+                        )
+                    else:
+                        status = await measure_broker_clock_offset(
+                            self.settings.broker_base_url,
+                            sample_second_edge=True,
+                        )
                     if (
-                        status.source == "http-date-edge"
+                        status.source in HIGH_PRECISION_CLOCK_SOURCES
                         and status.offset_ms is not None
                         and status.rtt_ms is not None
                         and status.rtt_ms > 0
                     ):
                         readings.append((float(status.offset_ms), float(status.rtt_ms)))
+                        sources.append(status.source)
                 kept = filter_edge_samples(readings)
                 raw_samples = [
                     {"offset_ms": round(o, 2), "rtt_ms": round(r, 2)} for o, r in readings
@@ -417,11 +437,17 @@ class OrderScheduler:
                     )
                     return
                 offset_ms, rtt_ms = averaged
+                edge_source = (
+                    "oms-server-time"
+                    if sources and sources.count("oms-server-time") * 2 >= len(sources)
+                    else "http-date-edge"
+                )
                 sampled_at = now_tehran()
                 self._open_edges[key] = OpenEdgeAverage(
                     sampled_at=sampled_at,
                     offset_ms=offset_ms,
                     rtt_ms=rtt_ms,
+                    source=edge_source,
                 )
                 self.ledger.add_audit_log(
                     "open_edge_average_ready",
@@ -429,6 +455,7 @@ class OrderScheduler:
                     details={
                         "open_at": key,
                         "sampled_at": sampled_at.isoformat(),
+                        "source": edge_source,
                         "offset_ms": round(offset_ms, 2),
                         "rtt_ms": round(rtt_ms, 2),
                         "one_way_ms": round(rtt_ms / 2.0, 2),
@@ -466,7 +493,7 @@ class OrderScheduler:
                 clamped_ms=0.0,
                 applied_ms=0.0,
                 advance_suppressed=False,
-                source="http-date-edge" if raw else None,
+                source=raw.source if raw else None,
                 checked_at=raw.sampled_at.isoformat() if raw else None,
                 rtt_ms=raw.rtt_ms if raw else None,
                 reason=(
@@ -848,16 +875,19 @@ class OrderScheduler:
                     return
 
                 self.ledger.mark_prewarmed(uid, okey, prewarm_shot)
+                prewarm_details: dict[str, object] = {
+                    "dry_run": effective_dry_run,
+                    "screenshot": prewarm_shot,
+                    "broker_offset_applied_ms": applied_offset_ms,
+                    "clock_health": clock_details,
+                }
+                if prepared is not None and prepared.oms_server_time is not None:
+                    prewarm_details["oms_server_time"] = dict(prepared.oms_server_time)
                 self.ledger.add_audit_log(
                     "order_prewarmed",
                     user_id=uid,
                     order_key=okey,
-                    details={
-                        "dry_run": effective_dry_run,
-                        "screenshot": prewarm_shot,
-                        "broker_offset_applied_ms": applied_offset_ms,
-                        "clock_health": clock_details,
-                    },
+                    details=prewarm_details,
                 )
                 await self._notify_user(
                     uid,

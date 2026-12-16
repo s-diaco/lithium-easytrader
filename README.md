@@ -176,20 +176,26 @@ proceed and record clock health. This is an admission check at prewarm, not
 continuous monitoring or proof that the broker's clock agrees with the host.
 Reported clock errors are estimates, not guaranteed error bounds.
 
-HTTP `Date` is a web-server clock observation, **not an exchange admission clock**.
-A few minutes before the order's open, the scheduler runs several
-`http-date-edge` round-trip checks, drops round-trip stalls and offset outliers,
+For `*.easytrader.ir` hosts, `BROKER_SERVER_TIME_URL` defaults to the OMS
+millisecond server-time endpoint
+(`https://api-mts.orbis.easytrader.ir/easy/api/account/server-time/<epoch_ms>`,
+returning 1 ms `oms-server-time` samples, or set `"off"` to disable) and
+seamlessly falls back to HTTP `Date` (`http-date-edge` / `http-date`). HTTP
+`Date` is a web-server clock observation, **not an exchange admission clock**.
+A few minutes before the order's open, the scheduler runs several pre-open
+round-trip checks, drops round-trip stalls and offset outliers,
 and averages the rest. Only samples from that pre-open window
-place the opening clicks. A dashboard **Probe Broker Clock** remains a check:
+place the opening clicks. Pre-warm also passively logs `oms_server_time` when
+observed in `order_prewarmed`. A dashboard **Probe Broker Clock** remains a check:
 it still stores a ledger sample, and a coarse `http-date` probe still cannot
-overwrite a fresh edge sample there, but the order does not read that sample.
+overwrite a fresh high-precision sample there, but the order does not read that sample.
 The batch runs in the background, not on the scheduler loop, and it is skipped
 when too little time remains before the open. A failed batch is tried once
 more and logged as a warning.
 
 `COMPENSATE_BROKER_CLOCK_OFFSET` (default `false`) is **always respected** across
 all `OPEN_CLICK_MODE` values and is never silently overridden. When it is
-enabled and a fresh pre-open `http-date-edge` average exists, `center_at` is
+enabled and a fresh pre-open `oms-server-time` or `http-date-edge` average exists, `center_at` is
 shifted by the clamped offset; otherwise `center_at` stays on the host clock
 (`execute_at`). Positive offset advances, negative delays. Average Playwright
 click latency is not subtracted.
@@ -207,6 +213,10 @@ orders (`single` by default):
   average has `rtt <= 500 ms`; otherwise it falls back safely to a single click
   with `open_click_fallback_reason` recorded. Further submit attempts beyond the
   opening click(s) still wait on `retry_interval_ms` (`>= 300 ms`).
+
+Admins can inspect and update `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET`
+live in the Dashboard **Diagnostics** tab under **Execution timing settings**; changes
+apply immediately to upcoming orders and persist across restarts in SQLite `app_state`.
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
@@ -247,9 +257,14 @@ of a pre-open or duplicate click and should be verified on a live session before
 relying on it, as both clicks could be accepted if the broker does not
 deduplicate them. Later retries still do not overlap.
 
-The adapter arms a bounded DOM mutation journal during prewarm. The actual submit
-click starts a new evidence generation. Fresh notifications—including reused
-nodes and short-lived contextual CSS notifications—can be retained while the
+For live orders, `POST /core/api/v2/order` JSON responses are parsed asynchronously
+(`evidence_source="broker_api"`) for `isSuccessful`, `omsError[].code`/`name`, and
+truncated `message` as authoritative acceptance/rejection evidence (never logging IDs,
+tokens, cookies, auth headers, or request payloads). HTTP `5xx` responses without
+explicit JSON `isSuccessful: false` or `omsError` stay `UNKNOWN` and are never
+auto-retried. Alongside API evidence, the adapter arms a bounded DOM mutation journal
+during prewarm. The actual submit click starts a new evidence generation. Fresh
+notifications—including reused nodes and short-lived contextual CSS notifications—can be retained while the
 click/confirmation call is still running. Unchanged pre-existing messages are
 ignored. Native Playwright text selectors remain supported as a bounded fallback;
 a contextual `CSS:has-text('literal')` subset is also observed in-browser.
@@ -264,11 +279,13 @@ Inspect structured `open_edge_average_ready`, `broker_clock_probed`,
 the dashboard **Activity** panel or admin CSV export (`/activity/export`).
 They distinguish scheduler claim drift from first click-call drift and include
 phase durations, click-call gaps, dispatch method, button-disable transitions,
-matched selector and truncated matched text, up to 8 observed DOM signals with
+matched selector and truncated matched text, up to 8 observed DOM/API signals with
 post-click elapsed times, retry-window remaining, non-sensitive mutating HTTP
 request/response metadata (host, path without query strings, status, `Date`
-header, and response RTT), and reason codes. Examples include
-`fresh_indicator`, `no_fresh_signal`, `weak_error_indicator`,
+header, response RTT, `isSuccessful`, `oms_errors`, and truncated `message`),
+and reason codes. Examples include
+`fresh_indicator`, `broker_api_accepted`, `broker_api_rejected`,
+`no_fresh_signal`, `weak_error_indicator`,
 `conflicting_or_overflowed_evidence`, `observer_unavailable`,
 `click_call_exception`, `retry_aborted`, and `retry_window_expired`.
 
@@ -279,7 +296,7 @@ Diagnostic audit records are persisted after order finalization, so their
 `observed_at`/captured timestamps—not the later audit creation time—describe the
 event. Buffered diagnostics may be lost on a process crash; durable ledger claims
 and UNKNOWN recovery remain the execution safeguards. Request/response bodies,
-cookies, auth headers, and query strings are not logged.
+order/account IDs, cookies, auth headers, and query strings are not persisted.
 
 ### Browser resources
 

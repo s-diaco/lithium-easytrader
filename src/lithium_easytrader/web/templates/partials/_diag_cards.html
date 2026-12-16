@@ -42,6 +42,7 @@
   <dl class="kvs">
     {{ row(t.safety_force_dry, t.on if settings.force_dry_run else t.off, 'warn' if settings.force_dry_run else '') }}
     {{ row(t.safety_open_click, t['open_click_' ~ settings.open_click_mode], 'warn' if settings.open_click_mode == 'pair' else '') }}
+    {{ row(t.safety_clock_comp, t.on if settings.compensate_broker_clock_offset else t.off, 'warn' if settings.compensate_broker_clock_offset else '') }}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}
     {{ row(t.safety_browser, t.browser_running if browser_running else t.browser_idle, 'ok' if browser_running else '') }}

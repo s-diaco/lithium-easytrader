@@ -1,5 +1,6 @@
 import email.utils
 import http.server
+import json
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -7,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from lithium_easytrader.timeutil import (
+    DEFAULT_EASYTRADER_SERVER_TIME_URL,
     TEHRAN_TZ,
     check_clock_sync,
     measure_broker_clock_offset,
     normalize_symbol_key,
     parse_execute_at,
+    resolve_broker_server_time_url,
     to_epoch_ms,
 )
 
@@ -89,3 +92,94 @@ async def test_measure_broker_clock_offset_fast_and_edge() -> None:
     assert down.source == "unavailable"
     assert down.offset_ms is None
     assert (time.perf_counter() - t0) < 2.0
+
+
+def test_resolve_broker_server_time_url() -> None:
+    assert (
+        resolve_broker_server_time_url("https://d.easytrader.ir/")
+        == DEFAULT_EASYTRADER_SERVER_TIME_URL
+    )
+    assert (
+        resolve_broker_server_time_url("https://easytrader.ir/")
+        == DEFAULT_EASYTRADER_SERVER_TIME_URL
+    )
+    assert resolve_broker_server_time_url("http://127.0.0.1:8080/") is None
+    assert resolve_broker_server_time_url("https://d.easytrader.ir/", "off") is None
+    assert resolve_broker_server_time_url("https://d.easytrader.ir/", "DISABLED") is None
+    assert (
+        resolve_broker_server_time_url("http://127.0.0.1:8080/", "https://custom.local/st")
+        == "https://custom.local/st"
+    )
+
+
+@pytest.mark.asyncio
+async def test_measure_broker_clock_offset_oms_server_time_and_fallback() -> None:
+    simulated_skew_ms = 185.0
+    state = {"mode": "ok"}
+
+    class _OmsClockHandler(http.server.BaseHTTPRequestHandler):
+        def _send_date_headers(self, status: int, body: bytes, ctype: str = "text/plain") -> None:
+            broker_now = datetime.now(UTC) + timedelta(milliseconds=simulated_skew_ms)
+            self.send_response_only(status)
+            self.send_header("Date", email.utils.format_datetime(broker_now, usegmt=True))
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._send_date_headers(200, b"")
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/easy/api/account/server-time/"):
+                if state["mode"] == "error":
+                    self._send_date_headers(503, b"unavailable")
+                    return
+                if state["mode"] == "malformed":
+                    self._send_date_headers(200, b'{"serverTimestamp": "bad"}', "application/json")
+                    return
+                server_ts = int(datetime.now(UTC).timestamp() * 1000 + simulated_skew_ms)
+                payload = json.dumps({"diff": int(simulated_skew_ms), "serverTimestamp": server_ts})
+                self._send_date_headers(200, payload.encode(), "application/json")
+                return
+            self._send_date_headers(200, b"ok")
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            _ = format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OmsClockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}/"
+        st_url = f"http://127.0.0.1:{port}/easy/api/account/server-time"
+
+        fast = await measure_broker_clock_offset(
+            base_url, sample_second_edge=False, server_time_url=st_url
+        )
+        assert fast.source == "oms-server-time"
+        assert fast.offset_ms is not None and 100.0 <= fast.offset_ms <= 280.0
+        assert fast.rtt_ms is not None and fast.rtt_ms > 0
+
+        edge = await measure_broker_clock_offset(
+            base_url, sample_second_edge=True, server_time_url=st_url
+        )
+        assert edge.source == "oms-server-time"
+        assert edge.offset_ms is not None and 100.0 <= edge.offset_ms <= 280.0
+
+        state["mode"] = "error"
+        fb_fast = await measure_broker_clock_offset(
+            base_url, sample_second_edge=False, server_time_url=st_url
+        )
+        assert fb_fast.source == "http-date"
+
+        state["mode"] = "malformed"
+        fb_edge = await measure_broker_clock_offset(
+            base_url, sample_second_edge=True, server_time_url=st_url
+        )
+        assert fb_edge.source == "http-date-edge"
+    finally:
+        server.shutdown()
+        server.server_close()

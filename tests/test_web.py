@@ -1594,3 +1594,81 @@ def test_activity_export_csv_includes_broker_probes_edge_averages_and_telemetry(
         server.shutdown()
         server.server_close()
 
+
+def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Path) -> None:
+    admin_client, _settings = _make_client(tmp_path)
+    with admin_client:
+        admin_csrf = _login_client(admin_client, "admin", "TestPass1234!")
+        dash = admin_client.get("/")
+        assert dash.status_code == 200
+        assert 'id="exec-settings-form"' in dash.text
+        assert UI_TEXT["safety_clock_comp"][0] in dash.text
+
+        bad = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_mode": "triple"},
+            headers={"HX-Request": "true"},
+        )
+        assert bad.status_code == 422
+        assert TRANSLATIONS["en"]["flash_exec_mode_invalid"] in bad.text
+
+        # Toggle to pair without compensation -> shows OOB pair host-clock warning
+        pair_resp = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_mode": "pair"},
+            headers={"HX-Request": "true"},
+        )
+        assert pair_resp.status_code == 200
+        assert TRANSLATIONS["en"]["flash_exec_settings_saved"] in pair_resp.text
+        assert UI_TEXT["open_click_pair"][0] in pair_resp.text
+        assert UI_TEXT["diag_pair_host_center"][0] in pair_resp.text
+
+        # Switch to in_page + compensation=true and verify audit log & live settings
+        saved = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={
+                "csrf_token": admin_csrf,
+                "open_click_mode": "in_page",
+                "compensate_broker_clock_offset": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert saved.status_code == 200
+        assert UI_TEXT["open_click_in_page"][0] in saved.text
+        assert admin_client.app.state.services.settings.open_click_mode == "in_page"
+        assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+
+        audit_logs = admin_client.app.state.services.ledger.list_audit_logs()
+        updated_log = next(a for a in audit_logs if a.event == "execution_settings_updated")
+        assert '"open_click_mode": "in_page"' in updated_log.details_json
+        assert '"compensate_broker_clock_offset": true' in updated_log.details_json
+
+        # Non-admin user cannot view the form or call the endpoint
+        admin_client.post(
+            "/admin/users",
+            data={
+                "csrf_token": admin_csrf,
+                "username": "alice",
+                "password": "AlicePass123!",
+                "role": "user",
+            },
+            headers={"HX-Request": "true"},
+        )
+        alice_client = TestClient(admin_client.app)
+        with alice_client:
+            alice_csrf = _login_client(alice_client, "alice", "AlicePass123!")
+            alice_dash = alice_client.get("/")
+            assert alice_dash.status_code == 200
+            assert 'id="exec-settings-form"' not in alice_dash.text
+            denied = alice_client.post(
+                "/diagnostics/execution-settings",
+                data={"csrf_token": alice_csrf, "open_click_mode": "single"},
+            )
+            assert denied.status_code == 403
+
+    # Simulated restart with default env settings still applies persisted SQLite overrides
+    restarted_client, _ = _make_client(tmp_path)
+    with restarted_client:
+        assert restarted_client.app.state.services.settings.open_click_mode == "in_page"
+        assert restarted_client.app.state.services.settings.compensate_broker_clock_offset is True
+

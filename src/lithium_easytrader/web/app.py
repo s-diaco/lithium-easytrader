@@ -85,6 +85,13 @@ class AppServices:
         self.settings.ensure_directories()
         self.secret = self.settings.effective_session_secret()
         self.ledger = Ledger(self.settings.db_path)
+        runtime_exec = self.ledger.get_runtime_execution_settings()
+        if "open_click_mode" in runtime_exec:
+            self.settings.open_click_mode = runtime_exec["open_click_mode"]
+        if "compensate_broker_clock_offset" in runtime_exec:
+            self.settings.compensate_broker_clock_offset = runtime_exec[
+                "compensate_broker_clock_offset"
+            ]
         bootstrap_user = self.ledger.bootstrap_env_admin(
             self.settings.dashboard_username,
             self.settings.dashboard_password_hash,
@@ -1271,6 +1278,56 @@ def create_app(
                 dashboard_context(request, user, flash=flash),
             )
         return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/diagnostics/execution-settings")
+    async def update_execution_settings_route(
+        request: Request,
+        user: AdminCsrfUser,
+        open_click_mode: str = Form("single"),
+        compensate_broker_clock_offset: str = Form(""),
+    ) -> Response:
+        lang = _request_lang(request)
+        mode = open_click_mode.strip().lower()
+        if mode not in ("single", "in_page", "pair"):
+            flash = ("error", format_text(lang, "flash_exec_mode_invalid"))
+            if _is_htmx(request):
+                return templates.TemplateResponse(
+                    request,
+                    "partials/status.html",
+                    dashboard_context(request, user, flash=flash),
+                    status_code=422,
+                )
+            return RedirectResponse(url="/#diag", status_code=303)
+
+        chosen_mode = (
+            "in_page" if mode == "in_page" else ("pair" if mode == "pair" else "single")
+        )
+        comp = compensate_broker_clock_offset.strip().lower() in ("true", "1", "on", "yes")
+        services.ledger.set_runtime_execution_settings(
+            open_click_mode=chosen_mode,
+            compensate_broker_clock_offset=comp,
+        )
+        services.settings.open_click_mode = chosen_mode
+        services.settings.compensate_broker_clock_offset = comp
+        services.scheduler.notify_changed()
+        services.ledger.add_audit_log(
+            "execution_settings_updated",
+            user_id=user.id,
+            level="INFO",
+            details={
+                "by": user.username,
+                "open_click_mode": chosen_mode,
+                "compensate_broker_clock_offset": comp,
+            },
+        )
+        flash = ("success", format_text(lang, "flash_exec_settings_saved"))
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/status.html",
+                dashboard_context(request, user, flash=flash),
+            )
+        return RedirectResponse(url="/#diag", status_code=303)
 
     @app.post("/diagnostics/selectors")
     async def verify_selectors_route(
