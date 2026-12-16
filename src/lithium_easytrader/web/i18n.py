@@ -20,6 +20,8 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_broker_clock_ok": "Broker clock offset: {offset:+.1f} ms (RTT {rtt:.1f} ms, {source}).",
         "flash_cur_pw_wrong": "Current password is incorrect.",
         "flash_delete_locked": "Cannot delete locked order {order_key!r}.",
+        "flash_exec_mode_invalid": "Invalid open click mode.",
+        "flash_exec_settings_saved": "Execution timing settings saved and applied.",
         "flash_import_failed": "Import failed: {exc}",
         "flash_import_ok": "Imported: {inserted} inserted, {updated} updated, {skipped} skipped (locked).",
         "flash_import_pacing_warn": "Imported: {inserted} inserted, {updated} updated, {skipped} skipped (locked). Note: {conflicts} order(s) overlap within {min_ms} ms on the same symbol and will auto-space.",
@@ -77,6 +79,8 @@ TRANSLATIONS: dict[LangCode, dict[str, str]] = {
         "flash_broker_clock_ok": "اختلاف ساعت کارگزاری: {offset:+.1f} میلی‌ثانیه (RTT {rtt:.1f} ms، {source}).",
         "flash_cur_pw_wrong": "رمز عبور فعلی نادرست است.",
         "flash_delete_locked": "امکان حذف سفارش قفل‌شده «{order_key}» وجود ندارد.",
+        "flash_exec_mode_invalid": "حالت کلیک گشایش نامعتبر است.",
+        "flash_exec_settings_saved": "تنظیمات زمان‌بندی اجرا ذخیره و اعمال شد.",
         "flash_import_failed": "درون‌ریزی فایل ناموفق بود: {exc}",
         "flash_import_ok": "درون‌ریزی انجام شد: {inserted} ثبت، {updated} به‌روزرسانی، {skipped} ردشده (قفل‌شده).",
         "flash_import_pacing_warn": "درون‌ریزی انجام شد: {inserted} ثبت، {updated} به‌روزرسانی، {skipped} ردشده (قفل‌شده). توجه: {conflicts} سفارش روی یک نماد هم‌پوشانی کمتر از {min_ms} میلی‌ثانیه دارند و به‌صورت خودکار فاصله‌گذاری می‌شوند.",
@@ -163,6 +167,7 @@ _FA_KNOWN_DETAILS: dict[str, str] = {
         "سرویس timedatectl همگام‌سازی NTP را غیرفعال گزارش می‌دهد"
     ),
     "unavailable": "نامشخص",
+    "oms-server-time": "زمان میلی‌ثانیه‌ای OMS",
     "http-date": "سربرگ HTTP Date",
     "http-date-edge": "مرز ثانیه HTTP Date",
     "Broker HTTP response did not include a valid Date header": (

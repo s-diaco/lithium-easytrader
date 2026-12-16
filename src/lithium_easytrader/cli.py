@@ -382,8 +382,13 @@ def cmd_check_clock(
         f"Host NTP:     sync={ntp.synchronized} source={ntp.source} "
         f"offset_ms={ntp.offset_ms} warn={ntp.warning}"
     )
+    st_cfg = settings.broker_server_time_url.strip()
     broker = asyncio.run(
-        measure_broker_clock_offset(settings.broker_base_url, sample_second_edge=precise)
+        measure_broker_clock_offset(
+            settings.broker_base_url,
+            sample_second_edge=precise,
+            server_time_url=st_cfg or None,
+        )
     )
     typer.echo(
         f"Broker Clock: source={broker.source} offset_ms={broker.offset_ms} "

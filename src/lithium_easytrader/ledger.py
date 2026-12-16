@@ -16,6 +16,8 @@ from .auth import hash_password, normalize_username
 from .config import OrderInput, OrderSide
 from .timeutil import (
     BROKER_CLOCK_STATUS_FRESHNESS_S,
+    HIGH_PRECISION_CLOCK_SOURCES,
+    BrokerClockSource,
     BrokerClockStatus,
     normalize_symbol_key,
     now_tehran,
@@ -761,17 +763,78 @@ class Ledger:
                 (key, value, now_iso),
             )
 
+    def get_runtime_execution_settings(self) -> dict[str, Any]:
+        """Read runtime overrides for open_click_mode and clock compensation from app_state."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT key, value FROM app_state
+                WHERE key IN (
+                    'open_click_mode',
+                    'compensate_broker_clock_offset',
+                    'runtime_open_click_mode',
+                    'runtime_compensate_broker_clock_offset'
+                )
+                """
+            ).fetchall()
+        data = {str(r["key"]): str(r["value"]).strip().lower() for r in rows}
+        out: dict[str, Any] = {}
+        mode = data.get("open_click_mode", "")
+        if mode not in ("single", "in_page", "pair"):
+            mode = data.get("runtime_open_click_mode", "")
+        if mode in ("single", "in_page", "pair"):
+            out["open_click_mode"] = mode
+        comp = data.get("compensate_broker_clock_offset", "")
+        if comp not in ("true", "false"):
+            comp = data.get("runtime_compensate_broker_clock_offset", "")
+        if comp in ("true", "false"):
+            out["compensate_broker_clock_offset"] = comp == "true"
+        return out
+
+    def set_runtime_execution_settings(
+        self,
+        *,
+        open_click_mode: str,
+        compensate_broker_clock_offset: bool,
+    ) -> None:
+        """Atomically persist runtime execution settings to app_state."""
+        mode = open_click_mode.strip().lower()
+        if mode not in ("single", "in_page", "pair"):
+            raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
+        now_iso = now_tehran().isoformat()
+        pairs = (
+            ("open_click_mode", mode),
+            (
+                "compensate_broker_clock_offset",
+                "true" if compensate_broker_clock_offset else "false",
+            ),
+        )
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for k, v in pairs:
+                conn.execute(
+                    """
+                    INSERT INTO app_state(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE
+                        SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (k, v, now_iso),
+                )
+
     @staticmethod
     def _broker_clock_status_from_rows(rows: list[sqlite3.Row] | list) -> BrokerClockStatus:
         data = {str(r["key"]): str(r["value"]) for r in rows}
         raw_offset = data.get("broker_clock_offset_ms", "").strip()
         raw_rtt = data.get("broker_clock_rtt_ms", "").strip()
         raw_src = data.get("broker_clock_source", "unavailable").strip()
-        src: Literal["http-date", "http-date-edge", "unavailable"] = (
-            raw_src
-            if raw_src in ("http-date", "http-date-edge", "unavailable")
-            else "unavailable"
-        )
+        src: BrokerClockSource = "unavailable"
+        if raw_src == "oms-server-time":
+            src = "oms-server-time"
+        elif raw_src == "http-date-edge":
+            src = "http-date-edge"
+        elif raw_src == "http-date":
+            src = "http-date"
         offset_val = float(raw_offset) if raw_offset else None
         rtt_val = float(raw_rtt) if raw_rtt else None
         warning = data.get("broker_clock_warning", "").strip() or None
@@ -785,9 +848,9 @@ class Ledger:
 
     @staticmethod
     def _fresh_edge_protects(existing: BrokerClockStatus) -> bool:
-        """True when a stored edge sample is still within Comp freshness."""
+        """True when a stored high-precision clock sample is still within Comp freshness."""
         if (
-            existing.source != "http-date-edge"
+            existing.source not in HIGH_PRECISION_CLOCK_SOURCES
             or existing.offset_ms is None
             or not existing.checked_at
         ):
@@ -802,7 +865,7 @@ class Ledger:
             return False
 
     def set_broker_clock_status(self, status: BrokerClockStatus) -> tuple[BrokerClockStatus, bool]:
-        """Persist broker clock sample. Non-edge never replaces a fresh http-date-edge.
+        """Persist broker clock sample. Coarse probes never displace a fresh high-precision sample.
 
         Returns ``(stored_status, wrote)``. Atomic vs interleaved probe completions.
         """
@@ -822,7 +885,7 @@ class Ledger:
         )
         with self._connect() as conn:
             # Serialize read+decide+write so a late coarse completion cannot
-            # clobber an edge that landed while the coarse probe was in flight.
+            # clobber a high-precision sample that landed while it was in flight.
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 """
@@ -837,7 +900,10 @@ class Ledger:
                 """
             ).fetchall()
             existing = self._broker_clock_status_from_rows(rows)
-            if status.source != "http-date-edge" and self._fresh_edge_protects(existing):
+            if (
+                status.source not in HIGH_PRECISION_CLOCK_SOURCES
+                and self._fresh_edge_protects(existing)
+            ):
                 return existing, False
             for k, v in pairs:
                 conn.execute(

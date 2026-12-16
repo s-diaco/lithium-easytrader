@@ -224,6 +224,11 @@ UI_TEXT: dict[str, tuple[str, str]] = {
         "Saved for the next open. No restart.",
         "برای گشایش بعدی ذخیره می‌شود. نیازی به راه‌اندازی دوباره نیست.",
     ),
+    "safety_clock_comp": ("Clock compensation", "جبران اختلاف ساعت"),
+    "diag_clock_comp_hint": (
+        "Shift opening clicks by measured broker clock offset (keep off for exchange-open timing unless verified).",
+        "جابه‌جایی زمان کلیک گشایش بر اساس اختلاف ساعت کارگزاری (برای گشایش بازار خاموش نگه دارید مگر با بررسی دقیق).",
+    ),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),
     "safety_browser": ("Headless browser", "مرورگر پس‌زمینه"),

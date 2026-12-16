@@ -60,6 +60,28 @@
     {% else %}
     {{ row(t.safety_open_click, t['open_click_' ~ settings.open_click_mode], 'warn' if settings.open_click_mode == 'pair' else '') }}
     {% endif %}
+    {% if user.is_admin %}
+    <div class="safety-mode">
+      <p class="field-label" id="clock-comp-label">{{ t.safety_clock_comp }}</p>
+      <form id="clock-comp-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="open_click_mode" value="{{ settings.open_click_mode }}">
+        <fieldset class="seg seg-wide" aria-labelledby="clock-comp-label">
+          <label>
+            <input type="radio" name="compensate_broker_clock_offset" value="false"{% if not settings.compensate_broker_clock_offset %} checked{% endif %}>
+            <span><bdi>{{ t.off }}</bdi></span>
+          </label>
+          <label>
+            <input type="radio" name="compensate_broker_clock_offset" value="true"{% if settings.compensate_broker_clock_offset %} checked{% endif %}>
+            <span class="is-warn"><bdi>{{ t.on }}</bdi></span>
+          </label>
+        </fieldset>
+      </form>
+      <p class="hint">{{ t.diag_clock_comp_hint }}</p>
+    </div>
+    {% else %}
+    {{ row(t.safety_clock_comp, t.on if settings.compensate_broker_clock_offset else t.off, 'warn' if settings.compensate_broker_clock_offset else '') }}
+    {% endif %}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}
     {{ row(t.safety_browser, t.browser_running if browser_running else t.browser_idle, 'ok' if browser_running else '') }}

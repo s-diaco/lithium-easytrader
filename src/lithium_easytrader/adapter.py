@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -26,6 +27,10 @@ from .timeutil import now_tehran
 
 logger = logging.getLogger(__name__)
 _PREFER_SUBMITTED: ContextVar[bool] = ContextVar("prefer_submitted_poll", default=False)
+_API_OUTCOMES: ContextVar[_ApiOutcomeBuffer | None] = ContextVar(
+    "api_outcomes_buffer", default=None
+)
+_API_CURSOR: ContextVar[int] = ContextVar("api_outcomes_cursor", default=0)
 
 # Opening click(s) run in the page. Playwright loc.click() waits until the
 # button is actionable, so a control that disables itself holds a second click.
@@ -116,6 +121,8 @@ def performance_click_targets(
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 AUTH_CALLBACK_PATHS = ("auth-callback", "oidc-callback", "signin-oidc", "/auth/callback")
 LOGIN_PATH_RE = re.compile(r"(^|[./_-])(login|signin|sso|auth)([./_-]|$)")
+ORDER_API_PATH_RE = re.compile(r"/core/api/v2/order(?:/|$)", re.IGNORECASE)
+SERVER_TIME_PATH_RE = re.compile(r"/easy/api/account/server-time/", re.IGNORECASE)
 
 
 def normalize_numeric_text(text: str) -> str:
@@ -174,6 +181,7 @@ class PrewarmResult:
     submit_selector: str | None
     submit_locator: Locator | None = None
     outcome_ready: bool = False
+    oms_server_time: dict[str, object] | None = None
 
 
 @dataclass(slots=True)
@@ -246,6 +254,267 @@ class SubmitOutcome:
     attempts: int = 1
     attempt_timings: tuple[AttemptTiming, ...] = ()
     http_responses: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _OmsOrderParseResult:
+    status: Literal["SUBMITTED", "FAILED"] | None
+    selector: str
+    text: str
+    reason: str
+    api_summary: dict[str, object]
+
+
+def _clean_oms_text(raw: object, *, limit: int = 160) -> str:
+    """Collapse whitespace and truncate OMS response text safely."""
+    if not isinstance(raw, str):
+        return ""
+    collapsed = " ".join(raw.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1] + "…"
+
+
+def _parse_oms_order_payload(
+    payload: object, *, status_code: int | None
+) -> _OmsOrderParseResult:
+    """Parse sanitized EasyTrader POST /core/api/v2/order JSON without keeping IDs or tokens."""
+    summary: dict[str, object] = {}
+    if isinstance(payload, dict):
+        raw_ok = payload.get("isSuccessful")
+        if isinstance(raw_ok, bool):
+            summary["isSuccessful"] = raw_ok
+        raw_errors = payload.get("omsError")
+        sanitized_errors: list[dict[str, object]] = []
+        first_err_text = ""
+        first_err_code: int | str | None = None
+        first_err_name = ""
+        if isinstance(raw_errors, list):
+            for item in raw_errors[:4]:
+                if not isinstance(item, dict):
+                    continue
+                code = item.get("code")
+                name = _clean_oms_text(item.get("name"), limit=64)
+                err_msg = _clean_oms_text(item.get("error"), limit=160)
+                if code is not None and not isinstance(code, (int, str)):
+                    code = str(code)[:32]
+                entry: dict[str, object] = {}
+                if code is not None:
+                    entry["code"] = code
+                if name:
+                    entry["name"] = name
+                if entry:
+                    sanitized_errors.append(entry)
+                if not first_err_text and err_msg:
+                    first_err_text = err_msg
+                if first_err_code is None and code is not None:
+                    first_err_code = code
+                if not first_err_name and name:
+                    first_err_name = name
+        if sanitized_errors:
+            summary["oms_errors"] = sanitized_errors
+        msg_text = _clean_oms_text(payload.get("message"), limit=160)
+        display_text = msg_text or first_err_text
+        if display_text:
+            summary["message"] = display_text
+
+        rejected = (
+            raw_ok is False
+            or bool(sanitized_errors)
+            or (status_code is not None and 400 <= status_code < 500)
+        )
+        if rejected:
+            if first_err_name and first_err_code is not None:
+                sel = f"api:order:{first_err_name}:{first_err_code}"
+            elif first_err_code is not None:
+                sel = f"api:order:{first_err_code}"
+            elif first_err_name:
+                sel = f"api:order:{first_err_name}"
+            elif status_code is not None and 400 <= status_code < 500:
+                sel = f"api:order:http_{status_code}"
+            else:
+                sel = "api:order:rejected"
+            fallback_msg = display_text or (
+                f"HTTP {status_code}" if status_code is not None else "isSuccessful=false"
+            )
+            return _OmsOrderParseResult(
+                status="FAILED",
+                selector=sel,
+                text=fallback_msg[:200],
+                reason="broker_api_rejected",
+                api_summary=summary,
+            )
+
+        if raw_ok is True and (status_code is None or status_code < 400):
+            return _OmsOrderParseResult(
+                status="SUBMITTED",
+                selector=f"api:order:http_{status_code or 200}:ok",
+                text=(display_text or "isSuccessful=true")[:200],
+                reason="broker_api_accepted",
+                api_summary=summary,
+            )
+
+    if status_code is not None and 400 <= status_code < 500:
+        summary["api_http_error"] = status_code
+        return _OmsOrderParseResult(
+            status="FAILED",
+            selector=f"api:order:http_{status_code}",
+            text=f"HTTP {status_code}",
+            reason="broker_api_rejected",
+            api_summary=summary,
+        )
+
+    return _OmsOrderParseResult(
+        status=None,
+        selector="",
+        text="",
+        reason="",
+        api_summary=summary,
+    )
+
+
+def _parse_oms_server_time_payload(
+    payload: object, *, status_code: int | None
+) -> dict[str, object] | None:
+    """Extract sanitized diff/serverTimestamp fields from EasyTrader server-time JSON."""
+    if not isinstance(payload, dict):
+        return None
+    diff_raw = payload.get("diff")
+    ts_raw = payload.get("serverTimestamp")
+    result: dict[str, object] = {}
+    if status_code is not None:
+        result["status"] = status_code
+    if isinstance(diff_raw, (int, float)) and not isinstance(diff_raw, bool):
+        result["diff_ms"] = round(float(diff_raw), 2)
+    if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
+        result["server_timestamp_ms"] = int(ts_raw)
+    if "diff_ms" not in result and "server_timestamp_ms" not in result:
+        return None
+    result["observed_at"] = now_tehran().isoformat()
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class _ApiOutcomeEntry:
+    seq: int
+    status: Literal["SUBMITTED", "FAILED"]
+    selector: str
+    text: str
+    observed_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ApiOutcomeMatch:
+    status: Literal["SUBMITTED", "FAILED"]
+    selector: str
+    text: str
+    reason: str
+    observed_ms: float
+    signals: tuple[dict[str, object], ...] = ()
+
+
+class _ApiOutcomeBuffer:
+    """Attempt-scoped buffer for parsed POST /core/api/v2/order JSON responses."""
+
+    def __init__(self, *, started_mono: float) -> None:
+        self.started_mono = started_mono
+        self.event = asyncio.Event()
+        self.version = 0
+        self.next_seq = 0
+        self.first_click_cursor: int | None = None
+        self.req_seq: dict[int, int] = {}
+        self.entries: list[_ApiOutcomeEntry] = []
+        self.last_match: _ApiOutcomeMatch | None = None
+
+    def mark(self) -> int:
+        return self.next_seq
+
+    def alloc_seq(self, req_key: int | None = None) -> int:
+        self.next_seq += 1
+        if req_key is not None:
+            self.req_seq[req_key] = self.next_seq
+        return self.next_seq
+
+    def seq_for_response(self, req_key: int | None) -> int:
+        if req_key is not None and req_key in self.req_seq:
+            return self.req_seq[req_key]
+        return self.alloc_seq(req_key)
+
+    def record(
+        self,
+        *,
+        seq: int,
+        status: Literal["SUBMITTED", "FAILED"],
+        selector: str,
+        text: str,
+    ) -> None:
+        observed_ms = round((time.perf_counter() - self.started_mono) * 1000.0, 2)
+        self.entries.append(
+            _ApiOutcomeEntry(
+                seq=seq,
+                status=status,
+                selector=selector,
+                text=text,
+                observed_ms=observed_ms,
+            )
+        )
+        if len(self.entries) > 64:
+            self.entries = self.entries[-64:]
+        self.version += 1
+        self.event.set()
+
+    def evaluate(
+        self, cursor: int, *, prefer_submitted: bool
+    ) -> tuple[tuple[Literal["SUBMITTED", "FAILED"], str, str], _ApiOutcomeMatch] | None:
+        _ = prefer_submitted
+        floor = self.first_click_cursor if self.first_click_cursor is not None else 0
+        relevant_all = [entry for entry in self.entries if entry.seq > min(cursor, floor)]
+        signals = tuple(
+            {
+                "status": entry.status,
+                "selector": entry.selector,
+                "text": entry.text[:200],
+                "observed_ms": entry.observed_ms,
+                "seq": entry.seq,
+            }
+            for entry in relevant_all[-8:]
+        )
+        any_submitted = [
+            entry for entry in self.entries if entry.seq > floor and entry.status == "SUBMITTED"
+        ]
+        if any_submitted:
+            chosen = any_submitted[-1]
+            match = _ApiOutcomeMatch(
+                status="SUBMITTED",
+                selector=chosen.selector,
+                text=chosen.text,
+                reason="broker_api_accepted",
+                observed_ms=chosen.observed_ms,
+                signals=signals,
+            )
+            return (("SUBMITTED", chosen.selector, chosen.text), match)
+        attempt_failed = [
+            entry for entry in self.entries if entry.seq > cursor and entry.status == "FAILED"
+        ]
+        if attempt_failed:
+            chosen = attempt_failed[-1]
+            match = _ApiOutcomeMatch(
+                status="FAILED",
+                selector=chosen.selector,
+                text=chosen.text,
+                reason="broker_api_rejected",
+                observed_ms=chosen.observed_ms,
+                signals=signals,
+            )
+            return (("FAILED", chosen.selector, chosen.text), match)
+        return None
+
+    async def wait_update(self, since_version: int) -> None:
+        while self.version == since_version:
+            self.event.clear()
+            if self.version != since_version:
+                return
+            await self.event.wait()
 
 
 @asynccontextmanager
@@ -626,6 +895,68 @@ class EasyTraderAdapter:
 
     async def prewarm_order(self, page: Page, order: OrderRecord) -> PrewarmResult:
         """Navigate, verify auth, select symbol & side, populate qty/price, and pre-bind submit."""
+        oms_state: dict[str, dict[str, object] | None] = {"server_time": None}
+        server_time_tasks: set[asyncio.Task[None]] = set()
+        server_time_listener = False
+
+        async def _capture_server_time(resp: object, status_val: int | None) -> None:
+            json_fn = getattr(resp, "json", None)
+            if not callable(json_fn):
+                return
+            try:
+                raw_coro = json_fn()
+                raw_payload = (
+                    await asyncio.wait_for(raw_coro, timeout=0.3)
+                    if inspect.isawaitable(raw_coro)
+                    else raw_coro
+                )
+            except Exception:
+                return
+            parsed = _parse_oms_server_time_payload(raw_payload, status_code=status_val)
+            if parsed is not None:
+                oms_state["server_time"] = parsed
+
+        def _on_prewarm_response(resp: object) -> None:
+            with suppress(Exception):
+                resp_url = str(getattr(resp, "url", "") or "")
+                if not SERVER_TIME_PATH_RE.search(urlparse(resp_url).path):
+                    return
+                raw_status = getattr(resp, "status", None)
+                status_val = int(raw_status) if raw_status is not None else None
+                task = asyncio.create_task(_capture_server_time(resp, status_val))
+                server_time_tasks.add(task)
+                task.add_done_callback(server_time_tasks.discard)
+
+        if callable(getattr(page, "on", None)) and callable(
+            getattr(page, "remove_listener", None)
+        ):
+            with suppress(Exception):
+                page.on("response", _on_prewarm_response)
+                server_time_listener = True
+
+        try:
+            result = await self._prewarm_order_body(page, order)
+            if server_time_tasks:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(server_time_tasks), return_exceptions=True),
+                        timeout=0.2,
+                    )
+            if oms_state["server_time"] is not None:
+                return replace(result, oms_server_time=oms_state["server_time"])
+            return result
+        finally:
+            if server_time_listener:
+                with suppress(Exception):
+                    page.remove_listener("response", _on_prewarm_response)
+            for task in list(server_time_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(server_time_tasks):
+                with suppress(BaseException):
+                    await task
+
+    async def _prewarm_order_body(self, page: Page, order: OrderRecord) -> PrewarmResult:
         session = await self.check_session(page)
         if not session.authenticated:
             await self._capture_screenshot(page, self._order_shot_prefix(order, "auth_fail"))
@@ -813,6 +1144,67 @@ class EasyTraderAdapter:
         fill is not thrown away.
         """
         prefer_submitted = _PREFER_SUBMITTED.get()
+        api_buf = _API_OUTCOMES.get()
+        api_cursor = _API_CURSOR.get()
+        if api_buf is not None:
+            api_buf.last_match = None
+        seen_api_failed: tuple[Literal["SUBMITTED", "FAILED"], str, str] | None = None
+        seen_api_failed_match: _ApiOutcomeMatch | None = None
+
+        def _eval_api() -> tuple[Literal["SUBMITTED", "FAILED"], str, str] | None:
+            nonlocal seen_api_failed, seen_api_failed_match
+            if api_buf is None:
+                return None
+            res = api_buf.evaluate(api_cursor, prefer_submitted=prefer_submitted)
+            if res is None:
+                return None
+            tuple_val, match_obj = res
+            if tuple_val[0] == "SUBMITTED" or not prefer_submitted:
+                api_buf.last_match = match_obj
+                return tuple_val
+            seen_api_failed = tuple_val
+            seen_api_failed_match = match_obj
+            return None
+
+        async def _wait_monitor_or_api(wait_s: float) -> None:
+            if wait_s <= 0 or monitor is None:
+                return
+            if api_buf is None:
+                await monitor.wait(wait_s)
+                return
+            since_ver = api_buf.version
+            dom_task = asyncio.create_task(monitor.wait(wait_s))
+            api_task = asyncio.create_task(api_buf.wait_update(since_ver))
+            try:
+                done, pending = await asyncio.wait(
+                    (dom_task, api_task), return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in pending:
+                    task.cancel()
+                for task in pending:
+                    with suppress(BaseException):
+                        await task
+                for task in done:
+                    with suppress(asyncio.CancelledError):
+                        await task
+            except BaseException:
+                for task in (dom_task, api_task):
+                    if not task.done():
+                        task.cancel()
+                    with suppress(BaseException):
+                        await task
+                raise
+
+        async def _wait_sleep_or_api(wait_s: float) -> None:
+            if wait_s <= 0:
+                return
+            if api_buf is None:
+                await asyncio.sleep(wait_s)
+                return
+            since_ver = api_buf.version
+            with suppress(TimeoutError):
+                await asyncio.wait_for(api_buf.wait_update(since_ver), timeout=wait_s)
+
         monitor = self._monitors.get(page)
         if monitor is not None:
             deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
@@ -820,6 +1212,8 @@ class EasyTraderAdapter:
             try:
                 async with asyncio.timeout(self.selectors.confirm_wait_ms / 1000.0):
                     while (remaining := deadline - time.perf_counter()) > 0:
+                        if (api_res := _eval_api()) is not None:
+                            return api_res
                         evidence = await monitor.read(prefer_submitted=prefer_submitted)
                         if time.perf_counter() >= deadline:
                             break
@@ -836,9 +1230,17 @@ class EasyTraderAdapter:
                                 return evidence.status, evidence.selector, evidence.text
                         elif evidence.reason != "no_fresh_signal" and not prefer_submitted:
                             return evidence.status, evidence.selector, evidence.text
-                        await monitor.wait(min(remaining, self.selectors.confirm_poll_ms / 1000))
+                        await _wait_monitor_or_api(
+                            min(remaining, self.selectors.confirm_poll_ms / 1000)
+                        )
             except TimeoutError:
                 pass
+            if (api_res := _eval_api()) is not None:
+                return api_res
+            if prefer_submitted and seen_api_failed is not None:
+                if api_buf is not None:
+                    api_buf.last_match = seen_api_failed_match
+                return seen_api_failed
             if (
                 prefer_submitted
                 and seen_failed_evidence is not None
@@ -860,6 +1262,8 @@ class EasyTraderAdapter:
         seen_failed: tuple[str, str] | None = None
         seen_weak_err: str | None = None
         while (remaining := deadline - time.perf_counter()) > 0:
+            if (api_res := _eval_api()) is not None:
+                return api_res
             try:
                 # Bound even a stalled browser command; cancellation is not a rejection.
                 async with asyncio.timeout(remaining):
@@ -891,7 +1295,14 @@ class EasyTraderAdapter:
                     seen_failed = err_hit
             elif ok_hit is not None:
                 return "SUBMITTED", ok_hit[0], ok_hit[1]
-            await asyncio.sleep(min(step_s, remaining))
+            await _wait_sleep_or_api(min(step_s, remaining))
+            if deadline - time.perf_counter() <= 0:
+                if (api_res := _eval_api()) is not None:
+                    return api_res
+                if prefer_submitted and seen_api_failed is not None:
+                    if api_buf is not None:
+                        api_buf.last_match = seen_api_failed_match
+                    return seen_api_failed
         if seen_failed is not None:
             return "FAILED", seen_failed[0], seen_failed[1]
         if seen_weak_err is not None:
@@ -925,15 +1336,50 @@ class EasyTraderAdapter:
         trace = _ExecutionTrace()
         http_events: list[dict[str, object]] = []
         req_map: dict[int, tuple[dict[str, object], float]] = {}
+        api_buf = _ApiOutcomeBuffer(started_mono=trace.started_mono)
+        pending_api_tasks: set[asyncio.Task[None]] = set()
         listeners_attached = False
         mutating_methods = ("POST", "PUT", "PATCH")
+
+        async def _capture_order_api_response(
+            resp_obj: object,
+            target_entry: dict[str, object] | None,
+            status_code: int | None,
+            req_seq: int,
+        ) -> None:
+            raw_payload: object = None
+            json_fn = getattr(resp_obj, "json", None)
+            if callable(json_fn):
+                try:
+                    raw_coro = json_fn()
+                    raw_payload = (
+                        await asyncio.wait_for(raw_coro, timeout=0.5)
+                        if inspect.isawaitable(raw_coro)
+                        else raw_coro
+                    )
+                except Exception:
+                    raw_payload = None
+            parsed = _parse_oms_order_payload(raw_payload, status_code=status_code)
+            if target_entry is not None and parsed.api_summary:
+                target_entry.update(parsed.api_summary)
+            if parsed.status is not None:
+                api_buf.record(
+                    seq=req_seq,
+                    status=parsed.status,
+                    selector=parsed.selector,
+                    text=parsed.text,
+                )
 
         def _on_request(req: object) -> None:
             with suppress(Exception):
                 method = str(getattr(req, "method", "") or "").upper()
-                if method not in mutating_methods or len(http_events) >= 16:
+                if method not in mutating_methods:
                     return
                 parsed = urlparse(str(getattr(req, "url", "") or ""))
+                if method == "POST" and ORDER_API_PATH_RE.search(parsed.path):
+                    api_buf.alloc_seq(id(req))
+                if len(http_events) >= 16:
+                    return
                 now_mono = time.perf_counter()
                 entry: dict[str, object] = {
                     "method": method,
@@ -952,16 +1398,20 @@ class EasyTraderAdapter:
         def _on_response(resp: object) -> None:
             with suppress(Exception):
                 req = getattr(resp, "request", None)
-                method = str(getattr(req, "method", "") or "").upper()
+                method = str(
+                    getattr(req, "method", None) or getattr(resp, "method", "") or ""
+                ).upper()
                 if method not in mutating_methods:
                     return
                 now_mono = time.perf_counter()
                 matched = req_map.get(id(req)) if req is not None else None
+                resp_url = str(getattr(resp, "url", "") or getattr(req, "url", "") or "")
+                parsed = urlparse(resp_url)
+                entry: dict[str, object] | None = None
                 if matched is not None:
                     entry, sent_mono = matched
                     rtt_ms: float | None = round((now_mono - sent_mono) * 1000.0, 2)
                 elif len(http_events) < 16:
-                    parsed = urlparse(str(getattr(resp, "url", "") or ""))
                     entry = {
                         "method": method,
                         "host": parsed.netloc,
@@ -976,29 +1426,43 @@ class EasyTraderAdapter:
                     http_events.append(entry)
                     rtt_ms = None
                 else:
-                    return
+                    rtt_ms = None
                 raw_status = getattr(resp, "status", None)
-                headers = getattr(resp, "headers", None)
-                date_val = None
-                if isinstance(headers, dict):
-                    date_val = headers.get("date")
-                    if date_val is None:
-                        date_val = next(
-                            (v for k, v in headers.items() if str(k).lower() == "date"),
-                            None,
-                        )
-                entry["status"] = int(raw_status) if raw_status is not None else None
-                entry["date_header"] = str(date_val) if date_val is not None else None
-                entry["received_at"] = now_tehran().isoformat()
-                entry["response_rtt_ms"] = rtt_ms
+                status_int = int(raw_status) if raw_status is not None else None
+                if entry is not None:
+                    headers = getattr(resp, "headers", None)
+                    date_val = None
+                    if isinstance(headers, dict):
+                        date_val = headers.get("date")
+                        if date_val is None:
+                            date_val = next(
+                                (v for k, v in headers.items() if str(k).lower() == "date"),
+                                None,
+                            )
+                    entry["status"] = status_int
+                    entry["date_header"] = str(date_val) if date_val is not None else None
+                    entry["received_at"] = now_tehran().isoformat()
+                    entry["response_rtt_ms"] = rtt_ms
+                if method == "POST" and ORDER_API_PATH_RE.search(parsed.path):
+                    req_seq = api_buf.seq_for_response(id(req) if req is not None else None)
+                    task = asyncio.create_task(
+                        _capture_order_api_response(resp, entry, status_int, req_seq)
+                    )
+                    pending_api_tasks.add(task)
+                    task.add_done_callback(pending_api_tasks.discard)
 
+        api_token = _API_OUTCOMES.set(api_buf)
         try:
             scheduled_ready = (
                 first_dispatch_guard is not None and prepared is not None and prepared.outcome_ready
             )
             if not effective_dry_run and not scheduled_ready:
                 await self._prepare_outcome_monitor(page)
-            if not effective_dry_run and hasattr(page, "on") and hasattr(page, "remove_listener"):
+            if (
+                not effective_dry_run
+                and callable(getattr(page, "on", None))
+                and callable(getattr(page, "remove_listener", None))
+            ):
                 with suppress(Exception):
                     page.on("request", _on_request)
                     page.on("response", _on_response)
@@ -1018,6 +1482,12 @@ class EasyTraderAdapter:
                 initial_click_at=initial_click_at,
                 trace=trace,
             )
+            if pending_api_tasks:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(pending_api_tasks), return_exceptions=True),
+                        timeout=0.25,
+                    )
             for attempt_timing in trace.attempts:
                 if attempt_timing.outcome == "IN_PROGRESS":
                     attempt_timing.outcome = outcome.status
@@ -1032,11 +1502,18 @@ class EasyTraderAdapter:
                     attempt_timing.outcome = "INTERRUPTED"
             raise
         finally:
+            _API_OUTCOMES.reset(api_token)
             if listeners_attached:
                 with suppress(Exception):
                     page.remove_listener("request", _on_request)
                 with suppress(Exception):
                     page.remove_listener("response", _on_response)
+            for task in list(pending_api_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(pending_api_tasks):
+                with suppress(BaseException):
+                    await task
             monitor = self._monitors.pop(page, None)
             if monitor is not None:
                 with suppress(Exception):
@@ -1120,6 +1597,7 @@ class EasyTraderAdapter:
             self.selectors.success_indicators
         )
 
+        api_buf = _API_OUTCOMES.get()
         decided_status: Literal["SUBMITTED", "FAILED"] | None = None
         decided_sel = ""
         saw_failed = False
@@ -1141,9 +1619,11 @@ class EasyTraderAdapter:
             *,
             pair: bool = False,
             siblings: tuple[AttemptTiming, ...] = (),
+            api_cursor: int = 0,
         ) -> None:
             nonlocal decided_status, decided_sel, saw_failed, last_err_detail
             token = _PREFER_SUBMITTED.set(pair)
+            cursor_token = _API_CURSOR.set(api_cursor)
             try:
                 try:
                     with _timed_phase(timing, "outcome_poll"):
@@ -1174,26 +1654,46 @@ class EasyTraderAdapter:
                             sib.reason = timing.reason
                     return
             finally:
+                _API_CURSOR.reset(cursor_token)
                 _PREFER_SUBMITTED.reset(token)
 
             timing.outcome = outcome_status
             timing.outcome_detected_at = now_tehran().isoformat()
+            api_match = api_buf.last_match if api_buf is not None else None
             monitor = self._monitors.get(page)
-            timing.reason = "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
-            timing.matched_selector = match_sel
-            timing.matched_text = (match_text or "")[:200]
-            timing.evidence_source = "native_locator"
-            if monitor is not None:
-                evidence = monitor.last
-                timing.reason = evidence.reason
-                timing.evidence_source = evidence.source
-                timing.browser_observed_ms = evidence.observed_ms
-                timing.browser_click_ms = evidence.click_ms
-                timing.browser_generation = evidence.generation
-                timing.click_trusted = evidence.click_trusted
-                timing.observed_signals = [dict(item) for item in evidence.signals]
-                if evidence.text and not timing.matched_text:
-                    timing.matched_text = evidence.text[:200]
+            if (
+                api_match is not None
+                and api_match.status == outcome_status
+                and api_match.selector == match_sel
+            ):
+                timing.reason = api_match.reason
+                timing.evidence_source = "broker_api"
+                timing.matched_selector = api_match.selector
+                timing.matched_text = api_match.text[:200]
+                timing.browser_observed_ms = api_match.observed_ms
+                timing.observed_signals = [dict(item) for item in api_match.signals]
+                if monitor is not None:
+                    timing.browser_click_ms = monitor.last.click_ms
+                    timing.browser_generation = monitor.last.generation
+                    timing.click_trusted = monitor.last.click_trusted
+            else:
+                timing.reason = (
+                    "no_fresh_signal" if outcome_status == "UNKNOWN" else "fresh_indicator"
+                )
+                timing.matched_selector = match_sel
+                timing.matched_text = (match_text or "")[:200]
+                timing.evidence_source = "native_locator"
+                if monitor is not None:
+                    evidence = monitor.last
+                    timing.reason = evidence.reason
+                    timing.evidence_source = evidence.source
+                    timing.browser_observed_ms = evidence.observed_ms
+                    timing.browser_click_ms = evidence.click_ms
+                    timing.browser_generation = evidence.generation
+                    timing.click_trusted = evidence.click_trusted
+                    timing.observed_signals = [dict(item) for item in evidence.signals]
+                    if evidence.text and not timing.matched_text:
+                        timing.matched_text = evidence.text[:200]
             for sib in siblings:
                 sib.outcome = timing.outcome
                 sib.outcome_detected_at = timing.outcome_detected_at
@@ -1250,6 +1750,7 @@ class EasyTraderAdapter:
                 else:
                     slot_started = time.perf_counter()
                     payload = None
+                    pair_api_cursor = 0
                     wall_before = now_tehran()
                     mono_before = time.perf_counter()
                     eval_exc: BaseException | None = None
@@ -1265,6 +1766,9 @@ class EasyTraderAdapter:
                         if not allowed:
                             timing.reason = "first_dispatch_aborted"
                         else:
+                            pair_api_cursor = api_buf.mark() if api_buf is not None else 0
+                            if api_buf is not None and api_buf.first_click_cursor is None:
+                                api_buf.first_click_cursor = pair_api_cursor
                             wall_before = now_tehran()
                             mono_before = time.perf_counter()
                             delays = performance_click_targets(
@@ -1506,6 +2010,7 @@ class EasyTraderAdapter:
                                             poll_timing,
                                             pair=is_pair,
                                             siblings=siblings,
+                                            api_cursor=pair_api_cursor,
                                         ),
                                         name=poll_name,
                                     )
@@ -1589,6 +2094,15 @@ class EasyTraderAdapter:
                             trace.attempts.pop()
                         break
 
+                click_api_cursor = api_buf.mark() if api_buf is not None else 0
+
+                def _mark_click_cursor() -> None:
+                    nonlocal click_api_cursor
+                    if api_buf is not None:
+                        click_api_cursor = api_buf.mark()
+                        if api_buf.first_click_cursor is None:
+                            api_buf.first_click_cursor = click_api_cursor
+
                 async def before_click(attempt=attempt, timing=timing) -> bool:
                     if decided_status is not None:
                         timing.reason = "outcome_decided"
@@ -1600,11 +2114,15 @@ class EasyTraderAdapter:
                             allowed = await first_dispatch_guard()
                         if not allowed:
                             timing.reason = "first_dispatch_aborted"
+                        else:
+                            _mark_click_cursor()
                         return allowed
                     allowed = should_continue is None or await should_continue()
                     if attempt == 1:
                         if not allowed:
                             timing.reason = "dispatch_aborted"
+                        else:
+                            _mark_click_cursor()
                         return allowed
                     remaining = (retry_deadline - time.perf_counter()) * 1000
                     timing.retry_window_remaining_ms = round(remaining, 3)
@@ -1624,6 +2142,7 @@ class EasyTraderAdapter:
                         return False
                     # Pacing is done; abandon a slow/UNKNOWN poll so it cannot block this click.
                     await cancel_poll()
+                    _mark_click_cursor()
                     return True
 
                 clicked_now = False
@@ -1675,7 +2194,8 @@ class EasyTraderAdapter:
                     # Reconcile in the background — never await before the next click.
                     poll_tasks.append(
                         asyncio.create_task(
-                            run_poll(clicks_sent, timing), name=f"submit-poll-{clicks_sent}"
+                            run_poll(clicks_sent, timing, api_cursor=click_api_cursor),
+                            name=f"submit-poll-{clicks_sent}",
                         )
                     )
                 except Exception as exc:

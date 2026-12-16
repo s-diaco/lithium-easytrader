@@ -1,10 +1,12 @@
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput
 from lithium_easytrader.ledger import Ledger
-from lithium_easytrader.timeutil import BrokerClockStatus, to_epoch_ms
+from lithium_easytrader.timeutil import BrokerClockStatus, now_tehran, to_epoch_ms
 
 
 def _sample_order(order_id: str = "ord-1") -> OrderInput:
@@ -370,3 +372,75 @@ def test_list_orders_newest_first_and_tie_breaking(tmp_path: Path) -> None:
         "ord-old",
         "ord-earliest",
     ]
+
+
+def test_oms_server_time_clock_protected_against_coarse_overwrite(tmp_path: Path) -> None:
+    ledger = Ledger(tmp_path / "clock.db")
+    fresh_ts = now_tehran().isoformat()
+    oms_status = BrokerClockStatus(
+        offset_ms=-45.2,
+        rtt_ms=11.0,
+        source="oms-server-time",
+        checked_at=fresh_ts,
+        warning=None,
+    )
+    stored, wrote = ledger.set_broker_clock_status(oms_status)
+    assert wrote is True
+    assert stored.source == "oms-server-time"
+
+    coarse = BrokerClockStatus(
+        offset_ms=500.0,
+        rtt_ms=25.0,
+        source="http-date",
+        checked_at=fresh_ts,
+        warning=None,
+    )
+    kept, wrote_coarse = ledger.set_broker_clock_status(coarse)
+    assert wrote_coarse is False
+    assert kept.source == "oms-server-time"
+    assert kept.offset_ms == -45.2
+
+    newer_oms = BrokerClockStatus(
+        offset_ms=-40.0,
+        rtt_ms=9.0,
+        source="oms-server-time",
+        checked_at=fresh_ts,
+        warning=None,
+    )
+    updated, wrote_oms = ledger.set_broker_clock_status(newer_oms)
+    assert wrote_oms is True
+    assert updated.offset_ms == -40.0
+
+
+def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
+    db_path = tmp_path / "exec_settings.db"
+    ledger = Ledger(db_path)
+    assert ledger.get_runtime_execution_settings() == {}
+
+    ledger.set_runtime_execution_settings(
+        open_click_mode="in_page",
+        compensate_broker_clock_offset=True,
+    )
+    reopened = Ledger(db_path)
+    assert reopened.get_runtime_execution_settings() == {
+        "open_click_mode": "in_page",
+        "compensate_broker_clock_offset": True,
+    }
+
+    reopened.set_runtime_execution_settings(
+        open_click_mode="pair",
+        compensate_broker_clock_offset=False,
+    )
+    final_ledger = Ledger(db_path)
+    assert final_ledger.get_runtime_execution_settings() == {
+        "open_click_mode": "pair",
+        "compensate_broker_clock_offset": False,
+    }
+    assert final_ledger.get_state("open_click_mode") == "pair"
+    assert final_ledger.get_state("compensate_broker_clock_offset") == "false"
+
+    with pytest.raises(ValueError, match="open_click_mode"):
+        reopened.set_runtime_execution_settings(
+            open_click_mode="invalid",
+            compensate_broker_clock_offset=False,
+        )
