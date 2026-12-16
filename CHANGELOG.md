@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.4.0...v0.5.0) (2026-12-16)
+
+
+### Features
+
+* edit open click mode from safety settings ([38b43f2](https://github.com/s-diaco/lithium-easytrader/commit/38b43f2eea0774a8408eabe2987601ae3954b81f))
+* edit open click mode from safety settings ([410d1c6](https://github.com/s-diaco/lithium-easytrader/commit/410d1c63c502ba297c3a986ffa1c4391c48d1c42))
+
 ## [0.4.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.3.2...v0.4.0) (2026-12-15)
 
 
