@@ -1166,15 +1166,17 @@ class EasyTraderAdapter:
             seen_api_failed_match = match_obj
             return None
 
-        async def _wait_monitor_or_api(wait_s: float) -> None:
+        async def _wait_monitor_or_api(
+            wait_s: float, since_ver: int | None = None
+        ) -> None:
             if wait_s <= 0 or monitor is None:
                 return
             if api_buf is None:
                 await monitor.wait(wait_s)
                 return
-            since_ver = api_buf.version
+            ver = api_buf.version if since_ver is None else since_ver
             dom_task = asyncio.create_task(monitor.wait(wait_s))
-            api_task = asyncio.create_task(api_buf.wait_update(since_ver))
+            api_task = asyncio.create_task(api_buf.wait_update(ver))
             try:
                 done, pending = await asyncio.wait(
                     (dom_task, api_task), return_when=asyncio.FIRST_COMPLETED
@@ -1195,20 +1197,23 @@ class EasyTraderAdapter:
                         await task
                 raise
 
-        async def _wait_sleep_or_api(wait_s: float) -> None:
+        async def _wait_sleep_or_api(
+            wait_s: float, since_ver: int | None = None
+        ) -> None:
             if wait_s <= 0:
                 return
             if api_buf is None:
                 await asyncio.sleep(wait_s)
                 return
-            since_ver = api_buf.version
+            ver = api_buf.version if since_ver is None else since_ver
             with suppress(TimeoutError):
-                await asyncio.wait_for(api_buf.wait_update(since_ver), timeout=wait_s)
+                await asyncio.wait_for(api_buf.wait_update(ver), timeout=wait_s)
 
         monitor = self._monitors.get(page)
         if monitor is not None:
             deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
             seen_failed_evidence = None
+            seen_weak_evidence = None
             try:
                 async with asyncio.timeout(self.selectors.confirm_wait_ms / 1000.0):
                     while (remaining := deadline - time.perf_counter()) > 0:
@@ -1217,6 +1222,9 @@ class EasyTraderAdapter:
                         evidence = await monitor.read(prefer_submitted=prefer_submitted)
                         if time.perf_counter() >= deadline:
                             break
+                        if (api_res := _eval_api()) is not None:
+                            return api_res
+                        since_ver = api_buf.version if api_buf is not None else 0
                         if evidence.status == "SUBMITTED":
                             return evidence.status, evidence.selector, evidence.text
                         if evidence.reason in (
@@ -1228,10 +1236,15 @@ class EasyTraderAdapter:
                             seen_failed_evidence = evidence
                             if not prefer_submitted:
                                 return evidence.status, evidence.selector, evidence.text
+                        elif evidence.reason == "weak_error_indicator":
+                            # Weak text-matched errors (:text(...)) must not cut off
+                            # confirm_wait_ms while broker_api or strong DOM may arrive.
+                            seen_weak_evidence = evidence
                         elif evidence.reason != "no_fresh_signal" and not prefer_submitted:
                             return evidence.status, evidence.selector, evidence.text
                         await _wait_monitor_or_api(
-                            min(remaining, self.selectors.confirm_poll_ms / 1000)
+                            min(remaining, self.selectors.confirm_poll_ms / 1000),
+                            since_ver=since_ver,
                         )
             except TimeoutError:
                 pass
@@ -1249,6 +1262,8 @@ class EasyTraderAdapter:
             ):
                 monitor.last = seen_failed_evidence
                 return "FAILED", seen_failed_evidence.selector, seen_failed_evidence.text
+            if seen_weak_evidence is not None and monitor.last.reason == "no_fresh_signal":
+                monitor.last = seen_weak_evidence
             monitor.last = replace(
                 monitor.last,
                 status="UNKNOWN",
@@ -1256,6 +1271,8 @@ class EasyTraderAdapter:
                 if monitor.last.reason == "fresh_indicator"
                 else monitor.last.reason,
             )
+            if seen_weak_evidence is not None and monitor.last.reason == "weak_error_indicator":
+                return "UNKNOWN", seen_weak_evidence.selector, ""
             return "UNKNOWN", "", ""
         deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
         step_s = self.selectors.confirm_poll_ms / 1000.0
@@ -1279,6 +1296,9 @@ class EasyTraderAdapter:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
+            if (api_res := _eval_api()) is not None:
+                return api_res
+            since_ver = api_buf.version if api_buf is not None else 0
             if err_hit is not None and ok_hit is not None:
                 weak = err_hit[0].startswith((":text(", "text="))
                 if prefer_submitted or weak:
@@ -1286,8 +1306,6 @@ class EasyTraderAdapter:
                 return "UNKNOWN", "", ""
             if err_hit is not None:
                 if err_hit[0].startswith((":text(", "text=")):
-                    if not prefer_submitted:
-                        return "UNKNOWN", err_hit[0], ""
                     seen_weak_err = err_hit[0]
                 else:
                     if not prefer_submitted:
@@ -1295,14 +1313,13 @@ class EasyTraderAdapter:
                     seen_failed = err_hit
             elif ok_hit is not None:
                 return "SUBMITTED", ok_hit[0], ok_hit[1]
-            await _wait_sleep_or_api(min(step_s, remaining))
-            if deadline - time.perf_counter() <= 0:
-                if (api_res := _eval_api()) is not None:
-                    return api_res
-                if prefer_submitted and seen_api_failed is not None:
-                    if api_buf is not None:
-                        api_buf.last_match = seen_api_failed_match
-                    return seen_api_failed
+            await _wait_sleep_or_api(min(step_s, remaining), since_ver=since_ver)
+        if (api_res := _eval_api()) is not None:
+            return api_res
+        if prefer_submitted and seen_api_failed is not None:
+            if api_buf is not None:
+                api_buf.last_match = seen_api_failed_match
+            return seen_api_failed
         if seen_failed is not None:
             return "FAILED", seen_failed[0], seen_failed[1]
         if seen_weak_err is not None:

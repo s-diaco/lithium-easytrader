@@ -1650,3 +1650,293 @@ async def test_chromium_order_api_json_outcome_and_prewarm_server_time(tmp_path)
         server.server_close()
 
 
+@pytest.mark.asyncio
+async def test_poll_weak_error_indicator_waits_for_broker_api_outcome(
+    tmp_path: Path,
+) -> None:
+    """Weak text error hits keep polling for delayed broker_api outcomes without missed wakeups."""
+    from lithium_easytrader.adapter import _API_CURSOR, _API_OUTCOMES, _ApiOutcomeBuffer
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.outcomes import OutcomeEvidence
+
+    selectors = SelectorsConfig(confirm_wait_ms=800, confirm_poll_ms=400)
+    adapter = EasyTraderAdapter(selectors, tmp_path / "shots")
+    page = object()
+
+    weak_ev = OutcomeEvidence(
+        status="UNKNOWN",
+        selector=":text('خطا')",
+        text="",
+        reason="weak_error_indicator",
+    )
+
+    class _FakeMonitor:
+        def __init__(self, read_fn) -> None:
+            self._read_fn = read_fn
+            self.last = OutcomeEvidence()
+            self.wait_calls = 0
+
+        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
+            _ = prefer_submitted
+            self.last = await self._read_fn()
+            return self.last
+
+        async def wait(self, timeout_s: float) -> None:
+            self.wait_calls += 1
+            await asyncio.sleep(timeout_s)
+
+    # Case A: weak_error_indicator observed first, broker_api FAILED arrives 40 ms later.
+    async def _read_weak() -> OutcomeEvidence:
+        return weak_ev
+
+    mon_a = _FakeMonitor(_read_weak)
+    adapter._monitors[page] = mon_a  # type: ignore[assignment]
+    buf_a = _ApiOutcomeBuffer(started_mono=time.perf_counter())
+    seq_a = buf_a.alloc_seq()
+
+    async def _deliver_api_fail() -> None:
+        await asyncio.sleep(0.04)
+        buf_a.record(
+            seq=seq_a,
+            status="FAILED",
+            selector="api:order:PriceIsNotInRangeError:7003",
+            text="PriceIsNotInRangeError:7003",
+        )
+
+    t_buf = _API_OUTCOMES.set(buf_a)
+    t_cur = _API_CURSOR.set(0)
+    try:
+        deliver = asyncio.create_task(_deliver_api_fail())
+        started = time.perf_counter()
+        status, selector, detail = await adapter._poll_submission_outcome(
+            page  # type: ignore[arg-type]
+        )
+        elapsed = time.perf_counter() - started
+        await deliver
+    finally:
+        _API_CURSOR.reset(t_cur)
+        _API_OUTCOMES.reset(t_buf)
+    assert status == "FAILED"
+    assert selector == "api:order:PriceIsNotInRangeError:7003"
+    assert "PriceIsNotInRangeError:7003" in detail
+    assert elapsed < 0.35
+
+    # Case B: api_buf SUBMITTED completes *during* await monitor.read(); must return
+    # immediately without calling monitor.wait() (no missed wakeup).
+    buf_b = _ApiOutcomeBuffer(started_mono=time.perf_counter())
+    seq_b = buf_b.alloc_seq()
+
+    async def _read_during_api() -> OutcomeEvidence:
+        await asyncio.sleep(0.01)
+        buf_b.record(
+            seq=seq_b,
+            status="SUBMITTED",
+            selector="api:order:http_200:ok",
+            text="isSuccessful=true",
+        )
+        return weak_ev
+
+    mon_b = _FakeMonitor(_read_during_api)
+    adapter._monitors[page] = mon_b  # type: ignore[assignment]
+    t_buf = _API_OUTCOMES.set(buf_b)
+    t_cur = _API_CURSOR.set(0)
+    try:
+        status, selector, detail = await adapter._poll_submission_outcome(
+            page  # type: ignore[arg-type]
+        )
+    finally:
+        _API_CURSOR.reset(t_cur)
+        _API_OUTCOMES.reset(t_buf)
+    assert status == "SUBMITTED"
+    assert selector == "api:order:http_200:ok"
+    assert detail == "isSuccessful=true"
+    assert mon_b.wait_calls == 0
+
+    # Case C: weak_error_indicator with no API or strong DOM signal waits until deadline
+    # and returns UNKNOWN while preserving reason="weak_error_indicator".
+    c_selectors = SelectorsConfig(confirm_wait_ms=500, confirm_poll_ms=50)
+    c_adapter = EasyTraderAdapter(c_selectors, tmp_path / "shots")
+    c_calls = 0
+
+    async def _read_weak_then_none() -> OutcomeEvidence:
+        nonlocal c_calls
+        c_calls += 1
+        if c_calls == 1:
+            return weak_ev
+        return OutcomeEvidence(status="UNKNOWN", reason="no_fresh_signal")
+
+    mon_c = _FakeMonitor(_read_weak_then_none)
+    c_adapter._monitors[page] = mon_c  # type: ignore[assignment]
+    started_c = time.perf_counter()
+    status, selector, detail = await c_adapter._poll_submission_outcome(
+        page  # type: ignore[arg-type]
+    )
+    elapsed_c = time.perf_counter() - started_c
+    assert (status, selector, detail) == ("UNKNOWN", ":text('خطا')", "")
+    assert mon_c.last.reason == "weak_error_indicator"
+    assert elapsed_c >= 0.45
+
+    # Case D: fallback polling path (page not in adapter._monitors) also keeps polling
+    # on weak ':text(...)' error matches until broker_api FAILED arrives.
+    d_selectors = SelectorsConfig(
+        confirm_wait_ms=800,
+        confirm_poll_ms=400,
+        error_indicators=[":text('خطا')"],
+        success_indicators=[".ok"],
+    )
+    d_adapter = EasyTraderAdapter(d_selectors, tmp_path / "shots")
+    d_page = object()
+
+    async def _fake_find_fresh(
+        _page: object, candidates: list[str]
+    ) -> tuple[str, str] | None:
+        if candidates == d_adapter.selectors.error_indicators:
+            return (":text('خطا')", "خطا در سفارش")
+        return None
+
+    d_adapter._find_fresh_visible_indicator = _fake_find_fresh  # type: ignore[method-assign]
+    buf_d = _ApiOutcomeBuffer(started_mono=time.perf_counter())
+    seq_d = buf_d.alloc_seq()
+
+    async def _deliver_fallback_fail() -> None:
+        await asyncio.sleep(0.04)
+        buf_d.record(
+            seq=seq_d,
+            status="FAILED",
+            selector="api:order:PriceIsNotInRangeError:7003",
+            text="PriceIsNotInRangeError:7003",
+        )
+
+    t_buf = _API_OUTCOMES.set(buf_d)
+    t_cur = _API_CURSOR.set(0)
+    try:
+        deliver_d = asyncio.create_task(_deliver_fallback_fail())
+        started_d = time.perf_counter()
+        status, selector, detail = await d_adapter._poll_submission_outcome(
+            d_page  # type: ignore[arg-type]
+        )
+        elapsed_d = time.perf_counter() - started_d
+        await deliver_d
+    finally:
+        _API_CURSOR.reset(t_cur)
+        _API_OUTCOMES.reset(t_buf)
+    assert status == "FAILED"
+    assert selector == "api:order:PriceIsNotInRangeError:7003"
+    assert "PriceIsNotInRangeError:7003" in detail
+    assert elapsed_d < 0.35
+
+
+@pytest.mark.asyncio
+async def test_chromium_weak_dom_error_toast_does_not_preempt_broker_api_retry(
+    tmp_path: Path,
+) -> None:
+    """Real Chromium click rendering ':text(\"خطا\")' waits for broker_api and retries."""
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html_body = (
+        "<!doctype html><html><head><meta charset='utf-8'></head><body>"
+        "<button id='send'>ارسال سفارش</button>"
+        "<div id='toast'></div>"
+        "<script>"
+        "let n = 0;"
+        "document.querySelector('#send').addEventListener('click', () => {"
+        "  n += 1;"
+        "  if (n === 1) {"
+        "    document.querySelector('#toast').innerHTML = '<div>خطا در سفارش</div>';"
+        "  }"
+        "  fetch('/core/api/v2/order', {"
+        "    method: 'POST',"
+        "    headers: {'Content-Type': 'application/json'},"
+        "    body: JSON.stringify({attempt: n})"
+        "  });"
+        "});"
+        "</script></body></html>"
+    ).encode()
+
+    state = {"posts": 0}
+    lock = threading.Lock()
+
+    class _RaceHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html_body)))
+            self.end_headers()
+            self.wfile.write(html_body)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+            if self.path != "/core/api/v2/order":
+                self.send_response(404)
+                self.end_headers()
+                return
+            with lock:
+                state["posts"] += 1
+                num = state["posts"]
+            if num == 1:
+                time.sleep(0.06)
+                payload = {
+                    "isSuccessful": False,
+                    "omsError": [{"code": 8701, "name": "OmsCustomError"}],
+                    "message": "8701: خطا در ارسال سفارش",
+                }
+            else:
+                payload = {"isSuccessful": True}
+            raw = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RaceHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[":text('خطا')"],
+            confirm_wait_ms=800,
+            confirm_poll_ms=250,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            outcome = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="weak-dom-broker-api-race"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=3000,
+                retry_interval_ms=250,
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            assert outcome.attempt_timings[0].outcome == "FAILED"
+            assert outcome.attempt_timings[0].evidence_source == "broker_api"
+            assert outcome.attempt_timings[0].matched_selector == "api:order:OmsCustomError:8701"
+            assert outcome.attempt_timings[1].outcome == "SUBMITTED"
+            assert outcome.attempt_timings[1].evidence_source == "broker_api"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
