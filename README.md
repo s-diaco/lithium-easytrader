@@ -208,6 +208,12 @@ orders (`single` by default):
   with `open_click_fallback_reason` recorded. Further submit attempts beyond the
   opening click(s) still wait on `retry_interval_ms` (`>= 300 ms`).
 
+An admin can change the mode from Diagnostics → Safety settings. The choice is
+stored in the ledger and overrides `OPEN_CLICK_MODE` until an admin changes it
+again, including after a process restart. The running scheduler reads it when
+it plans the next open, so a restart is not required for the change to apply.
+`COMPENSATE_BROKER_CLOCK_OFFSET` is not changed by that control.
+
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
 receipt, acceptance, and queue position cannot be guaranteed by this
