@@ -70,3 +70,42 @@ Two decisions need to be made before implementation starts:
 
 1. **Default state** — opt-in (`OPEN_CLICK_LEAD_ENABLED=false`, enable from Diagnostics after live verification; matches how clock compensation was introduced) vs. default-on for `in_page`/`pair` vs. always-on?
 2. **Sample payload** — out-of-band probe price with restore (belt-and-braces, recommended) vs. rely purely on the pre-open `8701` rejection vs. make it configurable?
+
+## 9. Third party plan review by Deepseek
+
+### Verdict
+
+Direction is sound — host-specific pre-open measurement, median/outlier averaging, clamped lead, opt-in rollout, and failure fallback are the right shape. But the plan is **not ready to implement as written**; several safety and measurement assertions are wrong or underspecified.
+
+### Blocking issues
+
+1. **The primary safety guarantee only exists before 08:45.** The app allows arbitrary `execute_at` values — the live findings show orders at `09:31` and `09:33` (`docs/easytrader-live-findings.md:135-143`). Sampling after prewarm for such an order happens during trading hours, where `8701` does not apply and the probe price (`7003`) is the only protection. Needed: explicitly gate sampling to outside trading hours (or explicitly accept the `7003`-only risk after proving it across symbols/sides/price bands); define how `probe_price` is derived (tick size, side, daily band, avoiding client-side form rejection where no request is emitted, handling orders that are already out-of-band tests); and verify the sample response is actually a rejection (`isSuccessful is False`), not just "wait for HTTP 200 (rejection code irrelevant)". If ever accepted, abort/alert immediately.
+
+2. **"Failure = no lead, never block the order" is unsafe after a sample click.** If the form restore (real price refill + readback) fails, continuing with "no lead" risks clicking with the probe price or a half-reset form. Restore failure must **fail closed**: verify the full ticket (symbol, side, quantity, price) after sampling and before live dispatch; if verification cannot be restored, finalize/fail the order rather than submit unknown state. This is separate from measurement failure (no POST/response), which can safely mean "no lead".
+
+3. **Outcome-monitor / page-state side effects are understated.** Prewarm installs the outcome monitor (`adapter.py:1029`), and `execute_prepared_order` skips reinstalling it when the page is already monitored (`adapter.py:1473-1477`, early return at `1120-1122`). Sample clicks will advance monitor generations/journal and can leave rejection toasts, React error/loading state, or a cleared form. "Reset before live dispatch" needs a concrete mechanism: close/reinstall the monitor, wait for/clear stale toast state, re-verify DOM/form state, and confirm the submit button is still connected/enabled. Ideally also test live whether repeated clicks after a rejection behave identically.
+
+4. **The metric definition / evidence is inaccurate.**
+   - `sent_offset_ms` is captured in Python when Playwright emits the request event (`adapter.py:1390-1413`), and live `started_offset_ms` is estimated via `ipc_half_ms` (`adapter.py:1861-1888`). `page.on("request")` is not "the wire send": it is browser-side request observation, and it likely does not include SW→network queue or the ~260 ms cold CORS preflight blocking shown in the HAR findings. The claim "measures the exact live path (Service Worker intercept + CORS + connection pool)" is unverified and probably wrong.
+   - Sampling must reuse the same `ipc_half_ms` mapping from `PAIR_CLICK_JS`'s `events[].started`, not timestamp `time.perf_counter()` before `evaluate`, or sample and live metrics won't match.
+   - §1's figures are inconsistent with the documented live runs: click→POST was `09:31:00.012 → .073` = **61 ms** and `09:33:00.033 → .124` = **91 ms**, matching the manual samples. The `135–160 ms` figure looks like `sent_offset_ms` measured from `_ExecutionTrace.started_mono` (which includes claim/gate/setup), not click-to-send. Fix the premise/figures.
+
+5. **"One batch per `open_at`, reused" is invalid across users/contexts.** Sampling runs inside one order's page lease after prewarm. Pages belong to per-user `BrowserContext`s (`browser.py:299+`), and contexts/caches/connections are closed on release (`close_immediately=True`). Another user's live click does not get the warmed preflight/connection/SW path and may look different. Also, sampling itself **warms** the path it measures (likely a benefit, especially for the ~260 ms preflight) — this must be acknowledged and the measurement applied to the same context/page that will click. Needed: key by `(open_at, user/context)` (or sample per order page), plus an in-flight lock/dedupe for concurrent orders, and explicit handling when the first batch fails.
+
+6. **Guard checks only batch start.** `now < target − guard` isn't enough: per-sample response waits/timeouts, a late prewarm, or concurrent work can push the batch inside the guard or past `dispatch_at`. Add a hard batch deadline, per-sample timeout, stop/kill-switch checks between samples, listener cleanup, and an absolute guarantee that sampling never delays the live dispatch.
+
+### Important clarifications
+
+- **Clamp vs fallback contradiction:** "clamp to `[0, max]`" and "wild values ⇒ fall back to no lead" conflict. Define whether values above `open_click_lead_max_ms` clamp to the cap or are rejected.
+- **Averaging rule:** the edge filter's second-stage offset rule doesn't apply to a scalar; define the exact click-to-send filter and handling of `0`, negative, non-finite, and too-few-kept samples.
+- **Freshness:** reusing `OPEN_EDGE_LEAD_S` / `_fresh_open_edge` semantics for leads couples unrelated windows; use dedicated lead freshness/guard constants.
+- **Timing telemetry / semantics:** applying the lead moves claim/arm/click earlier by `lead + OPEN_CLICK_ARM_LEAD_MS` (~120 ms), so `claim_started_at`, `actual_trigger_at`, `trigger_drift_ms`, and `click_start_drift_ms` all go negative relative to target; the kill-switch cutoff effectively moves earlier. Document this. Also record actual vs planned click drift (`started_at − click_at[0]`) and actual live click-to-send in `order_execution_summary` so the predicted lead can be validated.
+- **Sampling noise:** three samples at quiet T−55s may underestimate CPU/JS latency at 08:45:00 under quote rendering and concurrent orders. Consider more samples/closer to T or a conservative statistic, and use live telemetry to tune.
+- **Operational risk:** three rejected submissions per order/open may hit broker rate limits or create audit noise; mention/mitigate.
+- **Config scope:** §5 lists all four settings as env + `app_state` + Diagnostics form, but the implementation section implies mainly the enabled toggle is runtime-editable. Decide which are runtime-editable vs env-only and test loading precedence/persistence.
+- **Tests:** add the matrix `single/in_page/pair × compensation off/on × lead fresh/stale/absent/outlier`, plus restore-failure fail-closed, monitor isolation, no-delay guarantee, concurrent-order dedupe, and sampling-disabled guards.
+
+### Recommendation on §8 open decisions
+
+1. **Default state:** keep `open_click_lead_enabled=false` opt-in. Given the mid-session safety gap, form-state/monitor side effects, and unverified metric semantics, default-on is premature.
+2. **Sample payload:** use an out-of-band probe price with restore, but only as defense-in-depth behind an out-of-session gate; define the probe-price derivation, verify `isSuccessful is false`, and fail closed on restore failure. Do not make probe-vs-no-probe configurable.
