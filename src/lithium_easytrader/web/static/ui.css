@@ -612,6 +612,18 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
 
 /* ---- Diagnostics */
 .kvs { display: grid; gap: 0; margin: 0; }
+.safety-mode {
+  display: grid; gap: 8px; padding: 9px 0;
+  border-bottom: 1px dashed var(--border);
+}
+.safety-mode .field-label { color: var(--muted); font-size: 13px; font-weight: 500; }
+.safety-mode .hint { margin: 0; }
+.seg.seg-stack { display: grid; width: 100%; min-inline-size: 0; margin: 0; }
+.seg.seg-stack label span {
+  width: 100%; height: auto; min-height: 34px; padding-block: 6px;
+  line-height: 1.3; white-space: normal; text-align: center;
+}
+.seg input:checked + span.is-warn { color: var(--warn); }
 .kv { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px dashed var(--border); }
 .kv:last-child { border-bottom: 0; }
 .kv dt { color: var(--muted); font-size: 13px; }

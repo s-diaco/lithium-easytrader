@@ -220,6 +220,10 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "open_click_single": ("Single click (host/comp)", "تک‌کلیک"),
     "open_click_in_page": ("Single in-page timer", "تک‌کلیک زمان‌سنج درون‌صفحه"),
     "open_click_pair": ("Opening pair (center ± RTT/2)", "جفت کلیک آغاز (مرکز ± RTT/2)"),
+    "safety_open_click_hint": (
+        "Saved for the next open. No restart.",
+        "برای گشایش بعدی ذخیره می‌شود. نیازی به راه‌اندازی دوباره نیست.",
+    ),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),
     "safety_browser": ("Headless browser", "مرورگر پس‌زمینه"),
