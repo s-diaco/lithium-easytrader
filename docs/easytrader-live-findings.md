@@ -102,8 +102,42 @@ Sanitized engineering record of live browser diagnostics captured against `https
 ### Recommended starting configuration
 - Set `OPEN_CLICK_MODE=in_page` and `COMPENSATE_BROKER_CLOCK_OFFSET=false` initially until live `activity.csv` exports confirm how `oms-server-time` aligns with the OMS exchange open window (`8701`).
 
-### Checklist for future live market-hours (`08:45–12:30`) verification
-1. **Confirm live order JSON envelopes:** Verify exact `POST /core/api/v2/order` JSON shapes on a real `isSuccessful: true` acceptance and on additional `omsError` rejection codes (SEO 300 ms rate limit, price tick/band errors, insufficient buying power).
-2. **Test Broker Clock Probe from production VPS:** Click **Probe broker clock** in Dashboard Diagnostics on the deployment host to verify whether `GET /easy/api/account/server-time/<ms>` succeeds unauthenticated (`oms-server-time`) or falls back cleanly to `http-date-edge`.
-3. **Verify DOM fallback selectors:** Capture live DOM toast notifications during submission to confirm/tune `success_indicators` and `error_indicators` in `selectors.yaml` alongside `broker_api`.
-4. **Inspect `OPTIONS` preflight & evaluate read-only reconciliation:** Check `http_responses` in `activity.csv` for first-click `OPTIONS` latency on a fresh Playwright context, and consider adding read-only `GET /core/api/order` reconciliation for resolving `UNKNOWN` orders.
+### Verification progress (updated after live VPS tests)
+1. **Confirm live order JSON envelopes (verified `2026-12-16`):** Live acceptance returns `{"isSuccessful": true}`; out-of-band price rejection returns `HTTP 200` `{"isSuccessful": false, "omsError": [{"code": 7003, "name": "PriceIsNotInRangeError"}], "message": "7003: قیمت خارج از محدوده مجاز می‌باشد"}`. Remaining: confirm additional rejection codes (SEO 300 ms rate limit, insufficient balance) as encountered.
+2. **Test Broker Clock Probe from production VPS (verified `2026-12-16`):** Unauthenticated VPS `Probe broker clock` falls back to `http-date-edge` (`~5.6–6.9 ms` RTT), while `GET /easy/api/account/server-time/<ms>` succeeds (`HTTP 200`) inside the authenticated browser prewarm session.
+3. **Fix `weak_error_indicator` vs `broker_api` race (open — high priority):** Update `_poll_submission_outcome` in `src/lithium_easytrader/adapter.py` so `weak_error_indicator` does not short-circuit before `confirm_wait_ms` expires when `broker_api` or strong DOM evidence may still arrive.
+4. **Check VPS NTP tracking & DOM toast selectors (open):** Inspect `chronyc tracking` / `timedatectl timesync-status` on the VPS regarding the `16–94 ms` `linux-adjtimex` swing, inspect result screenshots to tighten `selectors.yaml` contextual CSS toast selectors, and optionally add warm in-page `fetch()` sampling for `/easy/api/account/server-time/<ms>`.
+
+---
+
+## 6. Production VPS Live Market-Hours Test Findings (`2026-12-16 09:14–09:33 Asia/Tehran`)
+
+Sanitized summary of live production VPS runs executed during TSE market hours with `OPEN_CLICK_MODE=in_page` and `COMPENSATE_BROKER_CLOCK_OFFSET=false` (data extracted from `activity.csv` across `3-Scheduled`, `Guaranteed-Rejection-Live-Order`, and `Tiny-Limit-Order`).
+
+### Admin UI & Persistence
+- Switching **Open click mode** to `in_page` (`09:14:22`) and **Clock compensation** to `off` (`09:14:24`) emitted `open_click_mode_changed` and `execution_settings_updated`, took effect immediately without restart, and persisted across browser reload and container restart via SQLite `app_state`.
+
+### VPS Clock & Network Latency Observations
+- **Ultra-low Iran-VPS latency (`http-date-edge`):**
+  - Dashboard probes (`09:16:32`, `09:16:58`): `rtt_ms` = `6.18 ms` and `5.63 ms`; offsets = `+10.39 ms` and `+16.85 ms`.
+  - Pre-open `open_edge_average_ready` batches (`T-3m` / `T-1m`): averaged `rtt_ms` = `6.13–6.91 ms` (`one_way_ms` = `3.06–3.45 ms`) and offsets = `-0.95 ms`, `+4.40 ms`, and `+6.36 ms`. The outlier filter cleanly rejected a `188.92 ms` RTT stall on the `09:23:45` dry-run batch (`probes_kept: 4`, `probes_dropped: 1`).
+- **Authenticated `oms_server_time` in prewarm vs `diff_ms` cold-latency trap:**
+  - During `order_prewarmed` (authenticated Service Worker context), `GET /easy/api/account/server-time/<client_ms>` succeeded with `HTTP 200` on both live runs while unauthenticated VPS `httpx` GET fell back to `http-date-edge`:
+    - `09:30:05.054`: `diff_ms: 313.0`, `observed_at - client_ms = +503.2 ms`, `serverTimestamp - observed_at = -190.2 ms`
+    - `09:32:05.586`: `diff_ms: 678.0`, `observed_at - client_ms = +762.7 ms`, `serverTimestamp - observed_at = -84.7 ms`
+  - **Key takeaway:** EasyTrader's `diff` value (`serverTimestamp - client_ms`) includes cold connection/TLS/CORS/Service Worker queuing latency and **must never be used raw as a clock offset**. Only symmetric, warm RTT-compensated probes (`serverTimestamp - (t0 + rtt/2)`) are accurate.
+- **Host OS NTP (`linux-adjtimex`):** Reported `synchronized: true` and `estimated_error_ms: 0.0`, while `offset_ms` drifted across `16.31 ms` (`09:24`) → `93.77 ms` (`09:30`) → `74.16 ms` (`09:32`). Check `chronyc tracking` / `timedatectl timesync-status` on the VPS so host kernel drift stays tightly bounded (`< 1–5 ms`).
+
+### Live Execution Runs (`in_page`, `COMPENSATE_BROKER_CLOCK_OFFSET=false`)
+- **Scheduled Dry-Run (`3-Scheduled`, `09:25:00`):**
+  - Completed `DRY_RUN_DONE` cleanly with `claim_duration_ms: 6.583 ms`, `trigger_drift_ms: +6.92 ms`, `exec_duration_ms: 192.4 ms`.
+- **Guaranteed Rejection (`Guaranteed-Rejection-Live-Order`, `09:31:00`, out-of-band price):**
+  - Claimed at `09:30:59.971` (`claim_duration_ms: 10.184 ms`); in-page click dispatched at `09:31:00.012` (`click_start_drift_ms: +12.404 ms`, JS handler duration `49.7 ms`, `button_disabled_before: false`, `button_disabled_after: false`).
+  - `POST /core/api/v2/order` sent at `09:31:00.073` (`sent_offset_ms: 101.78 ms`) and completed at `09:31:00.156` (`response_rtt_ms: 83.16 ms`, `status: 200`, `date_header: null`).
+  - `http_responses` cleanly captured the sanitized rejection: `isSuccessful: false`, `oms_errors: [{"code": 7003, "name": "PriceIsNotInRangeError"}]`, `message: "7003: قیمت خارج از محدوده مجاز می‌باشد"`.
+  - **Race bug discovered (`weak_error_indicator` vs `broker_api`):** At `+194.0 ms` post-click, EasyTrader rendered `"خطا در سفارش"` matching weak selector `:text('خطا')`. Because `_poll_submission_outcome` returned immediately on `evidence.reason == "weak_error_indicator"` (`UNKNOWN`) before the async `resp.json()` task updated `_ApiOutcomeBuffer`, the order finalized as `UNKNOWN (weak_error_indicator)` despite OMS explicitly returning `isSuccessful: false` (`7003`). **Must fix before relying on retries at `08:45:00`** (or an `:text('خطا')` toast on `8701` will halt retries as `UNKNOWN`).
+- **Minimal Acceptance (`Tiny-Limit-Order`, `09:33:00`):**
+  - Claimed at `09:32:59.970` (`claim_duration_ms: 9.263 ms`); in-page click dispatched at `09:33:00.033` (`click_start_drift_ms: +32.52 ms`, JS handler duration `65.0 ms`, `button_disabled_before: false`, `button_disabled_after: false`).
+  - `POST /core/api/v2/order` sent at `09:33:00.124` (`sent_offset_ms: 154.25 ms`) and completed at `09:33:00.217` (`response_rtt_ms: 93.05 ms`, `status: 200`, `date_header: null`).
+  - Confirmed live acceptance JSON envelope is simply `{"isSuccessful": true}` (no `oms_errors` or `message` field). Finalized as `SUBMITTED` via `evidence_source: "broker_api"`, `reason: "broker_api_accepted"`, `matched_selector: "api:order:http_200:ok"` (`outcome_poll: 393.75 ms`).
+  - **DOM selector gap confirmed:** None of `selectors.yaml`'s `success_indicators` matched EasyTrader's live success notification, and only weak `:text('خطا')` matched the rejection toast (`"خطا در سفارش"`), validating `broker_api` as primary detection while leaving `selectors.yaml` toast selectors in need of live markup tuning.
