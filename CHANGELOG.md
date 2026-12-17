@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.6.1...v0.7.0) (2026-12-17)
+
+
+### Features
+
+* drop pair click mode and calibrate single in-page timing ([5b25215](https://github.com/s-diaco/lithium-easytrader/commit/5b2521584ee5ab6b8eeb208d0811586fc9960665))
+* drop pair click mode and calibrate single in-page timing ([809e985](https://github.com/s-diaco/lithium-easytrader/commit/809e985c9bf6e2927d7ff29c54221e9c89d5eccc))
+
+
+### Documentation
+
+* add Deepseek review to click-to-send lead plan ([331e59d](https://github.com/s-diaco/lithium-easytrader/commit/331e59d5d28036049cf62190262a0414a6806704))
+* add pre-open click-to-send lead sampling plan ([2228e19](https://github.com/s-diaco/lithium-easytrader/commit/2228e195d13c7cce6ff1d218a409d9bf46f66b45))
+* note apt and playwright mirrors for production rebuilds ([#42](https://github.com/s-diaco/lithium-easytrader/issues/42)) ([de29ff6](https://github.com/s-diaco/lithium-easytrader/commit/de29ff6792fd373f41e0985ec5d62dbf421721fd))
+
 ## [0.6.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.6.0...v0.6.1) (2026-12-16)
 
 
