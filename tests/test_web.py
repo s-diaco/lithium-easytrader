@@ -941,55 +941,10 @@ def test_retry_fields_same_symbol_warning_and_broker_clock_endpoint(tmp_path: Pa
             assert probe_resp.status_code == 200
             assert "Broker clock offset:" in probe_resp.text
             assert "http-date" in probe_resp.text
-            assert UI_TEXT["open_click_single"][0] in probe_resp.text
-            assert UI_TEXT["diag_pair_host_center"][0] not in probe_resp.text
+            assert UI_TEXT["open_click_in_page"][0] in probe_resp.text
     finally:
         server.shutdown()
         server.server_close()
-
-
-@pytest.mark.parametrize(
-    ("mode", "sync_enabled", "comp", "expect_warning", "label_key"),
-    [
-        ("single", True, False, False, "open_click_single"),
-        ("in_page", True, False, False, "open_click_in_page"),
-        ("pair", False, False, False, "open_click_pair"),
-        ("pair", True, True, False, "open_click_pair"),
-        ("pair", True, False, True, "open_click_pair"),
-    ],
-)
-def test_diag_pair_center_warning_respects_open_click_mode_and_sync(
-    tmp_path: Path,
-    mode: str,
-    sync_enabled: bool,
-    comp: bool,
-    expect_warning: bool,
-    label_key: str,
-) -> None:
-    sub = tmp_path / f"{mode}_{sync_enabled}_{comp}"
-    settings = Settings(
-        data_dir=sub / "data",
-        artifacts_dir=sub / "artifacts",
-        selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
-        dashboard_username="admin",
-        dashboard_password_hash=hash_password("TestPass1234!"),
-        session_secret_key="test-session-secret-key-at-least-32-chars",
-        session_cookie_secure=False,
-        open_click_mode=mode,
-        broker_clock_sync_enabled=sync_enabled,
-        compensate_broker_clock_offset=comp,
-    )
-    client = TestClient(create_app(settings, start_scheduler=False))
-    with client:
-        _login_client(client, "admin", "TestPass1234!")
-        dash = client.get("/")
-        assert dash.status_code == 200
-        assert UI_TEXT["safety_open_click"][0] in dash.text
-        assert UI_TEXT[label_key][0] in dash.text
-        if expect_warning:
-            assert UI_TEXT["diag_pair_host_center"][0] in dash.text
-        else:
-            assert UI_TEXT["diag_pair_host_center"][0] not in dash.text
 
 
 def test_admin_open_click_mode_persists_for_the_scheduler(tmp_path: Path) -> None:
@@ -1016,7 +971,7 @@ def test_admin_open_click_mode_persists_for_the_scheduler(tmp_path: Path) -> Non
         assert 'action="/diagnostics/open-click-mode"' in page.text
         assert 'value="single" checked' in page.text
         assert 'value="in_page"' in page.text
-        assert 'value="pair"' in page.text
+        assert 'value="pair"' not in page.text
         assert UI_TEXT["safety_open_click_hint"][0] in page.text
         assert 'data-theme="light"' in page.text
 
@@ -1027,20 +982,18 @@ def test_admin_open_click_mode_persists_for_the_scheduler(tmp_path: Path) -> Non
                 headers={"HX-Request": "true"},
             )
 
-        paired = post_mode("pair")
-        assert paired.status_code == 200
-        assert 'value="pair" checked' in paired.text
-        assert UI_TEXT["diag_pair_host_center"][0] in paired.text
-        saved_pair = TRANSLATIONS["en"]["flash_open_click_saved"].format(
-            mode=UI_TEXT["open_click_pair"][0]
-        )
-        assert saved_pair in paired.text
-        assert settings.open_click_mode == "pair"
+        rejected_pair = post_mode("pair")
+        assert rejected_pair.status_code == 422
+        assert TRANSLATIONS["en"]["flash_open_click_invalid"] in rejected_pair.text
+        assert settings.open_click_mode == "single"
 
         saved = post_mode("in_page")
         assert saved.status_code == 200
         assert 'value="in_page" checked' in saved.text
-        assert UI_TEXT["diag_pair_host_center"][0] not in saved.text
+        saved_msg = TRANSLATIONS["en"]["flash_open_click_saved"].format(
+            mode=UI_TEXT["open_click_in_page"][0]
+        )
+        assert saved_msg in saved.text
         services = client.app.state.services
         assert services.scheduler.settings is settings
         assert services.scheduler.settings.open_click_mode == "in_page"
@@ -1084,7 +1037,7 @@ def test_admin_open_click_mode_persists_for_the_scheduler(tmp_path: Path) -> Non
         assert UI_TEXT["open_click_in_page"][0] in user_page.text
         denied = client.post(
             "/diagnostics/open-click-mode",
-            data={"csrf_token": alice_csrf, "open_click_mode": "pair"},
+            data={"csrf_token": alice_csrf, "open_click_mode": "single"},
             headers={"HX-Request": "true"},
         )
         assert denied.status_code == 403
@@ -1712,40 +1665,50 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
 
         bad = admin_client.post(
             "/diagnostics/execution-settings",
-            data={"csrf_token": admin_csrf, "open_click_mode": "triple"},
+            data={"csrf_token": admin_csrf, "open_click_mode": "pair"},
             headers={"HX-Request": "true"},
         )
         assert bad.status_code == 422
         assert TRANSLATIONS["en"]["flash_exec_mode_invalid"] in bad.text
 
-        # Toggle to pair without compensation -> shows OOB pair host-clock warning
-        pair_resp = admin_client.post(
+        # Toggle to single without compensation
+        single_resp = admin_client.post(
             "/diagnostics/execution-settings",
-            data={"csrf_token": admin_csrf, "open_click_mode": "pair"},
+            data={"csrf_token": admin_csrf, "open_click_mode": "single"},
             headers={"HX-Request": "true"},
         )
-        assert pair_resp.status_code == 200
-        assert TRANSLATIONS["en"]["flash_exec_settings_saved"] in pair_resp.text
-        assert UI_TEXT["open_click_pair"][0] in pair_resp.text
-        assert UI_TEXT["diag_pair_host_center"][0] in pair_resp.text
+        assert single_resp.status_code == 200
+        assert TRANSLATIONS["en"]["flash_exec_settings_saved"] in single_resp.text
+        assert UI_TEXT["open_click_single"][0] in single_resp.text
         ledger = admin_client.app.state.services.ledger
-        assert ledger.get_state("open_click_mode") == "pair"
+        assert ledger.get_state("open_click_mode") == "single"
         assert ledger.get_state("compensate_broker_clock_offset") == "false"
 
-        # Toggling compensation alone preserves current open_click_mode ("pair") and drops warning
+        # Toggling compensation alone preserves current open_click_mode ("single")
         comp_only = admin_client.post(
             "/diagnostics/execution-settings",
             data={"csrf_token": admin_csrf, "compensate_broker_clock_offset": "true"},
             headers={"HX-Request": "true"},
         )
         assert comp_only.status_code == 200
-        assert admin_client.app.state.services.settings.open_click_mode == "pair"
+        assert admin_client.app.state.services.settings.open_click_mode == "single"
         assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
-        assert ledger.get_state("open_click_mode") == "pair"
+        assert ledger.get_state("open_click_mode") == "single"
         assert ledger.get_state("compensate_broker_clock_offset") == "true"
-        assert UI_TEXT["diag_pair_host_center"][0] not in comp_only.text
 
-        # Switch to in_page + compensation=true and verify audit log & live settings
+        # Toggling open_click_mode alone preserves compensate_broker_clock_offset=True
+        mode_only = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_mode": "in_page"},
+            headers={"HX-Request": "true"},
+        )
+        assert mode_only.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_mode == "in_page"
+        assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+        assert ledger.get_state("open_click_mode") == "in_page"
+        assert ledger.get_state("compensate_broker_clock_offset") == "true"
+
+        # Explicit update of both fields and verify audit log & live settings
         saved = admin_client.post(
             "/diagnostics/execution-settings",
             data={

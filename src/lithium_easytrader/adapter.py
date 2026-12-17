@@ -26,96 +26,62 @@ from .outcomes import OutcomeMonitor
 from .timeutil import now_tehran
 
 logger = logging.getLogger(__name__)
-_PREFER_SUBMITTED: ContextVar[bool] = ContextVar("prefer_submitted_poll", default=False)
 _API_OUTCOMES: ContextVar[_ApiOutcomeBuffer | None] = ContextVar(
     "api_outcomes_buffer", default=None
 )
 _API_CURSOR: ContextVar[int] = ContextVar("api_outcomes_cursor", default=0)
 
-# Opening click(s) run in the page. Playwright loc.click() waits until the
-# button is actionable, so a control that disables itself holds a second click.
-PAIR_CLICK_JS = """(btn, delays) => new Promise((resolve) => {
+# Opening click runs inside the page against an absolute wall-clock epoch ms
+# target so Python->Chromium CDP IPC transit time does not shift dispatch late.
+IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
     const origin = performance.now();
-    let offsets = Array.isArray(delays) ? delays.map(Number) : [];
-    if (offsets.length === 1 && offsets[0] < 0) {
-        offsets = [0];
-    } else if (offsets.length > 1 && offsets[0] < 0) {
-        const gap = Math.max(0, offsets[1] - offsets[0]);
-        offsets = [0, gap];
-    }
-    const events = new Array(offsets.length);
-    let left = offsets.length;
-    if (!left) {
-        resolve({origin, resolved_at: performance.now(), events: []});
-        return;
-    }
-    const isPair = offsets.length > 1;
-    if (isPair) {
-        window.__leOutcome?.armPair?.(offsets.length);
-    }
-    offsets.forEach((delay, index) => {
-        const target = origin + delay;
-        let rearm = 0;
-        const fire = () => {
-            const rem = target - performance.now();
-            if (rem > 0.5 && rearm < 5) {
-                rearm += 1;
-                setTimeout(fire, rem);
-                return;
-            }
-            const started = performance.now();
-            const connected = Boolean(btn && btn.isConnected);
-            const disabled = Boolean(btn && btn.disabled);
-            let dispatched = false;
-            let error = null;
-            const onHit = () => { dispatched = true; };
+    const targetNum = Number(targetEpochMs);
+    const delay = Number.isFinite(targetNum) ? Math.max(0, targetNum - Date.now()) : 0;
+    const target = origin + delay;
+    let rearm = 0;
+    const fire = () => {
+        const rem = target - performance.now();
+        if (rem > 0 && rearm < 10) {
+            rearm += 1;
+            setTimeout(fire, rem);
+            return;
+        }
+        const wallRem = Number.isFinite(targetNum) ? targetNum - Date.now() : 0;
+        if (wallRem > 0 && rearm < 10) {
+            rearm += 1;
+            setTimeout(fire, wallRem);
+            return;
+        }
+        const started = performance.now();
+        const connected = Boolean(btn && btn.isConnected);
+        const disabled = Boolean(btn && btn.disabled);
+        let dispatched = false;
+        let error = null;
+        const onHit = () => { dispatched = true; };
+        if (connected && !disabled) {
+            btn.addEventListener('click', onHit, {capture: true, once: true});
+        }
+        try {
             if (connected && !disabled) {
-                btn.addEventListener('click', onHit, {capture: true, once: true});
+                btn.click();
             }
-            try {
-                if (connected && !disabled) {
-                    btn.click();
-                }
-            } catch (err) {
-                error = String(err);
-            } finally {
-                if (btn) {
-                    try { btn.removeEventListener('click', onHit, {capture: true}); } catch (_) {}
-                }
+        } catch (err) {
+            error = String(err);
+        } finally {
+            if (btn) {
+                try { btn.removeEventListener('click', onHit, {capture: true}); } catch (_) {}
             }
-            const disabled_after = Boolean(btn && btn.disabled);
-            const completed = performance.now();
-            events[index] = {
-                started, completed, dispatched, disabled, disabled_after, connected, error
-            };
-            if (--left === 0) {
-                if (isPair) {
-                    window.__leOutcome?.disarmPair?.();
-                }
-                resolve({origin, resolved_at: performance.now(), events});
-            }
-        };
-        setTimeout(fire, Math.max(0, target - performance.now()));
-    });
+        }
+        const disabled_after = Boolean(btn && btn.disabled);
+        const completed = performance.now();
+        resolve({
+            origin,
+            resolved_at: performance.now(),
+            event: {started, completed, dispatched, disabled, disabled_after, connected, error},
+        });
+    };
+    setTimeout(fire, delay);
 })"""
-
-
-def performance_click_targets(
-    click_at: tuple[datetime, ...],
-    *,
-    wall_now: datetime,
-    perf_now_ms: float = 0.0,
-) -> list[float]:
-    """Map wall-clock click times onto performance.now(), keeping the gap if late."""
-    targets = [
-        perf_now_ms + (moment - wall_now).total_seconds() * 1000.0 for moment in click_at[:2]
-    ]
-    if len(targets) == 1 and targets[0] < perf_now_ms:
-        return [perf_now_ms]
-    if len(targets) == 2 and targets[0] < perf_now_ms:
-        gap = targets[1] - targets[0]
-        return [perf_now_ms, perf_now_ms + gap]
-    return targets
 
 
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -464,9 +430,8 @@ class _ApiOutcomeBuffer:
         self.event.set()
 
     def evaluate(
-        self, cursor: int, *, prefer_submitted: bool
+        self, cursor: int
     ) -> tuple[tuple[Literal["SUBMITTED", "FAILED"], str, str], _ApiOutcomeMatch] | None:
-        _ = prefer_submitted
         floor = self.first_click_cursor if self.first_click_cursor is not None else 0
         relevant_all = [entry for entry in self.entries if entry.seq > min(cursor, floor)]
         signals = tuple(
@@ -1138,33 +1103,21 @@ class EasyTraderAdapter:
     async def _poll_submission_outcome(
         self, page: Page
     ) -> tuple[Literal["SUBMITTED", "FAILED", "UNKNOWN"], str, str]:
-        """Bound all browser inspection and sleeps by a real monotonic deadline.
-
-        An opening pair keeps watching after a rejection so the other click's
-        fill is not thrown away.
-        """
-        prefer_submitted = _PREFER_SUBMITTED.get()
+        """Bound all browser inspection and sleeps by a real monotonic deadline."""
         api_buf = _API_OUTCOMES.get()
         api_cursor = _API_CURSOR.get()
         if api_buf is not None:
             api_buf.last_match = None
-        seen_api_failed: tuple[Literal["SUBMITTED", "FAILED"], str, str] | None = None
-        seen_api_failed_match: _ApiOutcomeMatch | None = None
 
         def _eval_api() -> tuple[Literal["SUBMITTED", "FAILED"], str, str] | None:
-            nonlocal seen_api_failed, seen_api_failed_match
             if api_buf is None:
                 return None
-            res = api_buf.evaluate(api_cursor, prefer_submitted=prefer_submitted)
+            res = api_buf.evaluate(api_cursor)
             if res is None:
                 return None
             tuple_val, match_obj = res
-            if tuple_val[0] == "SUBMITTED" or not prefer_submitted:
-                api_buf.last_match = match_obj
-                return tuple_val
-            seen_api_failed = tuple_val
-            seen_api_failed_match = match_obj
-            return None
+            api_buf.last_match = match_obj
+            return tuple_val
 
         async def _wait_monitor_or_api(
             wait_s: float, since_ver: int | None = None
@@ -1212,14 +1165,13 @@ class EasyTraderAdapter:
         monitor = self._monitors.get(page)
         if monitor is not None:
             deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
-            seen_failed_evidence = None
             seen_weak_evidence = None
             try:
                 async with asyncio.timeout(self.selectors.confirm_wait_ms / 1000.0):
                     while (remaining := deadline - time.perf_counter()) > 0:
                         if (api_res := _eval_api()) is not None:
                             return api_res
-                        evidence = await monitor.read(prefer_submitted=prefer_submitted)
+                        evidence = await monitor.read()
                         if time.perf_counter() >= deadline:
                             break
                         if (api_res := _eval_api()) is not None:
@@ -1233,14 +1185,12 @@ class EasyTraderAdapter:
                         ):
                             return "UNKNOWN", evidence.selector, evidence.text
                         if evidence.status == "FAILED":
-                            seen_failed_evidence = evidence
-                            if not prefer_submitted:
-                                return evidence.status, evidence.selector, evidence.text
-                        elif evidence.reason == "weak_error_indicator":
+                            return evidence.status, evidence.selector, evidence.text
+                        if evidence.reason == "weak_error_indicator":
                             # Weak text-matched errors (:text(...)) must not cut off
                             # confirm_wait_ms while broker_api or strong DOM may arrive.
                             seen_weak_evidence = evidence
-                        elif evidence.reason != "no_fresh_signal" and not prefer_submitted:
+                        elif evidence.reason != "no_fresh_signal":
                             return evidence.status, evidence.selector, evidence.text
                         await _wait_monitor_or_api(
                             min(remaining, self.selectors.confirm_poll_ms / 1000),
@@ -1250,18 +1200,6 @@ class EasyTraderAdapter:
                 pass
             if (api_res := _eval_api()) is not None:
                 return api_res
-            if prefer_submitted and seen_api_failed is not None:
-                if api_buf is not None:
-                    api_buf.last_match = seen_api_failed_match
-                return seen_api_failed
-            if (
-                prefer_submitted
-                and seen_failed_evidence is not None
-                and monitor.last.reason
-                not in ("observer_unavailable", "conflicting_or_overflowed_evidence")
-            ):
-                monitor.last = seen_failed_evidence
-                return "FAILED", seen_failed_evidence.selector, seen_failed_evidence.text
             if seen_weak_evidence is not None and monitor.last.reason == "no_fresh_signal":
                 monitor.last = seen_weak_evidence
             monitor.last = replace(
@@ -1276,7 +1214,6 @@ class EasyTraderAdapter:
             return "UNKNOWN", "", ""
         deadline = time.perf_counter() + self.selectors.confirm_wait_ms / 1000.0
         step_s = self.selectors.confirm_poll_ms / 1000.0
-        seen_failed: tuple[str, str] | None = None
         seen_weak_err: str | None = None
         while (remaining := deadline - time.perf_counter()) > 0:
             if (api_res := _eval_api()) is not None:
@@ -1301,27 +1238,19 @@ class EasyTraderAdapter:
             since_ver = api_buf.version if api_buf is not None else 0
             if err_hit is not None and ok_hit is not None:
                 weak = err_hit[0].startswith((":text(", "text="))
-                if prefer_submitted or weak:
+                if weak:
                     return "SUBMITTED", ok_hit[0], ok_hit[1]
                 return "UNKNOWN", "", ""
             if err_hit is not None:
                 if err_hit[0].startswith((":text(", "text=")):
                     seen_weak_err = err_hit[0]
                 else:
-                    if not prefer_submitted:
-                        return "FAILED", err_hit[0], err_hit[1]
-                    seen_failed = err_hit
+                    return "FAILED", err_hit[0], err_hit[1]
             elif ok_hit is not None:
                 return "SUBMITTED", ok_hit[0], ok_hit[1]
             await _wait_sleep_or_api(min(step_s, remaining), since_ver=since_ver)
         if (api_res := _eval_api()) is not None:
             return api_res
-        if prefer_submitted and seen_api_failed is not None:
-            if api_buf is not None:
-                api_buf.last_match = seen_api_failed_match
-            return seen_api_failed
-        if seen_failed is not None:
-            return "FAILED", seen_failed[0], seen_failed[1]
         if seen_weak_err is not None:
             return "UNKNOWN", seen_weak_err, ""
         return "UNKNOWN", "", ""
@@ -1340,15 +1269,15 @@ class EasyTraderAdapter:
         should_continue: Callable[[], Awaitable[bool]] | None = None,
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
-        initial_click_at: tuple[datetime, ...] | None = None,
+        initial_click_at: datetime | None = None,
     ) -> SubmitOutcome:
         """Execute with buffered diagnostics.
 
         A supplied first_dispatch_guard must check should_continue after any wait,
         then revalidate its time boundary last. Direct callers without a guard
         retain the ordinary should_continue check immediately before dispatch.
-        ``initial_click_at`` schedules one click or an opening pair inside the
-        page, capped by ``retry_max_attempts``.
+        ``initial_click_at`` schedules one opening click inside the page via
+        ``IN_PAGE_CLICK_JS``.
         """
         trace = _ExecutionTrace()
         http_events: list[dict[str, object]] = []
@@ -1561,16 +1490,15 @@ class EasyTraderAdapter:
         should_continue: Callable[[], Awaitable[bool]] | None = None,
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
-        initial_click_at: tuple[datetime, ...] | None = None,
+        initial_click_at: datetime | None = None,
     ) -> SubmitOutcome:
         """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page.
 
         Retries fire on the retry interval only: never await broker poll/confirm between
         clicks. Background polls may stop further clicks on SUBMITTED or non-retryable
         FAILED, but UNKNOWN never stops the click loop — after the loop, UNKNOWN is
-        returned only when no success/failure was confirmed. In-page scheduled
-        clicks (1 or 2 attempts, capped by ``retry_max_attempts``) fire via
-        ``PAIR_CLICK_JS``; a fill on either click of an opening pair is SUBMITTED.
+        returned only when no success/failure was confirmed. An in-page scheduled opening
+        click fires via ``IN_PAGE_CLICK_JS``; retries still wait on ``retry_interval_ms``.
         """
 
         async def capture(prefix: str) -> str | None:
@@ -1601,10 +1529,7 @@ class EasyTraderAdapter:
 
         slot_factory = acquire_submit_slot or _noop_slot
         max_attempts = max(1, retry_max_attempts)
-        scheduled_at = tuple(initial_click_at or ())[: min(2, max_attempts)]
-        scheduled_n = len(scheduled_at)
-        is_pair = scheduled_n >= 2
-        click_label = "opening pair" if is_pair else "scheduled click"
+        use_in_page = initial_click_at is not None
         loop_start_mono = time.perf_counter()
         retry_deadline = loop_start_mono + retry_window_ms / 1000.0
         last_click_mono: float | None = None
@@ -1634,12 +1559,9 @@ class EasyTraderAdapter:
             click_num: int,
             timing: AttemptTiming,
             *,
-            pair: bool = False,
-            siblings: tuple[AttemptTiming, ...] = (),
             api_cursor: int = 0,
         ) -> None:
             nonlocal decided_status, decided_sel, saw_failed, last_err_detail
-            token = _PREFER_SUBMITTED.set(pair)
             cursor_token = _API_CURSOR.set(api_cursor)
             try:
                 try:
@@ -1654,25 +1576,14 @@ class EasyTraderAdapter:
                         timing.reason = "poll_cancelled_for_next_click"
                     if timing.outcome == "IN_PROGRESS":
                         timing.outcome = "UNKNOWN"
-                    for sib in siblings:
-                        if not sib.reason:
-                            sib.reason = timing.reason
-                        if sib.outcome == "IN_PROGRESS":
-                            sib.outcome = "UNKNOWN"
                     raise
                 except Exception as exc:
                     timing.outcome = "UNKNOWN"
                     timing.outcome_detected_at = now_tehran().isoformat()
                     timing.reason = f"poll_exception:{type(exc).__name__}"
-                    for sib in siblings:
-                        sib.outcome = "UNKNOWN"
-                        sib.outcome_detected_at = timing.outcome_detected_at
-                        if not sib.reason:
-                            sib.reason = timing.reason
                     return
             finally:
                 _API_CURSOR.reset(cursor_token)
-                _PREFER_SUBMITTED.reset(token)
 
             timing.outcome = outcome_status
             timing.outcome_detected_at = now_tehran().isoformat()
@@ -1711,18 +1622,6 @@ class EasyTraderAdapter:
                     timing.observed_signals = [dict(item) for item in evidence.signals]
                     if evidence.text and not timing.matched_text:
                         timing.matched_text = evidence.text[:200]
-            for sib in siblings:
-                sib.outcome = timing.outcome
-                sib.outcome_detected_at = timing.outcome_detected_at
-                if not sib.reason:
-                    sib.reason = timing.reason
-                sib.matched_selector = timing.matched_selector
-                sib.matched_text = timing.matched_text
-                sib.evidence_source = timing.evidence_source
-                sib.browser_observed_ms = timing.browser_observed_ms
-                sib.browser_click_ms = timing.browser_click_ms
-                sib.browser_generation = timing.browser_generation
-                sib.click_trusted = timing.click_trusted
 
             if outcome_status == "SUBMITTED":
                 decided_status = "SUBMITTED"
@@ -1748,7 +1647,7 @@ class EasyTraderAdapter:
             # UNKNOWN: never stop the click loop; reconcile after attempts/window end.
 
         try:
-            if scheduled_n:
+            if initial_click_at is not None:
                 timing = AttemptTiming(
                     attempt=1,
                     started_at=now_tehran().isoformat(),
@@ -1767,7 +1666,7 @@ class EasyTraderAdapter:
                 else:
                     slot_started = time.perf_counter()
                     payload = None
-                    pair_api_cursor = 0
+                    click_api_cursor = 0
                     wall_before = now_tehran()
                     mono_before = time.perf_counter()
                     eval_exc: BaseException | None = None
@@ -1783,13 +1682,14 @@ class EasyTraderAdapter:
                         if not allowed:
                             timing.reason = "first_dispatch_aborted"
                         else:
-                            pair_api_cursor = api_buf.mark() if api_buf is not None else 0
+                            click_api_cursor = api_buf.mark() if api_buf is not None else 0
                             if api_buf is not None and api_buf.first_click_cursor is None:
-                                api_buf.first_click_cursor = pair_api_cursor
+                                api_buf.first_click_cursor = click_api_cursor
                             wall_before = now_tehran()
                             mono_before = time.perf_counter()
-                            delays = performance_click_targets(
-                                scheduled_at, wall_now=wall_before, perf_now_ms=0.0
+                            target_epoch_ms = initial_click_at.timestamp() * 1000.0
+                            remaining_s = max(
+                                0.0, (initial_click_at - wall_before).total_seconds()
                             )
                             placeholder = ClickTiming(
                                 started_at=wall_before.isoformat(),
@@ -1801,11 +1701,13 @@ class EasyTraderAdapter:
                             timing.click_calls.append(placeholder)
                             eval_timeout_s = max(
                                 self.selectors.action_timeout_ms / 1000.0,
-                                (max(delays) / 1000.0) + 5.0,
+                                remaining_s + 5.0,
                             )
                             try:
                                 async with asyncio.timeout(eval_timeout_s):
-                                    payload = await submit_loc.evaluate(PAIR_CLICK_JS, delays)
+                                    payload = await submit_loc.evaluate(
+                                        IN_PAGE_CLICK_JS, target_epoch_ms
+                                    )
                             except BaseException as exc:
                                 placeholder.result = "RAISED"
                                 placeholder.completed_at = now_tehran().isoformat()
@@ -1824,7 +1726,7 @@ class EasyTraderAdapter:
                         return SubmitOutcome(
                             status="UNKNOWN",
                             detail=(
-                                f"click_call_exception on {click_label} "
+                                "click_call_exception on scheduled click "
                                 f"({type(eval_exc).__name__}). "
                                 "Check EasyTrader open orders manually."
                             ),
@@ -1834,11 +1736,8 @@ class EasyTraderAdapter:
 
                     if allowed:
                         mono_after = time.perf_counter()
-                        if (
-                            not isinstance(payload, dict)
-                            or not isinstance(payload.get("events"), list)
-                            or len(payload["events"]) < scheduled_n
-                        ):
+                        ev = payload.get("event") if isinstance(payload, dict) else None
+                        if not isinstance(payload, dict) or not isinstance(ev, dict):
                             placeholder.result = "RAISED"
                             placeholder.completed_at = now_tehran().isoformat()
                             placeholder.duration_ms = round(
@@ -1851,7 +1750,7 @@ class EasyTraderAdapter:
                             return SubmitOutcome(
                                 status="UNKNOWN",
                                 detail=(
-                                    f"click_call_exception on {click_label} (invalid payload). "
+                                    "click_call_exception on scheduled click (invalid payload). "
                                     "Check EasyTrader open orders manually."
                                 ),
                                 screenshot_name=shot,
@@ -1860,155 +1759,66 @@ class EasyTraderAdapter:
 
                         origin = float(payload["origin"])
                         resolved_at = float(payload["resolved_at"])
-                        events = payload["events"][:scheduled_n]
                         js_ms = max(0.0, resolved_at - origin)
                         ipc_half_ms = max(0.0, ((mono_after - mono_before) * 1000.0 - js_ms) / 2.0)
                         wall_origin = wall_before + timedelta(milliseconds=ipc_half_ms)
                         mono_origin = mono_before + ipc_half_ms / 1000.0
 
-                        def _make_click_timing(
-                            ev: dict, prev_started: float | None
-                        ) -> ClickTiming:
-                            ev_started = float(ev["started"])
-                            ev_completed = float(ev.get("completed", ev_started))
-                            fired = wall_origin + timedelta(milliseconds=ev_started - origin)
-                            completed = wall_origin + timedelta(
-                                milliseconds=ev_completed - origin
-                            )
-                            fire_mono = mono_origin + (ev_started - origin) / 1000.0
-                            gap = (
-                                None
-                                if prev_started is None
-                                else round(ev_started - prev_started, 3)
-                            )
-                            return ClickTiming(
-                                started_at=fired.isoformat(),
-                                started_offset_ms=round(
-                                    (fire_mono - trace.started_mono) * 1000.0, 3
-                                ),
-                                gap_ms=gap,
-                                completed_at=completed.isoformat(),
-                                duration_ms=round(max(0.0, ev_completed - ev_started), 3),
-                                result="RAISED" if ev.get("error") else "RETURNED",
-                                dispatch_method="in_page_js",
-                                button_disabled_before=(
-                                    bool(ev["disabled"]) if "disabled" in ev else None
-                                ),
-                                button_disabled_after=(
-                                    bool(ev["disabled_after"]) if "disabled_after" in ev else None
-                                ),
-                            )
+                        ev_started = float(ev["started"])
+                        ev_completed = float(ev.get("completed", ev_started))
+                        fired = wall_origin + timedelta(milliseconds=ev_started - origin)
+                        completed = wall_origin + timedelta(milliseconds=ev_completed - origin)
+                        fire_mono = mono_origin + (ev_started - origin) / 1000.0
+                        click_timing = ClickTiming(
+                            started_at=fired.isoformat(),
+                            started_offset_ms=round(
+                                (fire_mono - trace.started_mono) * 1000.0, 3
+                            ),
+                            gap_ms=None,
+                            completed_at=completed.isoformat(),
+                            duration_ms=round(max(0.0, ev_completed - ev_started), 3),
+                            result="RAISED" if ev.get("error") else "RETURNED",
+                            dispatch_method="in_page_js",
+                            button_disabled_before=(
+                                bool(ev["disabled"]) if "disabled" in ev else None
+                            ),
+                            button_disabled_after=(
+                                bool(ev["disabled_after"]) if "disabled_after" in ev else None
+                            ),
+                        )
 
                         timing.click_calls.clear()
-                        if any(ev.get("error") for ev in events):
-                            prev_started: float | None = None
-                            if events[0].get("dispatched") or events[0].get("error"):
-                                timing.click_calls.append(_make_click_timing(events[0], None))
-                                prev_started = float(events[0]["started"])
-                            if is_pair and (events[1].get("dispatched") or events[1].get("error")):
-                                err_second = AttemptTiming(
-                                    attempt=2,
-                                    started_at=(
-                                        wall_origin
-                                        + timedelta(
-                                            milliseconds=float(events[1]["started"]) - origin
-                                        )
-                                    ).isoformat(),
-                                    retry_interval_ms=retry_interval_ms,
-                                    retry_window_ms=retry_window_ms,
-                                    confirm_wait_ms=self.selectors.confirm_wait_ms,
-                                    reason="click_call_exception",
-                                    outcome="UNKNOWN",
-                                )
-                                err_second.click_calls.append(
-                                    _make_click_timing(events[1], prev_started)
-                                )
-                                trace.attempts.append(err_second)
+                        if ev.get("error"):
+                            timing.click_calls.append(click_timing)
                             timing.reason = "click_call_exception"
                             timing.outcome = "UNKNOWN"
                             timing.outcome_detected_at = now_tehran().isoformat()
-                            total_calls = sum(len(item.click_calls) for item in trace.attempts)
                             shot = await capture(self._order_shot_prefix(order, "unknown"))
                             return SubmitOutcome(
                                 status="UNKNOWN",
                                 detail=(
-                                    f"click_call_exception on {click_label} "
-                                    f"(attempts={max(1, total_calls)}). "
+                                    "click_call_exception on scheduled click (attempts=1). "
                                     "Check EasyTrader open orders manually."
                                 ),
                                 screenshot_name=shot,
-                                attempts=max(1, total_calls),
+                                attempts=1,
                             )
 
-                        if not any(ev.get("dispatched") for ev in events):
+                        if not ev.get("dispatched"):
                             timing.reason = (
                                 "submit_button_disconnected"
-                                if any(not ev.get("connected", True) for ev in events)
+                                if not ev.get("connected", True)
                                 else "submit_button_disabled"
                             )
                         else:
                             try:
-                                prev_started = None
-                                pair_dispatched: list[AttemptTiming] = []
-                                if events[0].get("dispatched"):
-                                    timing.click_calls.append(_make_click_timing(events[0], None))
-                                    prev_started = float(events[0]["started"])
-                                    pair_dispatched.append(timing)
-                                    clicks_sent += 1
-                                else:
-                                    timing.outcome = "SKIPPED"
-                                    timing.reason = (
-                                        "submit_button_disconnected"
-                                        if not events[0].get("connected", True)
-                                        else "submit_button_disabled"
-                                    )
-
-                                if is_pair:
-                                    second_started = (
-                                        wall_origin
-                                        + timedelta(
-                                            milliseconds=float(events[1]["started"]) - origin
-                                        )
-                                        if events[1].get("dispatched")
-                                        else now_tehran()
-                                    )
-                                    second_timing = AttemptTiming(
-                                        attempt=2,
-                                        started_at=second_started.isoformat(),
-                                        retry_interval_ms=retry_interval_ms,
-                                        retry_window_ms=retry_window_ms,
-                                        confirm_wait_ms=self.selectors.confirm_wait_ms,
-                                    )
-                                    trace.attempts.append(second_timing)
-                                    if events[1].get("dispatched"):
-                                        second_timing.click_calls.append(
-                                            _make_click_timing(events[1], prev_started)
-                                        )
-                                        pair_dispatched.append(second_timing)
-                                        clicks_sent += 1
-                                    else:
-                                        second_timing.outcome = "SKIPPED"
-                                        second_timing.reason = (
-                                            "submit_button_disconnected"
-                                            if not events[1].get("connected", True)
-                                            else "submit_button_disabled"
-                                        )
-
-                                first_ev = next(
-                                    (ev for ev in events if ev.get("dispatched")), events[0]
-                                )
-                                first_fire_mono = mono_origin + (
-                                    float(first_ev["started"]) - origin
-                                ) / 1000.0
-                                retry_deadline = first_fire_mono + retry_window_ms / 1000.0
+                                timing.click_calls.append(click_timing)
+                                clicks_sent += 1
+                                retry_deadline = fire_mono + retry_window_ms / 1000.0
                                 last_click_mono = time.perf_counter()
                                 trace.previous_click_mono = last_click_mono
 
-                                poll_timing = pair_dispatched[-1]
-                                siblings = tuple(
-                                    item for item in pair_dispatched if item is not poll_timing
-                                )
-                                with _timed_phase(poll_timing, "confirmation"):
+                                with _timed_phase(timing, "confirmation"):
                                     if self.selectors.confirm_button:
                                         _, confirm_loc = await self._find_first(
                                             page,
@@ -2019,17 +1829,14 @@ class EasyTraderAdapter:
                                             await confirm_loc.click(
                                                 timeout=self.selectors.action_timeout_ms
                                             )
-                                poll_name = "submit-poll-pair" if is_pair else "submit-poll-1"
                                 poll_tasks.append(
                                     asyncio.create_task(
                                         run_poll(
                                             clicks_sent,
-                                            poll_timing,
-                                            pair=is_pair,
-                                            siblings=siblings,
-                                            api_cursor=pair_api_cursor,
+                                            timing,
+                                            api_cursor=click_api_cursor,
                                         ),
-                                        name=poll_name,
+                                        name="submit-poll-1",
                                     )
                                 )
                             except asyncio.CancelledError:
@@ -2067,7 +1874,7 @@ class EasyTraderAdapter:
                         attempts=0,
                     )
 
-            for attempt in range((scheduled_n + 1) if scheduled_n else 1, max_attempts + 1):
+            for attempt in range(2 if use_in_page else 1, max_attempts + 1):
                 if decided_status is not None:
                     break
 

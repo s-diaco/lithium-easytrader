@@ -100,7 +100,8 @@ Sanitized engineering record of live browser diagnostics captured against `https
 - **Admin Web UI Execution Timing Settings:** Exposes `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET` in Diagnostics (`#exec-settings-form` -> `POST /diagnostics/execution-settings`), applying changes live and persisting them across restarts in SQLite `app_state`.
 
 ### Recommended starting configuration
-- Set `OPEN_CLICK_MODE=in_page` and `COMPENSATE_BROKER_CLOCK_OFFSET=false` initially until live `activity.csv` exports confirm how `oms-server-time` aligns with the OMS exchange open window (`8701`).
+- `OPEN_CLICK_MODE=in_page` (default; `pair` removed, `single` retained as Playwright fallback) and `COMPENSATE_BROKER_CLOCK_OFFSET=false` initially until live `activity.csv` exports confirm how `oms-server-time` aligns with the OMS exchange open window (`8701`).
+- Phase 1 single-click calibration uses an absolute-epoch in-page timer (`targetEpochMs - Date.now()` with `OPEN_CLICK_ARM_LEAD_MS=80`) and logs `planned_click_at`, `planned_click_drift_ms`, `observed_order_post_sent_at`, and `observed_click_to_send_ms` in `order_execution_summary`.
 
 ### Verification progress (updated after live VPS tests)
 1. **Confirm live order JSON envelopes (verified `2026-12-16`):** Live acceptance returns `{"isSuccessful": true}`; out-of-band price rejection returns `HTTP 200` `{"isSuccessful": false, "omsError": [{"code": 7003, "name": "PriceIsNotInRangeError"}], "message": "7003: قیمت خارج از محدوده مجاز می‌باشد"}`. Remaining: confirm additional rejection codes (SEO 300 ms rate limit, insufficient balance) as encountered.

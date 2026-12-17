@@ -13,7 +13,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
-from .adapter import AttemptTiming, EasyTraderAdapter, PrewarmResult, SessionCheckResult
+from .adapter import (
+    ORDER_API_PATH_RE,
+    AttemptTiming,
+    EasyTraderAdapter,
+    PrewarmResult,
+    SessionCheckResult,
+)
 from .browser import BrowserManager
 from .config import Settings
 from .ledger import Ledger, OrderRecord
@@ -42,11 +48,9 @@ OPEN_EDGE_LEAD_S = 180
 OPEN_EDGE_PROBES = 5
 # Leave the last seconds for prewarm and the precision wait.
 OPEN_EDGE_MIN_REMAINING_S = 20
-# Above this averaged RTT, the opening pair is too wide; fall back to one click.
-OPEN_EDGE_MAX_RTT_MS = 500.0
-# Claim is about 5–21ms and the dispatch gate about 1–10ms. Arm the page
-# timers before the first click so that work does not shrink the gap.
-OPEN_CLICK_ARM_LEAD_MS = 40
+# Claim is about 5–21ms, the dispatch gate about 1–10ms, and CDP IPC ~15–35ms.
+# Arm the page timer early enough that all of that completes before the target.
+OPEN_CLICK_ARM_LEAD_MS = 80
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +77,7 @@ class OpenClickPlan:
     applied_offset_ms: float
     center_reason: str
     host_error_exceeds_one_way: bool = False
-    mode: Literal["single", "in_page", "pair"] = "single"
+    mode: Literal["in_page", "single"] = "in_page"
     fallback_reason: str | None = None
 
 
@@ -518,21 +522,16 @@ class OrderScheduler:
     def _plan_open_clicks(
         self, open_at: datetime, *, retry_max_attempts: int = 1
     ) -> OpenClickPlan:
-        """Plan opening click(s) while always respecting COMPENSATE_BROKER_CLOCK_OFFSET.
+        """Plan the single opening click while always respecting COMPENSATE_BROKER_CLOCK_OFFSET.
 
-        A dashboard Probe is only a check and never places these clicks. Only a
-        fresh pre-open edge average can activate ``OPEN_CLICK_MODE=pair`` (when
-        ``retry_max_attempts >= 2`` and averaged ``rtt <= OPEN_EDGE_MAX_RTT_MS``).
+        A dashboard Probe is only a check and never places these clicks.
         """
+        _ = retry_max_attempts
         center_at, applied_ms = self._resolve_effective_target(open_at)
         center_reason = "applied" if applied_ms else "host_clock"
         configured_mode = self.settings.open_click_mode
         edge = self._fresh_open_edge(open_at)
         if edge is None:
-            mode: Literal["single", "in_page", "pair"] = (
-                "in_page" if configured_mode == "in_page" else "single"
-            )
-            fallback_reason = "missing_or_stale_edge" if configured_mode == "pair" else None
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
@@ -544,60 +543,13 @@ class OrderScheduler:
                 applied_offset_ms=applied_ms,
                 center_reason=center_reason,
                 host_error_exceeds_one_way=False,
-                mode=mode,
-                fallback_reason=fallback_reason,
+                mode=configured_mode,
+                fallback_reason=None,
             )
 
         one_way_ms = edge.rtt_ms / 2.0
         host_error_exceeds_one_way = abs(edge.offset_ms) > one_way_ms
         sample_at = edge.sampled_at.isoformat()
-        if configured_mode == "pair":
-            if retry_max_attempts < 2:
-                return OpenClickPlan(
-                    fresh=True,
-                    open_at=open_at,
-                    center_at=center_at,
-                    click_at=(center_at,),
-                    rtt_ms=edge.rtt_ms,
-                    one_way_ms=one_way_ms,
-                    sample_at=sample_at,
-                    applied_offset_ms=applied_ms,
-                    center_reason=center_reason,
-                    host_error_exceeds_one_way=host_error_exceeds_one_way,
-                    mode="single",
-                    fallback_reason="retry_max_attempts_below_two",
-                )
-            if edge.rtt_ms > OPEN_EDGE_MAX_RTT_MS:
-                return OpenClickPlan(
-                    fresh=True,
-                    open_at=open_at,
-                    center_at=center_at,
-                    click_at=(center_at,),
-                    rtt_ms=edge.rtt_ms,
-                    one_way_ms=one_way_ms,
-                    sample_at=sample_at,
-                    applied_offset_ms=applied_ms,
-                    center_reason=center_reason,
-                    host_error_exceeds_one_way=host_error_exceeds_one_way,
-                    mode="single",
-                    fallback_reason="open_edge_rtt_too_high",
-                )
-            delta = timedelta(milliseconds=one_way_ms)
-            return OpenClickPlan(
-                fresh=True,
-                open_at=open_at,
-                center_at=center_at,
-                click_at=(center_at - delta, center_at + delta),
-                rtt_ms=edge.rtt_ms,
-                one_way_ms=one_way_ms,
-                sample_at=sample_at,
-                applied_offset_ms=applied_ms,
-                center_reason=center_reason,
-                host_error_exceeds_one_way=host_error_exceeds_one_way,
-                mode="pair",
-                fallback_reason=None,
-            )
-
         return OpenClickPlan(
             fresh=True,
             open_at=open_at,
@@ -1009,9 +961,9 @@ class OrderScheduler:
                 click_plan = self._plan_open_clicks(
                     target_dt, retry_max_attempts=order.retry_max_attempts
                 )
-                arm_in_page = (not effective_dry_run) and click_plan.mode in ("in_page", "pair")
+                arm_in_page = (not effective_dry_run) and click_plan.mode == "in_page"
                 # Claim and the gate run before the click so they do not delay
-                # in-page dispatch or shrink a pair gap.
+                # in-page dispatch.
                 dispatch_at = (
                     click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
                     if arm_in_page
@@ -1021,41 +973,20 @@ class OrderScheduler:
                 def _apply_plan_warnings(plan: OpenClickPlan) -> None:
                     compensation_details.pop("warning", None)
                     warnings: list[str] = []
-                    if not effective_dry_run and plan.fallback_reason == "open_edge_rtt_too_high":
-                        logger.warning(
-                            "Pre-open edge RTT %.1f ms exceeds %.1f ms cap for %s; "
-                            "falling back to single click",
-                            plan.rtt_ms,
-                            OPEN_EDGE_MAX_RTT_MS,
-                            okey,
-                        )
-                        warnings.append("open_edge_rtt_too_high")
-                    elif (
-                        not effective_dry_run
-                        and plan.fallback_reason == "retry_max_attempts_below_two"
-                    ):
-                        logger.warning(
-                            "OPEN_CLICK_MODE=pair requires retry_max_attempts >= 2 for %s; "
-                            "falling back to single click",
-                            okey,
-                        )
-                        warnings.append("open_click_pair_requires_two_attempts")
                     if (
                         not effective_dry_run
                         and plan.center_reason == "host_clock"
                         and plan.host_error_exceeds_one_way
                     ):
-                        target_noun = "opening pair" if plan.mode == "pair" else "single click"
                         host_warn = (
-                            f"host offset exceeds one-way; this {target_noun} "
+                            "host offset exceeds one-way; this single click "
                             "stays on the host clock"
                         )
                         warnings.append(host_warn)
                         logger.warning(
                             "Host offset exceeds one-way for %s; compensation is off "
-                            "so the %s stays on the host clock",
+                            "so the single click stays on the host clock",
                             okey,
-                            target_noun,
                         )
                     if warnings:
                         compensation_details["warning"] = ": ".join(warnings)
@@ -1098,17 +1029,6 @@ class OrderScheduler:
                 effective_dry_run = (
                     effective_dry_run or self.settings.force_dry_run or latest.dry_run
                 )
-                if not effective_dry_run and latest.retry_max_attempts != order.retry_max_attempts:
-                    click_plan = self._plan_open_clicks(
-                        target_dt, retry_max_attempts=latest.retry_max_attempts
-                    )
-                    arm_in_page = click_plan.mode in ("in_page", "pair")
-                    dispatch_at = (
-                        click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
-                        if arm_in_page
-                        else effective_target_dt
-                    )
-                    _apply_plan_warnings(click_plan)
                 effective_interval_ms = max(
                     latest.retry_interval_ms, self.settings.min_symbol_order_interval_ms
                 )
@@ -1130,7 +1050,9 @@ class OrderScheduler:
                     on_retry_rejection=_on_retry_rejection,
                     first_dispatch_guard=_first_dispatch_guard,
                     initial_click_at=(
-                        click_plan.click_at if (not effective_dry_run and arm_in_page) else None
+                        click_plan.click_at[0]
+                        if (not effective_dry_run and arm_in_page)
+                        else None
                     ),
                 )
                 completed_dt = now_tehran()
@@ -1176,6 +1098,46 @@ class OrderScheduler:
                         if effective_dry_run
                         else click_plan.center_reason
                     )
+                    planned_click_dt = (
+                        click_plan.click_at[0]
+                        if (not effective_dry_run and arm_in_page)
+                        else None
+                    )
+                    planned_click_drift_ms = (
+                        round(
+                            (
+                                datetime.fromisoformat(first_call.started_at) - planned_click_dt
+                            ).total_seconds()
+                            * 1000.0,
+                            3,
+                        )
+                        if first_call is not None and planned_click_dt is not None
+                        else None
+                    )
+                    first_order_post = next(
+                        (
+                            ev
+                            for ev in outcome.http_responses
+                            if str(ev.get("method", "")).upper() == "POST"
+                            and ORDER_API_PATH_RE.search(str(ev.get("path", "")))
+                        ),
+                        None,
+                    )
+                    raw_post_sent_offset = (
+                        first_order_post.get("sent_offset_ms")
+                        if first_order_post is not None
+                        else None
+                    )
+                    observed_click_to_send_ms = (
+                        round(
+                            float(raw_post_sent_offset) - float(first_call.started_offset_ms),
+                            3,
+                        )
+                        if first_call is not None
+                        and isinstance(raw_post_sent_offset, (int, float))
+                        and not isinstance(raw_post_sent_offset, bool)
+                        else None
+                    )
                     self.ledger.add_audit_log(
                         "order_execution_summary",
                         user_id=uid,
@@ -1217,6 +1179,18 @@ class OrderScheduler:
                             "open_click_host_error_exceeds_one_way": (
                                 click_plan.host_error_exceeds_one_way
                             ),
+                            "planned_click_at": (
+                                planned_click_dt.isoformat()
+                                if planned_click_dt is not None
+                                else None
+                            ),
+                            "planned_click_drift_ms": planned_click_drift_ms,
+                            "observed_order_post_sent_at": (
+                                first_order_post.get("sent_at")
+                                if first_order_post is not None
+                                else None
+                            ),
+                            "observed_click_to_send_ms": observed_click_to_send_ms,
                             "scheduled_not_before_at": target_dt.isoformat(),
                             "first_browser_event_ms": next(
                                 (

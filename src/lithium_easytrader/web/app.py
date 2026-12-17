@@ -427,11 +427,6 @@ def create_app(
                 if broker_clock.warning
                 else ""
             ),
-            "pair_host_centered_warning": (
-                services.settings.open_click_mode == "pair"
-                and services.settings.broker_clock_sync_enabled
-                and not services.settings.compensate_broker_clock_offset
-            ),
             "now_tehran_str": format_tehran(now_t),
             "now_utc_str": now_u.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "server_epoch_ms": to_epoch_ms(now_t),
@@ -1339,7 +1334,7 @@ def create_app(
         request: Request,
         user: AdminCsrfUser,
         open_click_mode: str | None = Form(None),
-        compensate_broker_clock_offset: str = Form(""),
+        compensate_broker_clock_offset: str | None = Form(None),
     ) -> Response:
         """Persist runtime execution timing controls (open click mode & clock compensation)."""
         lang = _request_lang(request)
@@ -1359,7 +1354,15 @@ def create_app(
                 return RedirectResponse(url="/#diag", status_code=303)
             chosen_mode = parsed_mode
 
-        comp = compensate_broker_clock_offset.strip().lower() in ("true", "1", "on", "yes")
+        if compensate_broker_clock_offset is None:
+            comp = services.settings.compensate_broker_clock_offset
+        else:
+            comp = compensate_broker_clock_offset.strip().lower() in (
+                "true",
+                "1",
+                "on",
+                "yes",
+            )
         services.ledger.set_runtime_execution_settings(
             open_click_mode=chosen_mode,
             compensate_broker_clock_offset=comp,

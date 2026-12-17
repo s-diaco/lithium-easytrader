@@ -428,17 +428,26 @@ def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
     }
 
     reopened.set_runtime_execution_settings(
-        open_click_mode="pair",
+        open_click_mode="single",
         compensate_broker_clock_offset=False,
     )
     final_ledger = Ledger(db_path)
     assert final_ledger.get_runtime_execution_settings() == {
-        "open_click_mode": "pair",
+        "open_click_mode": "single",
         "compensate_broker_clock_offset": False,
     }
-    assert final_ledger.get_state("open_click_mode") == "pair"
+    assert final_ledger.get_state("open_click_mode") == "single"
     assert final_ledger.get_state("compensate_broker_clock_offset") == "false"
 
+    # Legacy stored 'pair' coerces to 'in_page' on read
+    final_ledger.set_state("open_click_mode", "pair")
+    assert final_ledger.get_runtime_execution_settings()["open_click_mode"] == "in_page"
+
+    with pytest.raises(ValueError, match="open_click_mode"):
+        reopened.set_runtime_execution_settings(
+            open_click_mode="pair",
+            compensate_broker_clock_offset=False,
+        )
     with pytest.raises(ValueError, match="open_click_mode"):
         reopened.set_runtime_execution_settings(
             open_click_mode="invalid",

@@ -18,12 +18,10 @@ from lithium_easytrader.adapter import (
     PrewarmResult,
     SessionCheckResult,
     SubmitOutcome,
-    performance_click_targets,
 )
 from lithium_easytrader.auth import hash_password
 from lithium_easytrader.config import OrderInput, SelectorsConfig, Settings
 from lithium_easytrader.ledger import Ledger
-from lithium_easytrader.outcomes import OutcomeEvidence
 from lithium_easytrader.scheduler import OpenEdgeAverage, OrderScheduler
 from lithium_easytrader.timeutil import (
     BrokerClockStatus,
@@ -1014,6 +1012,7 @@ async def test_no_click_without_claim_or_preparation(tmp_path, monkeypatch):
 
 async def test_first_submit_claim_and_audit_boundaries(tmp_path, monkeypatch):
     scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.open_click_mode = "single"
     target = now_tehran() + timedelta(milliseconds=20)
     # Seed a fractional future time in a real ledger, not just the OrderRecord.
     with scheduler.ledger._connect() as conn:
@@ -1047,6 +1046,7 @@ async def test_first_gate_rewaits_if_clock_steps_back_after_claim(tmp_path, monk
     import lithium_easytrader.scheduler as module
 
     scheduler, order = first_submit_fixture(tmp_path)
+    scheduler.settings.open_click_mode = "single"
     target = order.execute_at_dt
     wall = target
     waits = 0
@@ -1138,15 +1138,15 @@ def _summary(scheduler: OrderScheduler, user_id: int, order_key: str) -> dict:
     return json.loads(event.details_json)
 
 
-async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monkeypatch):
-    """Pre-open average sets the gap. Default 'single' and retry_max_attempts=1 stay single."""
+async def test_open_click_planning_and_in_page_retry_cadence(tmp_path, monkeypatch):
+    """Pre-open average sets clock compensation; single in_page click retries on 350ms cadence."""
     cluster = [(100.0, 40.0), (100.0, 42.0), (100.0, 38.0), (100.0, 41.0), (100.0, 800.0)]
     assert average_edge_samples(cluster) == (100.0, 40.25)
     assert average_edge_samples([(100.0, 40.0), (100.0, 800.0)]) is None
 
     scheduler, order = first_submit_fixture(tmp_path)
     assert order is not None
-    scheduler.settings.open_click_mode = "pair"
+    scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 300
     scheduler.settings.broker_clock_sync_enabled = True
@@ -1164,8 +1164,8 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
                 retry_max_attempts=2,
             ),
             OrderInput(
-                order_id="pair-open",
-                symbol="PAIR",
+                order_id="in-page-open",
+                symbol="INPAGE",
                 side="buy",
                 quantity=1,
                 price=100,
@@ -1177,17 +1177,17 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         default_max_order_value=1_000_000,
     )
     stale_order = scheduler.ledger.get_order(order.user_id, "stale-open")
-    pair_order = scheduler.ledger.get_order(order.user_id, "pair-open")
-    assert stale_order is not None and pair_order is not None
+    in_page_order = scheduler.ledger.get_order(order.user_id, "in-page-open")
+    assert stale_order is not None and in_page_order is not None
     open_at = order.execute_at_dt
-    # A fresh manual Probe, including an 800ms stall, must not place the clicks.
+    # A fresh manual Probe must not shift opening clicks.
     scheduler.ledger.set_broker_clock_status(
         BrokerClockStatus(100.0, 800.0, "http-date-edge", now_tehran().isoformat(), None)
     )
     manual = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
     assert manual.fresh is False
-    assert manual.mode == "single"
-    assert manual.fallback_reason == "missing_or_stale_edge"
+    assert manual.mode == "in_page"
+    assert manual.fallback_reason is None
     assert manual.click_at == (open_at,)
     assert manual.rtt_ms is None
     assert manual.applied_offset_ms == 0.0
@@ -1222,10 +1222,9 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     assert scheduler._plan_open_clicks(open_at, retry_max_attempts=2).click_at == (open_at,)
     collected = scheduler._plan_open_clicks(future, retry_max_attempts=2)
     assert collected.fresh is True
-    assert collected.mode == "pair"
+    assert collected.mode == "in_page"
     assert collected.rtt_ms == 40.25
-    assert collected.click_at[1] - collected.click_at[0] == timedelta(milliseconds=40.25)
-    assert collected.click_at[1] - collected.click_at[0] != timedelta(milliseconds=800)
+    assert collected.click_at == (future - timedelta(milliseconds=100),)
 
     # Outside the pre-open window (still inside the old 30 minute window).
     scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
@@ -1242,43 +1241,34 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         rtt_ms=40.25,
     )
     center = open_at - timedelta(milliseconds=100)
-    one_way = timedelta(milliseconds=20.125)
 
-    # Default 'single' never sends a pair even with fresh edge and attempts >= 2.
     scheduler.settings.open_click_mode = "single"
-    default_single = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
-    assert default_single.fresh is True
-    assert default_single.mode == "single"
-    assert default_single.fallback_reason is None
-    assert default_single.click_at == (center,)
+    single_plan = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
+    assert single_plan.fresh is True
+    assert single_plan.mode == "single"
+    assert single_plan.fallback_reason is None
+    assert single_plan.click_at == (center,)
 
-    # Opt-in 'pair' still respects retry_max_attempts == 1.
-    scheduler.settings.open_click_mode = "pair"
-    capped_single = scheduler._plan_open_clicks(open_at, retry_max_attempts=1)
-    assert capped_single.fresh is True
-    assert capped_single.mode == "single"
-    assert capped_single.fallback_reason == "retry_max_attempts_below_two"
-    assert capped_single.click_at == (center,)
-
-    # Compensation off keeps the pair centered on the host clock.
+    # Compensation off keeps the single click on the host clock.
+    scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.compensate_broker_clock_offset = False
-    centered = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
-    assert centered.fresh is True
-    assert centered.mode == "pair"
-    assert centered.center_reason == "host_clock"
-    assert centered.center_at == open_at
-    assert centered.host_error_exceeds_one_way is True
-    assert centered.click_at == (open_at - one_way, open_at + one_way)
+    host_plan = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
+    assert host_plan.fresh is True
+    assert host_plan.mode == "in_page"
+    assert host_plan.center_reason == "host_clock"
+    assert host_plan.center_at == open_at
+    assert host_plan.host_error_exceeds_one_way is True
+    assert host_plan.click_at == (open_at,)
 
     scheduler.settings.compensate_broker_clock_offset = True
     fresh_plan = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
     assert fresh_plan.fresh is True
-    assert fresh_plan.mode == "pair"
+    assert fresh_plan.mode == "in_page"
     assert fresh_plan.center_reason == "applied"
     assert fresh_plan.one_way_ms == 20.125
     assert fresh_plan.rtt_ms == 40.25
     assert fresh_plan.sample_at == sampled_at.isoformat()
-    assert fresh_plan.click_at == (center - one_way, center + one_way)
+    assert fresh_plan.click_at == (center,)
 
     seen: list = []
 
@@ -1290,12 +1280,12 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     scheduler.adapter = Recording()
     scheduler._open_edges.pop(open_at.isoformat(), None)
     await scheduler._execute_order_lifecycle(stale_order)
-    assert seen[-1] is None
+    assert seen[-1] == open_at
     stale_summary = _summary(scheduler, order.user_id, "stale-open")
     assert stale_summary["open_click_fresh"] is False
-    assert stale_summary["open_click_mode"] == "single"
-    assert stale_summary["open_click_fallback_reason"] == "missing_or_stale_edge"
-    assert len(stale_summary["open_click_at"]) == 1
+    assert stale_summary["open_click_mode"] == "in_page"
+    assert stale_summary["open_click_fallback_reason"] is None
+    assert stale_summary["open_click_at"] == [open_at.isoformat()]
     assert stale_summary["open_click_one_way_ms"] is None
     assert stale_summary["open_click_rtt_ms"] is None
     assert stale_summary["scheduled_at"] == open_at.isoformat()
@@ -1313,38 +1303,26 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
     assert single_summary["open_click_mode"] == "single"
     assert single_summary["open_click_configured_mode"] == "single"
 
-    scheduler.settings.open_click_mode = "pair"
-    await scheduler._execute_order_lifecycle(pair_order)
-    assert seen[-1] is not None and len(seen[-1]) == 2
-    assert seen[-1][1] - seen[-1][0] == timedelta(milliseconds=40.25)
-    fresh_summary = _summary(scheduler, order.user_id, "pair-open")
+    scheduler.settings.open_click_mode = "in_page"
+    await scheduler._execute_order_lifecycle(in_page_order)
+    assert seen[-1] == center
+    fresh_summary = _summary(scheduler, order.user_id, "in-page-open")
     fresh_clicks = [datetime.fromisoformat(item) for item in fresh_summary["open_click_at"]]
     scheduled = datetime.fromisoformat(fresh_summary["scheduled_at"])
     assert fresh_summary["open_click_fresh"] is True
-    assert fresh_summary["open_click_mode"] == "pair"
-    assert fresh_summary["open_click_configured_mode"] == "pair"
+    assert fresh_summary["open_click_mode"] == "in_page"
+    assert fresh_summary["open_click_configured_mode"] == "in_page"
     assert fresh_summary["open_click_fallback_reason"] is None
     assert fresh_summary["open_click_rtt_ms"] == 40.25
     assert fresh_summary["open_click_one_way_ms"] == 20.125
     assert fresh_summary["open_click_sample_at"] == sampled_at.isoformat()
     assert fresh_summary["scheduled_at"] == open_at.isoformat()
-    assert fresh_clicks[1] - fresh_clicks[0] == timedelta(milliseconds=40.25)
-    assert fresh_clicks[0] == scheduled - timedelta(milliseconds=120.125)
+    assert fresh_clicks == [scheduled - timedelta(milliseconds=100)]
     assert fresh_summary["open_click_center_reason"] == "applied"
 
-    # Defense-in-depth: retry_max_attempts=1 caps an opening pair at one click,
-    # retry_max_attempts=2 sends the pair, and retry_max_attempts=3 adds a 350ms retry.
+    # retry_max_attempts=1 fires once in-page; retry_max_attempts=2 adds a 350ms retry.
     t1 = datetime.fromisoformat("2026-12-15T08:44:59.960+03:30")
-    t2 = t1 + timedelta(milliseconds=80)
-    late = performance_click_targets(
-        (t1, t2),
-        wall_now=t1 + timedelta(milliseconds=25),
-        perf_now_ms=1000.0,
-    )
-    assert late[1] - late[0] == pytest.approx(80)
-    assert late[0] == pytest.approx(1000)
-
-    wall = {"now": t1}
+    wall = {"now": t1 - timedelta(milliseconds=20)}
     real_sleep = asyncio.sleep
 
     def fake_now() -> datetime:
@@ -1356,40 +1334,33 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
 
     monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", fake_now)
     monkeypatch.setattr("lithium_easytrader.adapter.asyncio.sleep", fake_sleep)
-    state = {"evals": 0, "clicks": 0, "gap": 0.0}
+    state = {"evals": 0, "clicks": 0, "target_epoch_ms": None}
 
-    async def page_eval(script, arg=None):
-        _ = (script, arg)
-        return 5_000.0
-
-    async def loc_eval(script, delays):
+    async def loc_eval(script, target_epoch_ms):
         _ = script
         state["evals"] += 1
-        if len(delays) >= 2:
-            state["gap"] = delays[1] - delays[0]
-        wall["now"] += timedelta(milliseconds=delays[-1])
+        state["target_epoch_ms"] = target_epoch_ms
+        delay_ms = max(0.0, target_epoch_ms - wall["now"].timestamp() * 1000.0)
+        wall["now"] += timedelta(milliseconds=delay_ms)
         origin = 5_000.0
         return {
             "origin": origin,
-            "resolved_at": origin + delays[-1],
-            "events": [
-                {
-                    "started": origin + delay,
-                    "completed": origin + delay,
-                    "dispatched": True,
-                    "disabled": False,
-                    "connected": True,
-                    "error": None,
-                }
-                for delay in delays
-            ],
+            "resolved_at": origin + delay_ms,
+            "event": {
+                "started": origin + delay_ms,
+                "completed": origin + delay_ms,
+                "dispatched": True,
+                "disabled": False,
+                "connected": True,
+                "error": None,
+            },
         }
 
     async def extra_click(**kwargs):
         _ = kwargs
         state["clicks"] += 1
 
-    class BracketProbe(EasyTraderAdapter):
+    class SingleInPageProbe(EasyTraderAdapter):
         def __init__(self, path: Path) -> None:
             super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
             self.locator = SimpleNamespace(click=extra_click, evaluate=loc_eval)
@@ -1407,13 +1378,9 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         async def _mark_visible_indicators(self, *args):
             return None
 
-    class _Page:
-        async def evaluate(self, script, arg=None):
-            return await page_eval(script, arg)
-
-    probe = BracketProbe(tmp_path)
-    page = _Page()
-    ticket = SimpleNamespace(user_id=1, order_key="bracket")
+    probe = SingleInPageProbe(tmp_path)
+    page = object()
+    ticket = SimpleNamespace(user_id=1, order_key="single-in-page-retry")
     prepared = PrewarmResult(None, "#send", probe.locator, outcome_ready=True)
 
     async def allow() -> bool:
@@ -1428,22 +1395,16 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         retry_max_attempts=1,
         retry_window_ms=5000,
         retry_interval_ms=350,
-        initial_click_at=(t1, t2),
+        initial_click_at=t1,
     )
     assert state["evals"] == 1
     assert state["clicks"] == 0
+    assert state["target_epoch_ms"] == pytest.approx(t1.timestamp() * 1000.0)
     assert one.attempts == 1
-    one_starts = [
-        datetime.fromisoformat(call.started_at)
-        for timing in one.attempt_timings
-        for call in timing.click_calls
-    ]
-    assert len(one_starts) == 1
 
     state["evals"] = 0
     state["clicks"] = 0
-    state["gap"] = 0.0
-    wall["now"] = t1
+    wall["now"] = t1 - timedelta(milliseconds=20)
     two = await probe.execute_prepared_order(
         page,
         ticket,
@@ -1453,46 +1414,19 @@ async def test_fresh_pair_spaced_by_rtt_stale_sample_stays_single(tmp_path, monk
         retry_max_attempts=2,
         retry_window_ms=5000,
         retry_interval_ms=350,
-        initial_click_at=(t1, t2),
+        initial_click_at=t1,
     )
     assert state["evals"] == 1
-    assert state["clicks"] == 0
+    assert state["clicks"] == 1
     assert two.attempts == 2
-    two_starts = [
+    starts = [
         datetime.fromisoformat(call.started_at)
         for timing in two.attempt_timings
         for call in timing.click_calls
     ]
-    assert len(two_starts) == 2
-    assert two_starts[1] - two_starts[0] == timedelta(milliseconds=80)
-
-    state["evals"] = 0
-    state["clicks"] = 0
-    state["gap"] = 0.0
-    wall["now"] = t1
-    outcome = await probe.execute_prepared_order(
-        page,
-        ticket,
-        effective_dry_run=False,
-        prepared=prepared,
-        first_dispatch_guard=allow,
-        retry_max_attempts=3,
-        retry_window_ms=5000,
-        retry_interval_ms=350,
-        initial_click_at=(t1, t2),
-    )
-    assert state["evals"] == 1
-    assert state["gap"] == pytest.approx(80)
-    assert state["clicks"] == 1
-    starts = [
-        datetime.fromisoformat(call.started_at)
-        for timing in outcome.attempt_timings
-        for call in timing.click_calls
-    ]
-    assert len(starts) == 3
-    assert starts[1] - starts[0] == timedelta(milliseconds=80)
-    later_ms = (starts[2] - starts[1]).total_seconds() * 1000
-    assert 300 <= later_ms <= 350
+    assert len(starts) == 2
+    later_ms = (starts[1] - starts[0]).total_seconds() * 1000
+    assert 340 <= later_ms <= 360
 
 
 async def test_open_edge_batch_does_not_block_and_retries_once(tmp_path, monkeypatch, caplog):
@@ -1536,54 +1470,13 @@ async def test_open_edge_batch_does_not_block_and_retries_once(tmp_path, monkeyp
     assert "Pre-open edge average unavailable" in caplog.text
 
 
-async def test_pair_poll_keeps_a_later_fill(tmp_path):
-    from lithium_easytrader.adapter import _PREFER_SUBMITTED
-
-    adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500, confirm_poll_ms=20), tmp_path)
-
-    class _Monitor:
-        def __init__(self) -> None:
-            self.n = 0
-            self.last = OutcomeEvidence()
-
-        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
-            _ = prefer_submitted
-            self.n += 1
-            if self.n == 1:
-                self.last = OutcomeEvidence(
-                    status="FAILED", selector=".err", text="rejected", reason="fresh_indicator"
-                )
-            else:
-                self.last = OutcomeEvidence(
-                    status="SUBMITTED", selector=".ok", text="filled", reason="fresh_indicator"
-                )
-            return self.last
-
-        async def wait(self, seconds: float) -> None:
-            _ = seconds
-
-    page = object()
-    adapter._monitors[page] = _Monitor()
-    token = _PREFER_SUBMITTED.set(True)
-    try:
-        status, selector, _text = await adapter._poll_submission_outcome(page)
-    finally:
-        _PREFER_SUBMITTED.reset(token)
-    assert status == "SUBMITTED"
-    assert selector == ".ok"
-    adapter._monitors[page] = _Monitor()
-    status, selector, _text = await adapter._poll_submission_outcome(page)
-    assert status == "FAILED"
-    assert selector == ".err"
-
-
-async def test_pair_first_dispatch_guard_runs_after_pacing_and_aborts_cleanly(tmp_path):
+async def test_in_page_first_dispatch_guard_runs_after_pacing_and_aborts_cleanly(tmp_path):
     scheduler, order = first_submit_fixture(tmp_path)
     events: list[str] = []
     allowed = {"ok": True}
 
-    async def loc_eval(script, delays):
-        raise AssertionError("PAIR_CLICK_JS must not run when guard aborts")
+    async def loc_eval(script, target_epoch_ms):
+        raise AssertionError("IN_PAGE_CLICK_JS must not run when guard aborts")
 
     class GuardAdapter(EasyTraderAdapter):
         def __init__(self, path: Path) -> None:
@@ -1629,10 +1522,7 @@ async def test_pair_first_dispatch_guard_runs_after_pacing_and_aborts_cleanly(tm
         prepared=PrewarmResult(None, "#send", scheduler.adapter.locator, outcome_ready=True),
         acquire_submit_slot=slot,
         first_dispatch_guard=guard,
-        initial_click_at=(
-            order_at - timedelta(milliseconds=20),
-            order_at + timedelta(milliseconds=20),
-        ),
+        initial_click_at=order_at,
     )
     assert events == ["pacing", "guard"]
     assert outcome.status == "FAILED"
@@ -1642,41 +1532,31 @@ async def test_pair_first_dispatch_guard_runs_after_pacing_and_aborts_cleanly(tm
     assert outcome.attempt_timings[0].outcome == "FAILED"
 
 
-async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tmp_path):
+async def test_in_page_clock_comp_preserves_unclamped_request_and_attempt_outcomes(tmp_path):
     scheduler, order = first_submit_fixture(tmp_path)
-    scheduler.settings.open_click_mode = "pair"
+    scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.max_broker_clock_compensation_ms = 300
     recorded_timings: list[AttemptTiming] = []
 
-    class PairSummaryAdapter(EasyTraderAdapter):
+    class InPageSummaryAdapter(EasyTraderAdapter):
         def __init__(self, path: Path) -> None:
             super().__init__(SelectorsConfig(confirm_wait_ms=500), path)
             self.locator = SimpleNamespace(evaluate=self._loc_eval)
 
-        async def _loc_eval(self, script, delays):
-            _ = script
+        async def _loc_eval(self, script, target_epoch_ms):
+            _ = (script, target_epoch_ms)
             origin = 1000.0
             return {
                 "origin": origin,
-                "resolved_at": origin + delays[1],
-                "events": [
-                    {
-                        "started": origin + delays[0],
-                        "completed": origin + delays[0],
-                        "dispatched": True,
-                        "disabled": False,
-                        "connected": True,
-                        "error": None,
-                    },
-                    {
-                        "started": origin + delays[1],
-                        "completed": origin + delays[1],
-                        "dispatched": True,
-                        "disabled": False,
-                        "connected": True,
-                        "error": None,
-                    },
-                ],
+                "resolved_at": origin,
+                "event": {
+                    "started": origin,
+                    "completed": origin,
+                    "dispatched": True,
+                    "disabled": False,
+                    "connected": True,
+                    "error": None,
+                },
             }
 
         async def check_session(self, page) -> SessionCheckResult:
@@ -1702,13 +1582,13 @@ async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tm
             recorded_timings.extend(out.attempt_timings)
             return out
 
-    scheduler.adapter = PairSummaryAdapter(tmp_path)
+    scheduler.adapter = InPageSummaryAdapter(tmp_path)
     open_at = order.execute_at_dt
     scheduler.ledger.import_orders(
         order.user_id,
         [
             OrderInput(
-                order_id="pair-host",
+                order_id="inpage-host",
                 symbol="فولاد",
                 side="buy",
                 quantity=1,
@@ -1718,7 +1598,7 @@ async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tm
                 retry_max_attempts=2,
             ),
             OrderInput(
-                order_id="pair-comp",
+                order_id="inpage-comp",
                 symbol="شستا",
                 side="buy",
                 quantity=1,
@@ -1730,9 +1610,9 @@ async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tm
         ],
         default_max_order_value=1_000_000,
     )
-    pair_host = scheduler.ledger.get_order(order.user_id, "pair-host")
-    pair_comp = scheduler.ledger.get_order(order.user_id, "pair-comp")
-    assert pair_host is not None and pair_comp is not None
+    inpage_host = scheduler.ledger.get_order(order.user_id, "inpage-host")
+    inpage_comp = scheduler.ledger.get_order(order.user_id, "inpage-comp")
+    assert inpage_host is not None and inpage_comp is not None
 
     scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
         sampled_at=open_at - timedelta(seconds=60),
@@ -1741,21 +1621,21 @@ async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tm
     )
 
     scheduler.settings.compensate_broker_clock_offset = False
-    await scheduler._execute_order_lifecycle(pair_host)
-    summary_host = _summary(scheduler, order.user_id, "pair-host")
+    await scheduler._execute_order_lifecycle(inpage_host)
+    summary_host = _summary(scheduler, order.user_id, "inpage-host")
     assert summary_host["clock_compensation"]["reason"] == "disabled"
     assert summary_host["clock_compensation"]["applied_ms"] == 0.0
     assert summary_host["effective_target_at"] == open_at.isoformat()
     assert summary_host["open_click_center_reason"] == "host_clock"
-    assert summary_host["open_click_mode"] == "pair"
-    assert "opening pair stays on the host clock" in summary_host["clock_compensation"]["warning"]
-    assert len(recorded_timings) == 2
-    assert [t.outcome for t in recorded_timings] == ["SUBMITTED", "SUBMITTED"]
+    assert summary_host["open_click_mode"] == "in_page"
+    assert "single click stays on the host clock" in summary_host["clock_compensation"]["warning"]
+    assert len(recorded_timings) == 1
+    assert recorded_timings[0].outcome == "SUBMITTED"
 
     recorded_timings.clear()
     scheduler.settings.compensate_broker_clock_offset = True
-    await scheduler._execute_order_lifecycle(pair_comp)
-    summary_comp = _summary(scheduler, order.user_id, "pair-comp")
+    await scheduler._execute_order_lifecycle(inpage_comp)
+    summary_comp = _summary(scheduler, order.user_id, "inpage-comp")
     assert summary_comp["clock_compensation"]["requested_ms"] == 5000.0
     assert summary_comp["clock_compensation"]["clamped_ms"] == 300.0
     assert summary_comp["clock_compensation"]["applied_ms"] == 300.0
@@ -1763,77 +1643,16 @@ async def test_pair_centered_preserves_unclamped_request_and_attempt_outcomes(tm
     assert (
         summary_comp["effective_target_at"] == (open_at - timedelta(milliseconds=300)).isoformat()
     )
-    assert summary_comp["open_click_mode"] == "pair"
-    assert len(recorded_timings) == 2
-    assert [t.outcome for t in recorded_timings] == ["SUBMITTED", "SUBMITTED"]
-
-
-async def test_open_edge_high_rtt_falls_back_to_single_click(tmp_path):
-    scheduler, order = first_submit_fixture(tmp_path)
-    scheduler.settings.open_click_mode = "pair"
-    open_at = order.execute_at_dt
-    scheduler.ledger.import_orders(
-        order.user_id,
-        [
-            OrderInput(
-                order_id="high-rtt",
-                symbol="فولاد",
-                side="buy",
-                quantity=1,
-                price=100,
-                execute_at=open_at,
-                dry_run=False,
-                retry_max_attempts=2,
-            )
-        ],
-        default_max_order_value=1_000_000,
-    )
-    high_rtt_order = scheduler.ledger.get_order(order.user_id, "high-rtt")
-    assert high_rtt_order is not None
-    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
-        sampled_at=open_at - timedelta(seconds=60),
-        offset_ms=400.0,
-        rtt_ms=650.0,
-    )
-    scheduler.settings.compensate_broker_clock_offset = False
-    plan_off = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
-    assert plan_off.fresh is True
-    assert plan_off.mode == "single"
-    assert plan_off.fallback_reason == "open_edge_rtt_too_high"
-    assert plan_off.click_at == (open_at,)
-    assert plan_off.center_reason == "host_clock"
-    assert plan_off.host_error_exceeds_one_way is True
-
-    seen: list = []
-
-    class Recording(FakeAdapter):
-        async def execute_prepared_order(self, *args, **kwargs):
-            seen.append(kwargs.get("initial_click_at"))
-            return await super().execute_prepared_order(*args, **kwargs)
-
-    scheduler.adapter = Recording()
-    await scheduler._execute_order_lifecycle(high_rtt_order)
-    assert seen[-1] is None
-    summary = _summary(scheduler, order.user_id, "high-rtt")
-    assert summary["open_click_fresh"] is True
-    assert summary["open_click_mode"] == "single"
-    assert summary["open_click_fallback_reason"] == "open_edge_rtt_too_high"
-    assert "open_edge_rtt_too_high" in summary["clock_compensation"]["warning"]
-    assert "host offset exceeds one-way" in summary["clock_compensation"]["warning"]
-
-    scheduler.settings.compensate_broker_clock_offset = True
-    plan_on = scheduler._plan_open_clicks(open_at, retry_max_attempts=2)
-    assert plan_on.fresh is True
-    assert plan_on.mode == "single"
-    assert plan_on.fallback_reason == "open_edge_rtt_too_high"
-    assert plan_on.click_at == (open_at - timedelta(milliseconds=400),)
-    assert plan_on.center_reason == "applied"
+    assert summary_comp["open_click_mode"] == "in_page"
+    assert len(recorded_timings) == 1
+    assert recorded_timings[0].outcome == "SUBMITTED"
 
 
 async def test_execute_lifecycle_awaits_inflight_open_edge_task(tmp_path, monkeypatch):
     scheduler, order = first_submit_fixture(tmp_path)
-    scheduler.settings.open_click_mode = "pair"
+    scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 500
     now = now_tehran()
     open_at = now + timedelta(seconds=25)
@@ -1876,12 +1695,10 @@ async def test_execute_lifecycle_awaits_inflight_open_edge_task(tmp_path, monkey
             return await super().execute_prepared_order(*args, **kwargs)
 
     scheduler.adapter = Recording()
-    # Keep pre-dispatch wait short by stopping just before trigger after checking click_at;
-    # wait only ~0.05s by replacing _precision_wait_until once dispatch_at is reached.
     monkeypatch.setattr(scheduler, "_precision_wait_until", lambda _dt: asyncio.sleep(0))
     scheduler._schedule_open_edge(live_order.execute_at_dt, now)
     await scheduler._execute_order_lifecycle(live_order)
-    assert seen[-1] is not None and len(seen[-1]) == 2
+    assert seen[-1] == open_at - timedelta(milliseconds=60)
 
 
 
@@ -2007,7 +1824,7 @@ async def test_open_click_mode_in_page_arms_single_click_and_respects_compensati
     assert plan_off.center_reason == "host_clock"
     assert plan_off.click_at == (open_at,)
     await scheduler._execute_order_lifecycle(order)
-    assert seen_clicks[-1] == (open_at,)
+    assert seen_clicks[-1] == open_at
     assert waited[0] == open_at - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
     sum_off = _summary(scheduler, order.user_id, order.order_key)
     assert sum_off["open_click_mode"] == "in_page"
@@ -2037,7 +1854,7 @@ async def test_open_click_mode_in_page_arms_single_click_and_respects_compensati
     comp_order = scheduler.ledger.get_order(order.user_id, "in-page-comp")
     assert comp_order is not None
     await scheduler._execute_order_lifecycle(comp_order)
-    assert seen_clicks[-1] == (shifted,)
+    assert seen_clicks[-1] == shifted
     assert waited[0] == shifted - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
     sum_on = _summary(scheduler, order.user_id, "in-page-comp")
     assert sum_on["open_click_mode"] == "in_page"
@@ -2045,86 +1862,10 @@ async def test_open_click_mode_in_page_arms_single_click_and_respects_compensati
     assert sum_on["effective_target_at"] == shifted.isoformat()
 
 
-async def test_open_click_pair_reconciles_retry_max_attempts_at_claim(tmp_path, monkeypatch):
-    """If retry_max_attempts drops to 1 at claim, collapse pair and wait for center_at."""
-    from lithium_easytrader.scheduler import OPEN_CLICK_ARM_LEAD_MS
-
-    scheduler, order = first_submit_fixture(tmp_path)
-    scheduler.settings.open_click_mode = "pair"
-    scheduler.settings.broker_clock_sync_enabled = True
-    scheduler.settings.compensate_broker_clock_offset = True
-    scheduler.settings.max_broker_clock_compensation_ms = 500
-
-    open_at = order.execute_at_dt
-    scheduler.ledger.import_orders(
-        order.user_id,
-        [
-            OrderInput(
-                order_id="pair-reconcile",
-                symbol="فولاد",
-                side="buy",
-                quantity=1,
-                price=100,
-                execute_at=open_at,
-                dry_run=False,
-                retry_max_attempts=2,
-            )
-        ],
-        default_max_order_value=1_000_000,
-    )
-    pair_order = scheduler.ledger.get_order(order.user_id, "pair-reconcile")
-    assert pair_order is not None
-    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
-        sampled_at=open_at - timedelta(seconds=60),
-        offset_ms=100.0,
-        rtt_ms=40.0,
-    )
-    center_at = open_at - timedelta(milliseconds=100)
-
-    original_claim = scheduler.ledger.try_claim_at_trigger
-
-    def claim_downgrade(uid, okey):
-        claimed, latest, code = original_claim(uid, okey)
-        return claimed, replace(latest, retry_max_attempts=1), code
-
-    monkeypatch.setattr(scheduler.ledger, "try_claim_at_trigger", claim_downgrade)
-
-    waited: list[datetime] = []
-
-    async def record_wait(dt: datetime) -> None:
-        waited.append(dt)
-
-    monkeypatch.setattr(scheduler, "_precision_wait_until", record_wait)
-    wall_now = center_at
-    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall_now)
-
-    captured: dict = {}
-
-    class Recording(FakeAdapter):
-        async def execute_prepared_order(self, *args, **kwargs):
-            captured["initial_click_at"] = kwargs.get("initial_click_at")
-            captured["retry_max_attempts"] = kwargs.get("retry_max_attempts")
-            return await super().execute_prepared_order(*args, **kwargs)
-
-    scheduler.adapter = Recording()
-    await scheduler._execute_order_lifecycle(pair_order)
-
-    assert waited[0] == center_at - timedelta(milliseconds=20 + OPEN_CLICK_ARM_LEAD_MS)
-    assert waited[1] == center_at
-    assert captured["initial_click_at"] is None
-    assert captured["retry_max_attempts"] == 1
-    summary = _summary(scheduler, pair_order.user_id, "pair-reconcile")
-    assert summary["open_click_mode"] == "single"
-    assert summary["open_click_configured_mode"] == "pair"
-    assert summary["open_click_fallback_reason"] == "retry_max_attempts_below_two"
-    assert summary["open_click_at"] == [center_at.isoformat()]
-    assert "open_click_pair_requires_two_attempts" in summary["clock_compensation"]["warning"]
-
-
 async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, monkeypatch):
     """Pre-open edge averages and summary logs include full self-contained diagnostics."""
     scheduler, order = first_submit_fixture(tmp_path)
-    scheduler.settings.open_click_mode = "pair"
+    scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.broker_clock_sync_enabled = True
     scheduler.settings.compensate_broker_clock_offset = True
     scheduler.settings.max_broker_clock_compensation_ms = 500
@@ -2184,11 +1925,16 @@ async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, mo
     enriched_order = scheduler.ledger.get_order(order.user_id, "summary-enriched")
     assert enriched_order is not None
 
+    planned_dt = open_at - timedelta(milliseconds=50)
+    click_dt = planned_dt + timedelta(milliseconds=1.5)
+    rum_sent_iso = (click_dt + timedelta(milliseconds=5)).isoformat()
+    order_post_sent_iso = (click_dt + timedelta(milliseconds=63.25)).isoformat()
+
     class EnrichedAdapter(FakeAdapter):
         async def execute_prepared_order(self, *args, **kwargs):
             _ = (args, kwargs)
-            t1_iso = open_at.isoformat()
-            t2_iso = (open_at + timedelta(milliseconds=40)).isoformat()
+            t1_iso = click_dt.isoformat()
+            t2_iso = (click_dt + timedelta(milliseconds=350)).isoformat()
             return SubmitOutcome(
                 status="SUBMITTED",
                 detail="Order submitted",
@@ -2204,7 +1950,7 @@ async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, mo
                         outcome="SUBMITTED",
                         click_calls=[
                             ClickTiming(
-                                t1_iso, 0.0, None, t1_iso, 1.0, "RETURNED", "in_page_js", False
+                                t1_iso, 10.0, None, t1_iso, 1.0, "RETURNED", "in_page_js", False
                             )
                         ],
                     ),
@@ -2217,12 +1963,29 @@ async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, mo
                         outcome="SUBMITTED",
                         click_calls=[
                             ClickTiming(
-                                t2_iso, 40.0, 40.0, t2_iso, 1.0, "RETURNED", "in_page_js", False
+                                t2_iso, 360.0, 350.0, t2_iso, 1.0, "RETURNED", "playwright", False
                             )
                         ],
                     ),
                 ),
-                http_responses=({"method": "POST", "path": "/api/orders", "status": 200},),
+                http_responses=(
+                    {
+                        "method": "POST",
+                        "host": "apm.easytrader.ir",
+                        "path": "/intake/v2/rum/events",
+                        "sent_at": rum_sent_iso,
+                        "sent_offset_ms": 15.0,
+                        "status": 202,
+                    },
+                    {
+                        "method": "POST",
+                        "host": "api-mts.orbis.easytrader.ir",
+                        "path": "/core/api/v2/order",
+                        "sent_at": order_post_sent_iso,
+                        "sent_offset_ms": 73.25,
+                        "status": 200,
+                    },
+                ),
             )
 
     scheduler.adapter = EnrichedAdapter()
@@ -2239,8 +2002,12 @@ async def test_audit_logs_include_edge_average_and_enriched_summary(tmp_path, mo
     assert isinstance(summary["trigger_drift_ms"], float)
     assert isinstance(summary["exec_duration_ms"], float)
     assert len(summary["click_starts_at"]) == 2
-    assert summary["click_gaps_ms"] == [40.0]
-    assert summary["http_responses"] == [{"method": "POST", "path": "/api/orders", "status": 200}]
+    assert summary["click_gaps_ms"] == [350.0]
+    assert summary["planned_click_at"] == planned_dt.isoformat()
+    assert summary["planned_click_drift_ms"] == 1.5
+    assert summary["observed_order_post_sent_at"] == order_post_sent_iso
+    assert summary["observed_click_to_send_ms"] == 63.25
+    assert len(summary["http_responses"]) == 2
 
 
 async def test_scheduler_oms_server_time_open_edge_and_prewarm_audit(tmp_path, monkeypatch):

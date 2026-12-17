@@ -16,9 +16,9 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
   - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
   - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
-  - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across bounded early-rejection retries and concurrent same-symbol orders (when opt-in `OPEN_CLICK_MODE=pair` activates with `retry_max_attempts >= 2` and fresh `rtt <= 500 ms`, the two opening clicks are spaced by the averaged `rtt` inside the page, after which the 300 ms+ pacing applies).
+  - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across bounded early-rejection retries and concurrent same-symbol orders.
   - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops outliers. `COMPENSATE_BROKER_CLOCK_OFFSET` (default `false`) is always respected across all modes. Live opening dispatch defaults to `OPEN_CLICK_MODE=single`, with opt-in `in_page` (pre-armed single in-page timer) and `pair` (two clicks at `center ± rtt/2`, gated on `retry_max_attempts >= 2` and `rtt <= 500 ms`). A dashboard **Probe Broker Clock** stays a check and does not shift live orders.
+  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops outliers. `COMPENSATE_BROKER_CLOCK_OFFSET` (default `false`) is always respected across all modes. Live opening dispatch defaults to `OPEN_CLICK_MODE=in_page` (pre-armed single absolute-epoch in-page timer), with `single` (Playwright `loc.click()`) available as a fallback. A dashboard **Probe Broker Clock** stays a check and does not shift live orders.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -200,19 +200,15 @@ shifted by the clamped offset; otherwise `center_at` stays on the host clock
 (`execute_at`). Positive offset advances, negative delays. Average Playwright
 click latency is not subtracted.
 
-`OPEN_CLICK_MODE` controls how the opening click(s) are dispatched for live
-orders (`single` by default):
+`OPEN_CLICK_MODE` controls how the opening click is dispatched for live
+orders (`in_page` by default):
 
-- `single` (default): one Playwright click at/after `center_at`.
-- `in_page`: one click pre-armed inside the page (`OPEN_CLICK_ARM_LEAD_MS` =
-  40 ms early) using a `performance.now()` timer so claim and Playwright IPC
-  latency do not delay dispatch.
-- `pair`: opt-in bracket sending two clicks inside the page at
-  `center_at ± rtt/2` (gap = averaged `rtt`). Only activates when
-  `OPEN_CLICK_MODE=pair`, `retry_max_attempts >= 2`, and a fresh pre-open edge
-  average has `rtt <= 500 ms`; otherwise it falls back safely to a single click
-  with `open_click_fallback_reason` recorded. Further submit attempts beyond the
-  opening click(s) still wait on `retry_interval_ms` (`>= 300 ms`).
+- `in_page` (default): one click pre-armed inside the page (`OPEN_CLICK_ARM_LEAD_MS` =
+  80 ms early) using an absolute wall-epoch target (`targetEpochMs - Date.now()`
+  plus a `performance.now()` rearm loop) so claim, policy checks, and Playwright
+  IPC latency do not delay dispatch.
+- `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
+  `isTrusted: true` is ever required).
 
 An admin can change `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET`
 independently from Diagnostics → Safety settings. Choices are stored in the
@@ -232,8 +228,9 @@ selected `source` / decision `reason`, `open_click_fresh`, `open_click_mode`,
 `open_click_rtt_ms`, `open_click_one_way_ms`, `open_click_sample_at`,
 `open_click_center_reason`,
 `claim_started_at`, `claim_completed_at`,
-`claim_duration_ms`, `final_gate_completed_at`, and `click_started_at`.
-`click_start_drift_ms` is relative to the original entered time, not a
+`claim_duration_ms`, `final_gate_completed_at`, `click_started_at`,
+`planned_click_at`, `planned_click_drift_ms`, `observed_order_post_sent_at`, and
+`observed_click_to_send_ms`. `click_start_drift_ms` is relative to the original entered time, not a
 compensated deadline. `first_browser_event_ms`, when observed, is page-relative
 `performance.now()`, **not host time**. These non-authoritative diagnostics are
 persisted after finalization; their failure cannot change the finalized
@@ -247,17 +244,11 @@ and broker response time can delay a click. Independently scheduled orders run
 concurrently on separate pages; waiting for one result does not hold another
 order's response path. Same-user/symbol pacing still applies.
 
-When `OPEN_CLICK_MODE=pair` activates, the opening pair is not a retry and does
-not wait for rejection evidence. Later
-safety retries of one intended order require fresh rejection evidence and remaining
+Safety retries of one intended order require fresh rejection evidence and remaining
 attempt/time budget. The retry window is rechecked after pacing, immediately
 before those later clicks. There are no catch-up bursts. A raised submit click is ambiguous:
 it may have dispatched, so it is not followed by a fallback click. `UNKNOWN` is
-never automatically retried. This application has no verified broker-side
-idempotency contract: `OPEN_CLICK_MODE=pair` relies on broker/exchange rejection
-of a pre-open or duplicate click and should be verified on a live session before
-relying on it, as both clicks could be accepted if the broker does not
-deduplicate them. Later retries still do not overlap.
+never automatically retried. Later retries still do not overlap.
 
 For live orders, `POST /core/api/v2/order` JSON responses are parsed asynchronously
 (`evidence_source="broker_api"`) for `isSuccessful`, `omsError[].code`/`name`, and

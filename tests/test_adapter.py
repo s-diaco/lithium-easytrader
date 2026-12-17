@@ -781,9 +781,11 @@ async def test_local_click_gap_measurements(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
-async def test_in_page_pair_gap_and_disabled_button(tmp_path):
-    """DOM clicks keep the gap. A button that disables itself swallows the second."""
-    from lithium_easytrader.adapter import PAIR_CLICK_JS
+async def test_in_page_click_js_absolute_target_and_disabled_button(tmp_path):
+    """IN_PAGE_CLICK_JS waits for target_epoch_ms without firing early and skips disabled."""
+    import time as py_time
+
+    from lithium_easytrader.adapter import IN_PAGE_CLICK_JS
 
     executable = _find_chromium_executable()
     if not executable:
@@ -796,169 +798,42 @@ async def test_in_page_pair_gap_and_disabled_button(tmp_path):
                 """() => {
                     window.__clicks = [];
                     document.querySelector('#send').addEventListener('click', () => {
-                        window.__clicks.push(performance.now());
+                        window.__clicks.push(Date.now());
                     });
                 }"""
             )
-            payload = await page.locator("#send").evaluate(PAIR_CLICK_JS, [20, 60])
-            clicks = await page.evaluate("() => window.__clicks")
-            assert len(clicks) == 2
-            assert 25 <= clicks[1] - clicks[0] <= 90
-            assert payload["events"][0]["dispatched"] is True
-            assert payload["events"][1]["dispatched"] is True
-
-        async with browser.page_lease() as page:
-            await page.set_content("<button id='send'>send</button>")
-            await page.evaluate(
-                """() => {
-                    window.__clicks = [];
-                    const btn = document.querySelector('#send');
-                    btn.addEventListener('click', () => {
-                        window.__clicks.push(performance.now());
-                        btn.disabled = true;
-                        setTimeout(() => { btn.disabled = false; }, 300);
-                    });
-                }"""
-            )
-            payload = await page.locator("#send").evaluate(PAIR_CLICK_JS, [15, 55])
+            target_epoch_ms = py_time.time() * 1000.0 + 45.0
+            payload = await page.locator("#send").evaluate(IN_PAGE_CLICK_JS, target_epoch_ms)
             clicks = await page.evaluate("() => window.__clicks")
             assert len(clicks) == 1
-            assert payload["events"][0]["dispatched"] is True
-            assert payload["events"][1]["dispatched"] is False
-            assert payload["events"][1]["disabled"] is True
-    finally:
-        await browser.shutdown()
+            assert clicks[0] >= int(target_epoch_ms)
+            assert payload["event"]["dispatched"] is True
 
-
-@pytest.mark.asyncio
-async def test_opening_pair_preserves_first_click_fill_across_second_click(tmp_path):
-    """Click 1 inserting .ok before Click 2 inserts .err still resolves SUBMITTED."""
-    from datetime import timedelta
-    from types import SimpleNamespace
-
-    from lithium_easytrader.config import SelectorsConfig
-    from lithium_easytrader.timeutil import now_tehran
-
-    executable = _find_chromium_executable()
-    if not executable:
-        pytest.skip("chromium is not installed")
-    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
-    adapter = EasyTraderAdapter(
-        SelectorsConfig(
-            submit_button=["#send"],
-            success_indicators=[".ok"],
-            error_indicators=[".err"],
-            confirm_wait_ms=500,
-            confirm_poll_ms=30,
-        ),
-        tmp_path / "shots",
-    )
-    try:
         async with browser.page_lease() as page:
-            await page.set_content("<button id='send'>send</button>")
+            await page.set_content("<button id='send' disabled>send</button>")
             await page.evaluate(
                 """() => {
-                    let count = 0;
+                    window.__clicks = [];
                     document.querySelector('#send').addEventListener('click', () => {
-                        count += 1;
-                        const html = count === 1
-                            ? '<div class="ok">filled</div>'
-                            : '<div class="err">duplicate</div>';
-                        document.body.insertAdjacentHTML('beforeend', html);
+                        window.__clicks.push(performance.now());
                     });
                 }"""
             )
-            t1 = now_tehran() + timedelta(milliseconds=15)
-            t2 = t1 + timedelta(milliseconds=60)
-            outcome = await adapter.execute_prepared_order(
-                page,
-                SimpleNamespace(user_id=1, order_key="pair-fill-first"),
-                effective_dry_run=False,
-                retry_max_attempts=2,
-                initial_click_at=(t1, t2),
+            payload = await page.locator("#send").evaluate(
+                IN_PAGE_CLICK_JS, py_time.time() * 1000.0
             )
-            assert outcome.status == "SUBMITTED"
-            assert outcome.attempts == 2
-            assert [t.outcome for t in outcome.attempt_timings] == ["SUBMITTED", "SUBMITTED"]
+            clicks = await page.evaluate("() => window.__clicks")
+            assert clicks == []
+            assert payload["event"]["dispatched"] is False
+            assert payload["event"]["disabled"] is True
     finally:
         await browser.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_pair_poll_does_not_busy_spin_on_early_failed(tmp_path):
-    """When prefer_submitted=True watches after FAILED, wait() must sleep instead of spinning."""
-    from datetime import timedelta
-    from types import SimpleNamespace
-
-    from lithium_easytrader.config import SelectorsConfig
-    from lithium_easytrader.timeutil import now_tehran
-
-    executable = _find_chromium_executable()
-    if not executable:
-        pytest.skip("chromium is not installed")
-    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
-    adapter = EasyTraderAdapter(
-        SelectorsConfig(
-            submit_button=["#send"],
-            success_indicators=[".ok"],
-            error_indicators=[".err"],
-            confirm_wait_ms=500,
-            confirm_poll_ms=50,
-        ),
-        tmp_path / "shots",
-    )
-    try:
-        async with browser.page_lease() as page:
-            await page.set_content("<button id='send'>send</button>")
-            await page.evaluate(
-                """() => {
-                    document.querySelector('#send').addEventListener('click', () => {
-                        document.body.insertAdjacentHTML(
-                            'beforeend', '<div class="err">rejected</div>'
-                        );
-                    });
-                }"""
-            )
-            await adapter._prepare_outcome_monitor(page)
-            monitor = adapter._monitors[page]
-            read_calls = {"n": 0}
-            orig_read = monitor.read
-
-            async def counted_read(*, prefer_submitted: bool = False):
-                read_calls["n"] += 1
-                return await orig_read(prefer_submitted=prefer_submitted)
-
-            monitor.read = counted_read  # type: ignore[method-assign]
-            t1 = now_tehran() + timedelta(milliseconds=10)
-            t2 = t1 + timedelta(milliseconds=25)
-            prepared = PrewarmResult(None, "#send", page.locator("#send"), outcome_ready=True)
-
-            async def allow() -> bool:
-                return True
-
-            outcome = await adapter.execute_prepared_order(
-                page,
-                SimpleNamespace(user_id=1, order_key="pair-no-spin"),
-                effective_dry_run=False,
-                prepared=prepared,
-                first_dispatch_guard=allow,
-                retry_max_attempts=2,
-                initial_click_at=(t1, t2),
-            )
-            assert outcome.status == "FAILED"
-            assert read_calls["n"] <= 20
-            assert outcome.attempt_timings[-1].matched_selector == ".err"
-            assert outcome.attempt_timings[-1].reason == "fresh_indicator"
-    finally:
-        await browser.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_pair_poll_overflow_returns_unknown(tmp_path):
-    """Overflowed journal must return UNKNOWN even with prefer_submitted=True or prior FAILED."""
-    from lithium_easytrader.adapter import _PREFER_SUBMITTED
-    from lithium_easytrader.config import SelectorsConfig
-    from lithium_easytrader.outcomes import OutcomeEvidence, OutcomeMonitor
+async def test_monitor_overflow_returns_unknown(tmp_path):
+    """Overflowed journal must return UNKNOWN."""
+    from lithium_easytrader.outcomes import OutcomeMonitor
 
     executable = _find_chromium_executable()
     if not executable:
@@ -979,107 +854,16 @@ async def test_pair_poll_overflow_returns_unknown(tmp_path):
                 }"""
             )
             await page.click("button")
-            evidence = await monitor.read(prefer_submitted=True)
+            evidence = await monitor.read()
             assert evidence.status == "UNKNOWN"
             assert evidence.reason == "conflicting_or_overflowed_evidence"
     finally:
         await browser.shutdown()
 
-    adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500, confirm_poll_ms=20), tmp_path)
-
-    class _OverflowAfterFailedMonitor:
-        def __init__(self) -> None:
-            self.n = 0
-            self.last = OutcomeEvidence()
-
-        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
-            _ = prefer_submitted
-            self.n += 1
-            if self.n == 1:
-                self.last = OutcomeEvidence(
-                    status="FAILED", selector=".err", text="rejected", reason="fresh_indicator"
-                )
-            else:
-                self.last = OutcomeEvidence(
-                    status="UNKNOWN", reason="conflicting_or_overflowed_evidence"
-                )
-            return self.last
-
-        async def wait(self, seconds: float) -> None:
-            _ = seconds
-
-    page = object()
-    adapter._monitors[page] = _OverflowAfterFailedMonitor()
-    token = _PREFER_SUBMITTED.set(True)
-    try:
-        status, _sel, _text = await adapter._poll_submission_outcome(page)
-    finally:
-        _PREFER_SUBMITTED.reset(token)
-    assert status == "UNKNOWN"
-
 
 @pytest.mark.asyncio
-async def test_fallback_poll_prefer_submitted_waits_for_later_fill(tmp_path):
-    """Fallback polling without monitor waits past early FAILED when prefer_submitted=True."""
-    from lithium_easytrader.adapter import _PREFER_SUBMITTED
-    from lithium_easytrader.config import SelectorsConfig
-
-    adapter = EasyTraderAdapter(
-        SelectorsConfig(
-            success_indicators=[".ok"],
-            error_indicators=[".err"],
-            confirm_wait_ms=500,
-            confirm_poll_ms=20,
-        ),
-        tmp_path,
-    )
-    calls = {"n": 0}
-
-    async def fake_find(page, candidates):
-        _ = page
-        is_err = candidates == adapter.selectors.error_indicators
-        if is_err:
-            calls["n"] += 1
-            return (".err", "rejected")
-        if calls["n"] >= 2:
-            return (".ok", "filled")
-        return None
-
-    adapter._find_fresh_visible_indicator = fake_find  # type: ignore[method-assign]
-    token = _PREFER_SUBMITTED.set(True)
-    try:
-        status, sel, text = await adapter._poll_submission_outcome(object())
-    finally:
-        _PREFER_SUBMITTED.reset(token)
-    assert (status, sel, text) == ("SUBMITTED", ".ok", "filled")
-
-    async def err_only(page, candidates):
-        _ = page
-        if candidates == adapter.selectors.error_indicators:
-            return (".err", "rejected")
-        return None
-
-    adapter_fail = EasyTraderAdapter(
-        SelectorsConfig(
-            success_indicators=[".ok"],
-            error_indicators=[".err"],
-            confirm_wait_ms=500,
-            confirm_poll_ms=20,
-        ),
-        tmp_path,
-    )
-    adapter_fail._find_fresh_visible_indicator = err_only  # type: ignore[method-assign]
-    token = _PREFER_SUBMITTED.set(True)
-    try:
-        status, sel, text = await adapter_fail._poll_submission_outcome(object())
-    finally:
-        _PREFER_SUBMITTED.reset(token)
-    assert (status, sel, text) == ("FAILED", ".err", "rejected")
-
-
-@pytest.mark.asyncio
-async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
-    """Sync throw or evaluate error yields UNKNOWN; disabled second click skips cleanly."""
+async def test_in_page_click_exceptions_and_disabled_button(tmp_path):
+    """Sync throw or evaluate error yields UNKNOWN; disabled button fails before clicking."""
     from datetime import timedelta
     from types import SimpleNamespace
 
@@ -1101,7 +885,7 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
         tmp_path / "shots",
     )
     try:
-        # Part A: Synchronous throw inside btn.click() resolves PAIR_CLICK_JS and returns UNKNOWN.
+        # Part A: Sync throw inside btn.click() resolves IN_PAGE_CLICK_JS and returns UNKNOWN.
         async with browser.page_lease() as page:
             await page.set_content("<button id='send'>send</button>")
             await page.evaluate(
@@ -1109,53 +893,37 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
                 "() => { throw new Error('boom'); }; }"
             )
             t1 = now_tehran() + timedelta(milliseconds=10)
-            t2 = t1 + timedelta(milliseconds=30)
             outcome = await adapter.execute_prepared_order(
                 page,
-                SimpleNamespace(user_id=1, order_key="pair-js-throw"),
+                SimpleNamespace(user_id=1, order_key="in-page-js-throw"),
                 effective_dry_run=False,
                 retry_max_attempts=2,
-                initial_click_at=(t1, t2),
+                initial_click_at=t1,
             )
             assert outcome.status == "UNKNOWN"
             assert outcome.attempt_timings[0].reason == "click_call_exception"
             assert outcome.attempt_timings[0].click_calls[0].result == "RAISED"
 
-        # Part C: Button disables itself on Click 1 -> attempts=1, attempt 2 SKIPPED.
+        # Part C: Disabled submit button fails cleanly with 0 attempts.
         async with browser.page_lease() as page:
-            await page.set_content("<button id='send'>send</button>")
-            await page.evaluate(
-                """() => {
-                    const btn = document.querySelector('#send');
-                    btn.addEventListener('click', () => {
-                        btn.disabled = true;
-                        document.body.insertAdjacentHTML(
-                            'beforeend', '<div class="ok">filled</div>'
-                        );
-                    });
-                }"""
-            )
+            await page.set_content("<button id='send' disabled>send</button>")
             t1 = now_tehran() + timedelta(milliseconds=10)
-            t2 = t1 + timedelta(milliseconds=30)
             outcome = await adapter.execute_prepared_order(
                 page,
-                SimpleNamespace(user_id=1, order_key="pair-disable-second"),
+                SimpleNamespace(user_id=1, order_key="in-page-disabled"),
                 effective_dry_run=False,
                 retry_max_attempts=2,
-                initial_click_at=(t1, t2),
+                initial_click_at=t1,
             )
-            assert outcome.status == "SUBMITTED"
-            assert outcome.attempts == 1
-            assert outcome.attempt_timings[0].outcome == "SUBMITTED"
-            assert outcome.attempt_timings[1].outcome == "SKIPPED"
-            assert outcome.attempt_timings[1].reason == "submit_button_disabled"
-            assert outcome.attempt_timings[1].click_calls == []
+            assert outcome.status == "FAILED"
+            assert outcome.attempts == 0
+            assert outcome.attempt_timings[0].reason == "submit_button_disabled"
     finally:
         await browser.shutdown()
 
     # Part B: submit_loc.evaluate() raising after dispatch starts returns UNKNOWN (never FAILED).
-    async def failing_eval(script, delays):
-        _ = (script, delays)
+    async def failing_eval(script, target_epoch_ms):
+        _ = (script, target_epoch_ms)
         raise RuntimeError("Target closed")
 
     failing_loc = SimpleNamespace(evaluate=failing_eval)
@@ -1172,7 +940,6 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
     unit_adapter._resolve_submit_locator = fake_resolve  # type: ignore[method-assign]
     unit_adapter._capture_screenshot = fake_shot  # type: ignore[method-assign]
     t1 = now_tehran() + timedelta(milliseconds=10)
-    t2 = t1 + timedelta(milliseconds=30)
     prepared = PrewarmResult(None, "#send", failing_loc, outcome_ready=True)
 
     async def allow() -> bool:
@@ -1180,12 +947,12 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
 
     unit_outcome = await unit_adapter.execute_prepared_order(
         SimpleNamespace(),
-        SimpleNamespace(user_id=1, order_key="pair-eval-raise"),
+        SimpleNamespace(user_id=1, order_key="in-page-eval-raise"),
         effective_dry_run=False,
         prepared=prepared,
         first_dispatch_guard=allow,
         retry_max_attempts=2,
-        initial_click_at=(t1, t2),
+        initial_click_at=t1,
     )
     assert unit_outcome.status == "UNKNOWN"
     assert unit_outcome.attempts == 1
@@ -1194,8 +961,8 @@ async def test_pair_click_exceptions_and_disabled_second_click(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
-    """Single in-page click fails fast without prefer_submitted; pair is capped at 1 attempt."""
+async def test_in_page_single_click_and_retry_on_rejection(tmp_path):
+    """Single in-page click fails fast with 1 attempt and retries after 350ms when allowed."""
     import time
     from datetime import timedelta
     from types import SimpleNamespace
@@ -1239,7 +1006,7 @@ async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
                 effective_dry_run=False,
                 retry_max_attempts=1,
                 retry_window_ms=0,
-                initial_click_at=(t1,),
+                initial_click_at=t1,
             )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             clicks = await page.evaluate("() => window.__clicks")
@@ -1255,35 +1022,42 @@ async def test_in_page_single_click_and_retry_max_attempts_cap(tmp_path):
             await page.evaluate(
                 """() => {
                     window.__clicks = [];
+                    let hits = 0;
                     document.querySelector('#send').addEventListener('click', () => {
+                        hits += 1;
                         window.__clicks.push(performance.now());
-                        document.body.insertAdjacentHTML(
-                            'beforeend', '<div class="ok">filled</div>'
-                        );
+                        const html = hits === 1
+                            ? '<div class="err">8701 early</div>'
+                            : '<div class="ok">filled</div>';
+                        document.body.insertAdjacentHTML('beforeend', html);
                     });
                 }"""
             )
             t1 = now_tehran() + timedelta(milliseconds=10)
-            t2 = t1 + timedelta(milliseconds=40)
             outcome = await adapter.execute_prepared_order(
                 page,
-                SimpleNamespace(user_id=1, order_key="pair-capped-at-1"),
+                SimpleNamespace(user_id=1, order_key="in-page-retry-ok"),
                 effective_dry_run=False,
-                retry_max_attempts=1,
-                initial_click_at=(t1, t2),
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=350,
+                initial_click_at=t1,
             )
             clicks = await page.evaluate("() => window.__clicks")
-            assert len(clicks) == 1
+            assert len(clicks) == 2
             assert outcome.status == "SUBMITTED"
-            assert outcome.attempts == 1
-            assert len(outcome.attempt_timings) == 1
+            assert outcome.attempts == 2
+            assert [t.click_calls[0].dispatch_method for t in outcome.attempt_timings] == [
+                "in_page_js",
+                "playwright",
+            ]
     finally:
         await browser.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_path):
-    """Capture button disabled transitions, pair toast signals, and sanitized HTTP metadata."""
+    """Capture button disabled transitions, toast signals, and sanitized HTTP metadata."""
     import http.server
     import json
     import threading
@@ -1300,27 +1074,16 @@ async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_pat
     html = b"""<!doctype html><html><body>
     <button id="send">send</button>
     <script>
-      let hits = 0;
       const btn = document.querySelector('#send');
       btn.addEventListener('click', () => {
-        hits += 1;
-        if (hits === 1) {
-          fetch('/ping?ignore=1').catch(() => {});
-          fetch('/submit?secret=first', {
-            method: 'POST',
-            body: JSON.stringify({token: 'hidden1'}),
-          }).then(() => {
-            document.body.insertAdjacentHTML('beforeend', '<div class="err">early reject</div>');
-          });
-        } else {
-          btn.disabled = true;
-          fetch('/submit?secret=second', {
-            method: 'POST',
-            body: JSON.stringify({token: 'hidden2'}),
-          }).then(() => {
-            document.body.insertAdjacentHTML('beforeend', '<div class="ok">filled ok</div>');
-          });
-        }
+        btn.disabled = true;
+        fetch('/ping?ignore=1').catch(() => {});
+        fetch('/submit?secret=first', {
+          method: 'POST',
+          body: JSON.stringify({token: 'hidden1'}),
+        }).then(() => {
+          document.body.insertAdjacentHTML('beforeend', '<div class="ok">filled ok</div>');
+        });
       });
     </script></body></html>"""
 
@@ -1372,43 +1135,36 @@ async def test_telemetry_captures_button_state_signals_and_mutating_http(tmp_pat
                 wait_until="domcontentloaded",
             )
             t1 = now_tehran() + timedelta(milliseconds=10)
-            t2 = t1 + timedelta(milliseconds=35)
             outcome = await adapter.execute_prepared_order(
                 page,
                 SimpleNamespace(user_id=1, order_key="telemetry-e2e"),
                 effective_dry_run=False,
-                retry_max_attempts=2,
-                initial_click_at=(t1, t2),
+                retry_max_attempts=1,
+                initial_click_at=t1,
             )
             assert outcome.status == "SUBMITTED"
-            assert outcome.attempts == 2
-            first, second = outcome.attempt_timings
+            assert outcome.attempts == 1
+            first = outcome.attempt_timings[0]
             assert first.click_calls[0].dispatch_method == "in_page_js"
             assert first.click_calls[0].button_disabled_before is False
-            assert first.click_calls[0].button_disabled_after is False
-            assert second.click_calls[0].dispatch_method == "in_page_js"
-            assert second.click_calls[0].button_disabled_before is False
-            assert second.click_calls[0].button_disabled_after is True
+            assert first.click_calls[0].button_disabled_after is True
             assert first.click_trusted is False
-            assert second.click_trusted is False
             assert first.matched_text == "filled ok"
-            assert second.matched_text == "filled ok"
-            assert first.observed_signals == []
-            assert [s["status"] for s in second.observed_signals] == ["FAILED", "SUBMITTED"]
-            assert [s["text"] for s in second.observed_signals] == ["early reject", "filled ok"]
+            assert [s["status"] for s in first.observed_signals] == ["SUBMITTED"]
+            assert [s["text"] for s in first.observed_signals] == ["filled ok"]
             assert all(
                 s["after_click_ms"] is not None and s["after_click_ms"] >= 0
-                for s in second.observed_signals
+                for s in first.observed_signals
             )
-            assert len(outcome.http_responses) == 2
-            for item in outcome.http_responses:
-                assert item["method"] == "POST"
-                assert item["host"] == f"127.0.0.1:{port}"
-                assert item["path"] == "/submit"
-                assert item["status"] == 201
-                assert item["date_header"] == "Tue, 15 Dec 2026 05:15:00 GMT"
-                assert item["received_at"] is not None
-                assert item["response_rtt_ms"] is not None and item["response_rtt_ms"] >= 0
+            assert len(outcome.http_responses) == 1
+            item = outcome.http_responses[0]
+            assert item["method"] == "POST"
+            assert item["host"] == f"127.0.0.1:{port}"
+            assert item["path"] == "/submit"
+            assert item["status"] == 201
+            assert item["date_header"] == "Tue, 15 Dec 2026 05:15:00 GMT"
+            assert item["received_at"] is not None
+            assert item["response_rtt_ms"] is not None and item["response_rtt_ms"] >= 0
             serialized = json.dumps(list(outcome.http_responses))
             assert "secret" not in serialized
             assert "hidden" not in serialized
@@ -1474,7 +1230,7 @@ def test_api_outcome_buffer_cursor_isolation_and_late_submitted() -> None:
 
     # Late rejection for attempt 1 must not fail attempt 2
     buf.record(seq=seq1, status="FAILED", selector="api:order:OmsCustomError:8701", text="8701")
-    assert buf.evaluate(cursor_attempt2, prefer_submitted=False) is None
+    assert buf.evaluate(cursor_attempt2) is None
 
     # Late acceptance from attempt 1 must immediately settle as SUBMITTED even on attempt 2's poll
     buf_ok = _ApiOutcomeBuffer(started_mono=time.perf_counter())
@@ -1482,7 +1238,7 @@ def test_api_outcome_buffer_cursor_isolation_and_late_submitted() -> None:
     s1 = buf_ok.alloc_seq(201)
     cur2 = buf_ok.mark()
     buf_ok.record(seq=s1, status="SUBMITTED", selector="api:order:http_200:ok", text="ok")
-    res = buf_ok.evaluate(cur2, prefer_submitted=False)
+    res = buf_ok.evaluate(cur2)
     assert res is not None
     assert res[0] == ("SUBMITTED", "api:order:http_200:ok", "ok")
 
@@ -1676,8 +1432,7 @@ async def test_poll_weak_error_indicator_waits_for_broker_api_outcome(
             self.last = OutcomeEvidence()
             self.wait_calls = 0
 
-        async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
-            _ = prefer_submitted
+        async def read(self) -> OutcomeEvidence:
             self.last = await self._read_fn()
             return self.last
 

@@ -18,7 +18,7 @@ from .timeutil import now_tehran, parse_execute_at
 logger = logging.getLogger(__name__)
 
 OrderSide = Literal["buy", "sell"]
-OpenClickMode = Literal["single", "in_page", "pair"]
+OpenClickMode = Literal["in_page", "single"]
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_INSECURE_SECRET = "change-me-generate-a-long-random-secret"
 
@@ -222,7 +222,7 @@ class Settings(BaseSettings):
     broker_clock_sync_enabled: bool = True
     compensate_broker_clock_offset: bool = False
     max_broker_clock_compensation_ms: int = Field(default=3_000, ge=0, le=10_000)
-    open_click_mode: OpenClickMode = "single"
+    open_click_mode: OpenClickMode = "in_page"
 
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""
@@ -247,10 +247,15 @@ class Settings(BaseSettings):
     @classmethod
     def normalize_open_click_mode(cls, value: object) -> object:
         if value is None:
-            return "single"
+            return "in_page"
         if isinstance(value, str):
             cleaned = value.strip().lower()
-            return cleaned or "single"
+            if not cleaned:
+                return "in_page"
+            if cleaned == "pair":
+                logger.warning("OPEN_CLICK_MODE='pair' has been removed; coercing to 'in_page'.")
+                return "in_page"
+            return cleaned
         return value
 
     @property
