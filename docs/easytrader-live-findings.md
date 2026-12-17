@@ -166,6 +166,6 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 |---|---:|---|---|
 | `OPEN_CLICK_LEAD_ENABLED` | `false` | Env + Diagnostics (`app_state`) | Enable pre-`08:45` click-to-send lead sampling |
 | `OPEN_CLICK_LEAD_PROBES` | `3` | Env only | Warm probe clicks per batch (after 1 discarded warmup) |
-| `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` | `15` | Env only | Subtracted from `min(kept_warm)` to avoid early `8701` |
+| `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` | `15` | Env + Diagnostics (`app_state`) | Subtracted from `min(kept_warm)` to avoid early `8701` |
 | `OPEN_CLICK_LEAD_MAX_MS` | `500` | Env only | Reject lead (fall back to `0`) if `min(kept_warm)` exceeds cap |
 | `OPEN_CLICK_LEAD_GUARD_S` | `15` | Env only | Latest seconds before `08:45:00` that sampling may run |

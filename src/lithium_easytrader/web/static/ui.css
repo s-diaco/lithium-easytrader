@@ -616,8 +616,25 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
   display: grid; gap: 8px; padding: 9px 0;
   border-bottom: 1px dashed var(--border);
 }
+.safety-mode.is-disabled { opacity: .65; }
+.safety-mode fieldset[disabled] { pointer-events: none; }
+.safety-mode fieldset[disabled] label span,
+.safety-mode fieldset[disabled] button { cursor: not-allowed; }
 .safety-mode .field-label { color: var(--muted); font-size: 13px; font-weight: 500; }
 .safety-mode .hint { margin: 0; }
+.safety-inline {
+  display: flex; align-items: center; gap: 8px; min-inline-size: 0;
+  margin: 0; padding: 0; border: 0;
+}
+.input-unit { position: relative; flex: 1; min-width: 0; }
+.input-unit > input { height: 36px; padding-inline-end: 40px; font-variant-numeric: tabular-nums; }
+.input-unit > input:user-invalid { border-color: var(--bad); }
+.input-unit > .unit {
+  position: absolute; inset-block: 0; inset-inline-end: 12px;
+  display: grid; place-items: center; pointer-events: none;
+  color: var(--muted); font-size: 12px; font-weight: 600;
+}
+.safety-inline .btn { height: 36px; padding: 0 14px; }
 .seg.seg-stack { display: grid; width: 100%; min-inline-size: 0; margin: 0; }
 .seg.seg-stack label span {
   width: 100%; height: auto; min-height: 34px; padding-block: 6px;

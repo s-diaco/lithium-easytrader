@@ -776,9 +776,11 @@ class Ledger:
                     'open_click_mode',
                     'compensate_broker_clock_offset',
                     'open_click_lead_enabled',
+                    'open_click_lead_safety_margin_ms',
                     'runtime_open_click_mode',
                     'runtime_compensate_broker_clock_offset',
-                    'runtime_open_click_lead_enabled'
+                    'runtime_open_click_lead_enabled',
+                    'runtime_open_click_lead_safety_margin_ms'
                 )
                 """
             ).fetchall()
@@ -803,7 +805,19 @@ class Ledger:
         if lead not in ("true", "false"):
             lead = data.get("runtime_open_click_lead_enabled", "")
         if lead in ("true", "false"):
-            out["open_click_lead_enabled"] = lead == "true"
+            out["open_click_lead_enabled"] = (
+                False if out.get("open_click_mode") == "single" else (lead == "true")
+            )
+        margin_raw = data.get("open_click_lead_safety_margin_ms", "")
+        if not margin_raw:
+            margin_raw = data.get("runtime_open_click_lead_safety_margin_ms", "")
+        if margin_raw:
+            try:
+                margin_val = int(margin_raw)
+            except ValueError:
+                margin_val = -1
+            if 0 <= margin_val <= 200:
+                out["open_click_lead_safety_margin_ms"] = margin_val
         return out
 
     def set_runtime_execution_settings(
@@ -812,11 +826,20 @@ class Ledger:
         open_click_mode: str,
         compensate_broker_clock_offset: bool,
         open_click_lead_enabled: bool | None = None,
+        open_click_lead_safety_margin_ms: int | None = None,
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
         if mode not in ("in_page", "single"):
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
+        if open_click_lead_safety_margin_ms is not None and (
+            isinstance(open_click_lead_safety_margin_ms, bool)
+            or not isinstance(open_click_lead_safety_margin_ms, int)
+            or not (0 <= open_click_lead_safety_margin_ms <= 200)
+        ):
+            raise ValueError(
+                "open_click_lead_safety_margin_ms must be an integer between 0 and 200"
+            )
         now_iso = now_tehran().isoformat()
         pairs: list[tuple[str, str]] = [
             ("open_click_mode", mode),
@@ -826,10 +849,18 @@ class Ledger:
             ),
         ]
         if open_click_lead_enabled is not None:
+            effective_lead = False if mode != "in_page" else bool(open_click_lead_enabled)
             pairs.append(
                 (
                     "open_click_lead_enabled",
-                    "true" if open_click_lead_enabled else "false",
+                    "true" if effective_lead else "false",
+                )
+            )
+        if open_click_lead_safety_margin_ms is not None:
+            pairs.append(
+                (
+                    "open_click_lead_safety_margin_ms",
+                    str(open_click_lead_safety_margin_ms),
                 )
             )
         with self._connect() as conn:

@@ -80,26 +80,43 @@
     {% else %}
     {{ row(t.safety_clock_comp, t.on if settings.compensate_broker_clock_offset else t.off, 'warn' if settings.compensate_broker_clock_offset else '') }}
     {% endif %}
+    {% set lead_mode_ok = settings.open_click_mode == 'in_page' %}
+    {% set effective_lead_on = settings.open_click_lead_enabled and lead_mode_ok %}
     {% if user.is_admin %}
-    <div class="safety-mode">
+    <div class="safety-mode{% if not lead_mode_ok %} is-disabled{% endif %}">
       <p class="field-label" id="click-lead-label">{{ t.safety_click_lead }}</p>
       <form id="click-lead-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <fieldset class="seg seg-wide" aria-labelledby="click-lead-label">
+        <fieldset class="seg seg-wide" aria-labelledby="click-lead-label"{% if not lead_mode_ok %} disabled{% endif %}>
           <label>
-            <input type="radio" name="open_click_lead_enabled" value="false"{% if not settings.open_click_lead_enabled %} checked{% endif %}>
+            <input type="radio" name="open_click_lead_enabled" value="false"{% if not effective_lead_on %} checked{% endif %}>
             <span><bdi>{{ t.off }}</bdi></span>
           </label>
           <label>
-            <input type="radio" name="open_click_lead_enabled" value="true"{% if settings.open_click_lead_enabled %} checked{% endif %}>
+            <input type="radio" name="open_click_lead_enabled" value="true"{% if effective_lead_on %} checked{% endif %}>
             <span class="is-warn"><bdi>{{ t.on }}</bdi></span>
           </label>
         </fieldset>
       </form>
-      <p class="hint">{{ t.diag_click_lead_hint }}</p>
+      <p class="hint">{{ t.diag_click_lead_hint if lead_mode_ok else t.diag_click_lead_requires_in_page }}</p>
+    </div>
+    <div class="safety-mode{% if not lead_mode_ok %} is-disabled{% endif %}">
+      <label class="field-label" for="click-lead-margin">{{ t.safety_click_lead_margin }}</label>
+      <form id="click-lead-margin-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-target="#status-strip" hx-disabled-elt="find fieldset">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <fieldset class="safety-inline"{% if not lead_mode_ok %} disabled{% endif %}>
+          <div class="input-unit">
+            <input id="click-lead-margin" name="open_click_lead_safety_margin_ms" type="number" inputmode="numeric" min="0" max="200" step="1" required value="{{ settings.open_click_lead_safety_margin_ms }}" aria-describedby="click-lead-margin-hint">
+            <span class="unit">{{ t.ms }}</span>
+          </div>
+          <button type="submit" class="btn btn-soft">{{ t.save }}</button>
+        </fieldset>
+      </form>
+      <p id="click-lead-margin-hint" class="hint">{{ t.diag_click_lead_margin_hint }}</p>
     </div>
     {% else %}
-    {{ row(t.safety_click_lead, t.on if settings.open_click_lead_enabled else t.off, 'warn' if settings.open_click_lead_enabled else '') }}
+    {{ row(t.safety_click_lead, t.on if effective_lead_on else t.off, 'warn' if effective_lead_on else '') }}
+    {{ row(t.safety_click_lead_margin, (settings.open_click_lead_safety_margin_ms | string) ~ ' ' ~ t.ms) }}
     {% endif %}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}

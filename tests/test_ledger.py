@@ -443,17 +443,43 @@ def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
     final_ledger.set_state("open_click_mode", "pair")
     assert final_ledger.get_runtime_execution_settings()["open_click_mode"] == "in_page"
 
-    # open_click_lead_enabled persists atomically when provided
+    # open_click_lead_enabled and safety margin persist atomically when provided
     final_ledger.set_runtime_execution_settings(
         open_click_mode="in_page",
         compensate_broker_clock_offset=True,
         open_click_lead_enabled=True,
+        open_click_lead_safety_margin_ms=25,
     )
     assert Ledger(db_path).get_runtime_execution_settings() == {
         "open_click_mode": "in_page",
         "compensate_broker_clock_offset": True,
         "open_click_lead_enabled": True,
+        "open_click_lead_safety_margin_ms": 25,
     }
+
+    # Switching to single mode coerces open_click_lead_enabled to False on write & read
+    final_ledger.set_runtime_execution_settings(
+        open_click_mode="single",
+        compensate_broker_clock_offset=True,
+        open_click_lead_enabled=True,
+        open_click_lead_safety_margin_ms=0,
+    )
+    assert Ledger(db_path).get_runtime_execution_settings() == {
+        "open_click_mode": "single",
+        "compensate_broker_clock_offset": True,
+        "open_click_lead_enabled": False,
+        "open_click_lead_safety_margin_ms": 0,
+    }
+    final_ledger.set_state("open_click_lead_enabled", "true")
+    assert Ledger(db_path).get_runtime_execution_settings()["open_click_lead_enabled"] is False
+
+    for bad_margin in (-1, 201, True):
+        with pytest.raises(ValueError, match="open_click_lead_safety_margin_ms"):
+            reopened.set_runtime_execution_settings(
+                open_click_mode="in_page",
+                compensate_broker_clock_offset=False,
+                open_click_lead_safety_margin_ms=bad_margin,
+            )
 
     with pytest.raises(ValueError, match="open_click_mode"):
         reopened.set_runtime_execution_settings(
