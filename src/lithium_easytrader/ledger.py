@@ -767,7 +767,7 @@ class Ledger:
             )
 
     def get_runtime_execution_settings(self) -> dict[str, Any]:
-        """Read runtime overrides for open_click_mode and clock compensation from app_state."""
+        """Read runtime execution timing overrides from app_state."""
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -775,8 +775,10 @@ class Ledger:
                 WHERE key IN (
                     'open_click_mode',
                     'compensate_broker_clock_offset',
+                    'open_click_lead_enabled',
                     'runtime_open_click_mode',
-                    'runtime_compensate_broker_clock_offset'
+                    'runtime_compensate_broker_clock_offset',
+                    'runtime_open_click_lead_enabled'
                 )
                 """
             ).fetchall()
@@ -797,6 +799,11 @@ class Ledger:
             comp = data.get("runtime_compensate_broker_clock_offset", "")
         if comp in ("true", "false"):
             out["compensate_broker_clock_offset"] = comp == "true"
+        lead = data.get("open_click_lead_enabled", "")
+        if lead not in ("true", "false"):
+            lead = data.get("runtime_open_click_lead_enabled", "")
+        if lead in ("true", "false"):
+            out["open_click_lead_enabled"] = lead == "true"
         return out
 
     def set_runtime_execution_settings(
@@ -804,19 +811,27 @@ class Ledger:
         *,
         open_click_mode: str,
         compensate_broker_clock_offset: bool,
+        open_click_lead_enabled: bool | None = None,
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
         if mode not in ("in_page", "single"):
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
         now_iso = now_tehran().isoformat()
-        pairs = (
+        pairs: list[tuple[str, str]] = [
             ("open_click_mode", mode),
             (
                 "compensate_broker_clock_offset",
                 "true" if compensate_broker_clock_offset else "false",
             ),
-        )
+        ]
+        if open_click_lead_enabled is not None:
+            pairs.append(
+                (
+                    "open_click_lead_enabled",
+                    "true" if open_click_lead_enabled else "false",
+                )
+            )
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for k, v in pairs:

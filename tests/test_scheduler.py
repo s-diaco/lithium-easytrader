@@ -2093,3 +2093,322 @@ async def test_scheduler_oms_server_time_open_edge_and_prewarm_audit(tmp_path, m
     }
 
 
+async def test_click_lead_planning_matrix_and_single_attempt_warning(tmp_path):
+    """Lead planning applies only to in_page, composes with clock comp, and warns on 1 attempt."""
+    from lithium_easytrader.scheduler import OpenClickLead
+
+    scheduler, order = first_submit_fixture(tmp_path)
+    open_at = datetime.fromisoformat("2026-12-18T08:45:00+03:30")
+    scheduler.settings.open_click_lead_enabled = True
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.max_broker_clock_compensation_ms = 300
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=50.0,
+        rtt_ms=10.0,
+    )
+    scheduler._open_click_leads[(open_at.isoformat(), order.user_id)] = OpenClickLead(
+        sampled_at=open_at - timedelta(seconds=45),
+        lead_ms=55.0,
+        min_warm_ms=70.0,
+        safety_margin_ms=15.0,
+    )
+
+    # in_page + comp off -> open_at - 55ms
+    scheduler.settings.compensate_broker_clock_offset = False
+    p_off = scheduler._plan_open_clicks(open_at, user_id=order.user_id)
+    assert p_off.lead_fresh is True
+    assert p_off.lead_ms == 55.0
+    assert p_off.lead_reason == "applied"
+    assert p_off.click_at == (open_at - timedelta(milliseconds=55.0),)
+
+    # in_page + comp on (+50ms) -> open_at - 50ms - 55ms = open_at - 105ms
+    scheduler.settings.compensate_broker_clock_offset = True
+    p_on = scheduler._plan_open_clicks(open_at, user_id=order.user_id)
+    assert p_on.click_at == (open_at - timedelta(milliseconds=105.0),)
+
+    # single mode ignores lead
+    scheduler.settings.open_click_mode = "single"
+    p_single = scheduler._plan_open_clicks(open_at, user_id=order.user_id)
+    assert p_single.lead_fresh is False
+    assert p_single.lead_ms == 0.0
+    assert p_single.lead_reason == "mode_not_in_page"
+    assert p_single.click_at == (open_at - timedelta(milliseconds=50.0),)
+
+    # Other user does not inherit user 1's cached lead
+    scheduler.settings.open_click_mode = "in_page"
+    p_other = scheduler._plan_open_clicks(open_at, user_id=order.user_id + 1)
+    assert p_other.lead_fresh is False
+    assert p_other.lead_reason == "missing_or_stale"
+
+    # Prune removes expired click leads alongside open edges
+    scheduler._prune_open_edges(open_at + timedelta(seconds=120))
+    assert (open_at.isoformat(), order.user_id) not in scheduler._open_click_leads
+
+
+async def test_click_lead_pre0845_gate_fail_closed_and_per_user_dedupe(tmp_path, monkeypatch):
+    """Pre-08:45 sampling gates intraday orders, fails closed on bad restore/accept, and dedupes."""
+    from lithium_easytrader.adapter import ClickToSendMeasurement
+
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid1 = 1
+    user2 = scheduler.ledger.create_user("user2", hash_password("UserTwo123!"))
+    uid2 = user2.id
+    state2 = scheduler.settings.user_storage_state_path(uid2)
+    state2.parent.mkdir(parents=True, exist_ok=True)
+    state2.write_text('{"cookies": [], "origins": []}')
+
+    scheduler.settings.open_click_lead_enabled = True
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.open_click_lead_safety_margin_ms = 15
+    scheduler.settings.open_click_lead_max_ms = 500
+    scheduler.settings.open_click_lead_guard_s = 15
+
+    # 1) Intraday order (09:31) must never sample
+    intraday_at = datetime.fromisoformat("2026-12-18T09:31:00+03:30")
+    wall = {"now": intraday_at - timedelta(seconds=55)}
+
+    async def fake_wait(dt: datetime) -> None:
+        while wall["now"] < dt:
+            wall["now"] = min(dt, wall["now"] + timedelta(seconds=2))
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    probe_calls: list[tuple[int, str, int]] = []
+    exec_clicks: list[tuple[str, datetime | None]] = []
+
+    class ProbeStubAdapter(FakeAdapter):
+        def __init__(self, mode: str = "ok") -> None:
+            super().__init__()
+            self.mode = mode
+
+        async def measure_click_to_send(
+            self,
+            page,
+            order_rec,
+            prepared,
+            *,
+            probe_price,
+            **kwargs,
+        ):
+            _ = (page, prepared, kwargs)
+            await asyncio.sleep(0)
+            probe_calls.append((order_rec.user_id, order_rec.order_key, probe_price))
+            if self.mode == "restore_fail":
+                return ClickToSendMeasurement(
+                    probe_price=probe_price,
+                    touched_form=True,
+                    restored_ok=False,
+                    abort_reason="restore_mismatch",
+                )
+            if self.mode == "unexpected_accept":
+                return ClickToSendMeasurement(
+                    probe_price=probe_price,
+                    touched_form=True,
+                    restored_ok=True,
+                    unexpected_accept=True,
+                    abort_reason="probe_unexpectedly_accepted",
+                )
+            if self.mode == "too_slow":
+                return ClickToSendMeasurement(
+                    warmup_ms=650.0,
+                    warm_samples_ms=(540.0, 560.0, 550.0),
+                    probe_price=probe_price,
+                    touched_form=True,
+                    restored_ok=True,
+                    refreshed_screenshot="refreshed.png",
+                )
+            return ClickToSendMeasurement(
+                warmup_ms=220.0,
+                warm_samples_ms=(75.0, 210.0, 70.0, 74.0),
+                probe_price=probe_price,
+                touched_form=True,
+                restored_ok=True,
+                refreshed_screenshot="refreshed.png",
+            )
+
+        async def execute_prepared_order(self, page, order_rec, **kwargs):
+            exec_clicks.append((order_rec.order_key, kwargs.get("initial_click_at")))
+            return await super().execute_prepared_order(page, order_rec, **kwargs)
+
+    scheduler.adapter = ProbeStubAdapter("ok")
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="intraday-skip",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=intraday_at,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    intraday_order = scheduler.ledger.get_order(uid1, "intraday-skip")
+    assert intraday_order is not None
+    await scheduler._execute_order_lifecycle(intraday_order)
+    assert probe_calls == []
+    assert exec_clicks[-1] == ("intraday-skip", intraday_at)
+
+    # 2) Pre-08:45 concurrent orders for uid1 dedupe to 1 probe batch, while uid2 isolates
+    open_at = datetime.fromisoformat("2026-12-18T08:45:00+03:30")
+    wall["now"] = open_at - timedelta(seconds=55)
+
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="u1-a",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=1,
+            ),
+            OrderInput(
+                order_id="u1-b",
+                symbol="شستا",
+                side="sell",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            ),
+        ],
+        default_max_order_value=1_000_000,
+    )
+    scheduler.ledger.import_orders(
+        uid2,
+        [
+            OrderInput(
+                order_id="u2-a",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o1a = scheduler.ledger.get_order(uid1, "u1-a")
+    o1b = scheduler.ledger.get_order(uid1, "u1-b")
+    o2a = scheduler.ledger.get_order(uid2, "u2-a")
+    assert o1a is not None and o1b is not None and o2a is not None
+    await asyncio.gather(
+        scheduler._execute_order_lifecycle(o1a),
+        scheduler._execute_order_lifecycle(o1b),
+        scheduler._execute_order_lifecycle(o2a),
+    )
+    assert len([c for c in probe_calls if c[0] == uid1]) == 1
+    assert len([c for c in probe_calls if c[0] == uid2]) == 1
+    # Lead = min(75, 70, 74) - 15 = 55ms -> click at 08:44:59.945
+    expected_click = open_at - timedelta(milliseconds=55.0)
+    assert dict(exec_clicks)["u1-a"] == expected_click
+    assert dict(exec_clicks)["u1-b"] == expected_click
+    assert dict(exec_clicks)["u2-a"] == expected_click
+    sum_u1a = _summary(scheduler, uid1, "u1-a")
+    assert sum_u1a["open_click_lead_ms"] == 55.0
+    assert sum_u1a["open_click_lead_fresh"] is True
+    assert sum_u1a["open_click_lead_reason"] == "applied"
+    assert "open_click_lead_with_single_attempt" in sum_u1a["clock_compensation"]["warning"]
+    assert scheduler.ledger.get_order(uid1, "u1-a").prewarm_screenshot == "refreshed.png"
+
+    # 3) Measurement exceeding max_ms falls back cleanly to 0ms lead
+    wall["now"] = open_at - timedelta(seconds=55)
+    scheduler._open_click_leads.clear()
+    scheduler._open_click_lead_attempted.clear()
+    scheduler.adapter = ProbeStubAdapter("too_slow")
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="u1-slow",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    oslow = scheduler.ledger.get_order(uid1, "u1-slow")
+    assert oslow is not None
+    await scheduler._execute_order_lifecycle(oslow)
+    assert dict(exec_clicks)["u1-slow"] == open_at
+    assert _summary(scheduler, uid1, "u1-slow")["open_click_lead_ms"] == 0.0
+    assert any(a.event == "click_to_send_unavailable" for a in scheduler.ledger.list_audit_logs())
+
+    # 4) Restore failure fails closed and never submits at T
+    wall["now"] = open_at - timedelta(seconds=55)
+    scheduler._open_click_leads.clear()
+    scheduler._open_click_lead_attempted.clear()
+    exec_clicks.clear()
+    scheduler.adapter = ProbeStubAdapter("restore_fail")
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="u1-restore-fail",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    orf = scheduler.ledger.get_order(uid1, "u1-restore-fail")
+    assert orf is not None
+    await scheduler._execute_order_lifecycle(orf)
+    res_rf = scheduler.ledger.get_order(uid1, "u1-restore-fail")
+    assert res_rf is not None and res_rf.status == "FAILED"
+    assert "probe_restore_failed" in (res_rf.last_error or "")
+    assert exec_clicks == []
+
+    # 5) Unexpected accept fails closed and never submits at T
+    wall["now"] = open_at - timedelta(seconds=55)
+    scheduler._open_click_leads.clear()
+    scheduler._open_click_lead_attempted.clear()
+    scheduler.adapter = ProbeStubAdapter("unexpected_accept")
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="u1-accept-fail",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=6800,
+                execute_at=open_at,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    oaf = scheduler.ledger.get_order(uid1, "u1-accept-fail")
+    assert oaf is not None
+    await scheduler._execute_order_lifecycle(oaf)
+    res_af = scheduler.ledger.get_order(uid1, "u1-accept-fail")
+    assert res_af is not None and res_af.status == "FAILED"
+    assert "probe_unexpectedly_accepted" in (res_af.last_error or "")
+    assert exec_clicks == []
+
+

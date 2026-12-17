@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -53,6 +54,7 @@ IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
             return;
         }
         const started = performance.now();
+        const started_epoch_ms = Date.now();
         const connected = Boolean(btn && btn.isConnected);
         const disabled = Boolean(btn && btn.disabled);
         let dispatched = false;
@@ -77,7 +79,16 @@ IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
         resolve({
             origin,
             resolved_at: performance.now(),
-            event: {started, completed, dispatched, disabled, disabled_after, connected, error},
+            event: {
+                started,
+                started_epoch_ms,
+                completed,
+                dispatched,
+                disabled,
+                disabled_after,
+                connected,
+                error,
+            },
         });
     };
     setTimeout(fire, delay);
@@ -220,6 +231,61 @@ class SubmitOutcome:
     attempts: int = 1
     attempt_timings: tuple[AttemptTiming, ...] = ()
     http_responses: tuple[dict[str, object], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ClickToSendMeasurement:
+    """Result of pre-open click-to-send lead sampling on a prewarmed page."""
+
+    warmup_ms: float | None = None
+    warm_samples_ms: tuple[float, ...] = ()
+    probe_price: int | None = None
+    touched_form: bool = False
+    restored_ok: bool = True
+    unexpected_accept: bool = False
+    abort_reason: str | None = None
+    refreshed_screenshot: str | None = None
+    details: dict[str, object] = field(default_factory=dict)
+
+
+def _reconstruct_in_page_click_timing(
+    payload: dict[str, object],
+    *,
+    wall_before: datetime,
+    wall_after: datetime,
+    mono_before: float,
+    mono_after: float,
+) -> tuple[datetime, datetime, float]:
+    """Map IN_PAGE_CLICK_JS event timestamps onto host wall and monotonic clocks."""
+    ev = payload["event"]
+    assert isinstance(ev, dict)
+    origin = float(payload["origin"])  # type: ignore[arg-type]
+    resolved_at = float(payload["resolved_at"])  # type: ignore[arg-type]
+    ev_started = float(ev["started"])
+    ev_completed = float(ev.get("completed", ev_started))
+    wall_before_ms = wall_before.timestamp() * 1000.0
+    wall_after_ms = wall_after.timestamp() * 1000.0
+    raw_started_epoch = ev.get("started_epoch_ms")
+    use_browser_epoch = (
+        isinstance(raw_started_epoch, (int, float))
+        and not isinstance(raw_started_epoch, bool)
+        and math.isfinite(float(raw_started_epoch))
+        and (wall_before_ms - 5.0) <= float(raw_started_epoch) <= (wall_after_ms + 5.0)
+    )
+    if use_browser_epoch:
+        started_epoch = float(raw_started_epoch)  # type: ignore[arg-type]
+        fired = datetime.fromtimestamp(started_epoch / 1000.0, tz=wall_before.tzinfo)
+        completed = fired + timedelta(milliseconds=max(0.0, ev_completed - ev_started))
+        fire_mono = mono_before + (started_epoch - wall_before_ms) / 1000.0
+        return fired, completed, fire_mono
+    js_ms = max(0.0, resolved_at - origin)
+    ipc_half_ms = max(0.0, ((mono_after - mono_before) * 1000.0 - js_ms) / 2.0)
+    wall_origin = wall_before + timedelta(milliseconds=ipc_half_ms)
+    mono_origin = mono_before + ipc_half_ms / 1000.0
+    fired = wall_origin + timedelta(milliseconds=ev_started - origin)
+    completed = wall_origin + timedelta(milliseconds=ev_completed - origin)
+    fire_mono = mono_origin + (ev_started - origin) / 1000.0
+    return fired, completed, fire_mono
 
 
 @dataclass(frozen=True, slots=True)
@@ -1028,6 +1094,331 @@ class EasyTraderAdapter:
         _, submit_loc = await self._find_first(page, self.selectors.submit_button, timeout_ms=2000)
         return submit_loc
 
+    async def measure_click_to_send(
+        self,
+        page: Page,
+        order: OrderRecord,
+        prepared: PrewarmResult | None,
+        *,
+        probe_price: int,
+        probe_count: int = 3,
+        min_interval_s: float = 1.5,
+        batch_deadline_mono: float,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
+        acquire_submit_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
+    ) -> ClickToSendMeasurement:
+        """Measure pre-open click-to-send latency safely with fail-closed ticket restore."""
+        if self.selectors.confirm_button:
+            return ClickToSendMeasurement(
+                probe_price=probe_price,
+                touched_form=False,
+                restored_ok=True,
+                abort_reason="confirm_button_configured",
+            )
+        if not callable(getattr(page, "on", None)) or not callable(
+            getattr(page, "remove_listener", None)
+        ):
+            return ClickToSendMeasurement(
+                probe_price=probe_price,
+                touched_form=False,
+                restored_ok=True,
+                abort_reason="page_listeners_unavailable",
+            )
+
+        _, qty_loc = await self._find_first(page, self.selectors.quantity_input, timeout_ms=1500)
+        _, price_loc = await self._find_first(page, self.selectors.price_input, timeout_ms=1500)
+        submit_loc = await self._resolve_submit_locator(page, prepared, prefer_prebound=True)
+        if qty_loc is None or price_loc is None or submit_loc is None:
+            return ClickToSendMeasurement(
+                probe_price=probe_price,
+                touched_form=False,
+                restored_ok=True,
+                abort_reason="ticket_controls_missing",
+            )
+
+        slot_factory = acquire_submit_slot or _noop_slot
+        fill_timeout_ms = min(2000, self.selectors.action_timeout_ms)
+        pending_tasks: set[asyncio.Task[None]] = set()
+        active_req_mono: list[float | None] = [None]
+        active_req_id: list[int | None] = [None]
+        active_parsed: list[_OmsOrderParseResult | None] = [None]
+        active_done: list[asyncio.Event | None] = [None]
+        unexpected_accept = False
+        touched_form = False
+        restored_ok = True
+        abort_reason: str | None = None
+        warmup_ms: float | None = None
+        warm_samples: list[float] = []
+        refreshed_screenshot: str | None = None
+        listeners_attached = False
+
+        async def _handle_probe_response(
+            resp_obj: object, req_obj: object, status_code: int | None
+        ) -> None:
+            nonlocal unexpected_accept
+            raw_payload: object = None
+            json_fn = getattr(resp_obj, "json", None)
+            if callable(json_fn):
+                try:
+                    raw_coro = json_fn()
+                    raw_payload = (
+                        await asyncio.wait_for(raw_coro, timeout=0.5)
+                        if inspect.isawaitable(raw_coro)
+                        else raw_coro
+                    )
+                except Exception:
+                    raw_payload = None
+            parsed = _parse_oms_order_payload(raw_payload, status_code=status_code)
+            if parsed.status == "SUBMITTED" or parsed.api_summary.get("isSuccessful") is True:
+                unexpected_accept = True
+            done_ev = active_done[0]
+            if (
+                done_ev is not None
+                and not done_ev.is_set()
+                and (
+                    unexpected_accept
+                    or req_obj is None
+                    or active_req_id[0] is None
+                    or id(req_obj) == active_req_id[0]
+                )
+            ):
+                active_parsed[0] = parsed
+                done_ev.set()
+
+        def _on_probe_request(req: object) -> None:
+            with suppress(Exception):
+                method = str(getattr(req, "method", "") or "").upper()
+                if method != "POST":
+                    return
+                parsed_url = urlparse(str(getattr(req, "url", "") or ""))
+                if not ORDER_API_PATH_RE.search(parsed_url.path):
+                    return
+                done_ev = active_done[0]
+                if done_ev is not None and not done_ev.is_set() and active_req_mono[0] is None:
+                    active_req_mono[0] = time.perf_counter()
+                    active_req_id[0] = id(req)
+
+        def _on_probe_response(resp: object) -> None:
+            with suppress(Exception):
+                req = getattr(resp, "request", None)
+                method = str(
+                    getattr(req, "method", None) or getattr(resp, "method", "") or ""
+                ).upper()
+                if method != "POST":
+                    return
+                resp_url = str(getattr(resp, "url", "") or getattr(req, "url", "") or "")
+                if not ORDER_API_PATH_RE.search(urlparse(resp_url).path):
+                    return
+                raw_status = getattr(resp, "status", None)
+                status_int = int(raw_status) if raw_status is not None else None
+                task = asyncio.create_task(_handle_probe_response(resp, req, status_int))
+                pending_tasks.add(task)
+                task.add_done_callback(pending_tasks.discard)
+
+        try:
+            with suppress(Exception):
+                page.on("request", _on_probe_request)
+                page.on("response", _on_probe_response)
+                listeners_attached = True
+
+            touched_form = True
+            await price_loc.fill(str(probe_price), timeout=fill_timeout_ms)
+            probe_actual = normalize_numeric_text(await price_loc.input_value())
+            if probe_actual != str(probe_price):
+                abort_reason = "probe_price_fill_failed"
+            else:
+                last_click_mono: float | None = None
+                total_clicks = 1 + max(1, probe_count)
+                for idx in range(total_clicks):
+                    if unexpected_accept:
+                        break
+                    if idx > 0 and last_click_mono is not None:
+                        wait_s = min_interval_s - (time.perf_counter() - last_click_mono)
+                        if wait_s > 0:
+                            if time.perf_counter() + wait_s + 0.5 >= batch_deadline_mono:
+                                abort_reason = "batch_deadline_reached"
+                                break
+                            await asyncio.sleep(wait_s)
+                    remain_s = batch_deadline_mono - time.perf_counter()
+                    if remain_s <= 0.5:
+                        abort_reason = "batch_deadline_reached"
+                        break
+                    if should_continue is not None and not await should_continue():
+                        abort_reason = "aborted"
+                        break
+
+                    cur_qty = normalize_numeric_text(await qty_loc.input_value())
+                    if cur_qty != str(order.quantity):
+                        await qty_loc.fill(str(order.quantity), timeout=fill_timeout_ms)
+                    cur_price = normalize_numeric_text(await price_loc.input_value())
+                    if cur_price != str(probe_price):
+                        await price_loc.fill(str(probe_price), timeout=fill_timeout_ms)
+
+                    active_req_mono[0] = None
+                    active_req_id[0] = None
+                    active_parsed[0] = None
+                    done_ev = asyncio.Event()
+                    active_done[0] = done_ev
+
+                    wall_before = now_tehran()
+                    mono_before = time.perf_counter()
+                    payload = None
+                    async with slot_factory():
+                        wall_before = now_tehran()
+                        mono_before = time.perf_counter()
+                        remain_s = batch_deadline_mono - mono_before
+                        if remain_s <= 0.3:
+                            abort_reason = "batch_deadline_reached"
+                            break
+                        try:
+                            async with asyncio.timeout(min(2.5, remain_s)):
+                                payload = await submit_loc.evaluate(
+                                    IN_PAGE_CLICK_JS, wall_before.timestamp() * 1000.0
+                                )
+                        except TimeoutError:
+                            abort_reason = "probe_click_timeout"
+                            break
+                    wall_after = now_tehran()
+                    mono_after = time.perf_counter()
+                    last_click_mono = mono_after
+
+                    ev = payload.get("event") if isinstance(payload, dict) else None
+                    if not isinstance(payload, dict) or not isinstance(ev, dict):
+                        abort_reason = "probe_invalid_payload"
+                        break
+                    if ev.get("error"):
+                        abort_reason = "probe_click_error"
+                        break
+                    if not ev.get("dispatched"):
+                        abort_reason = "probe_click_not_dispatched"
+                        break
+
+                    _, _, fire_mono = _reconstruct_in_page_click_timing(
+                        payload,
+                        wall_before=wall_before,
+                        wall_after=wall_after,
+                        mono_before=mono_before,
+                        mono_after=mono_after,
+                    )
+
+                    wait_resp_s = min(2.5, max(0.05, batch_deadline_mono - time.perf_counter()))
+                    try:
+                        await asyncio.wait_for(done_ev.wait(), timeout=wait_resp_s)
+                    except TimeoutError:
+                        if unexpected_accept:
+                            abort_reason = "probe_unexpectedly_accepted"
+                        elif active_req_mono[0] is None:
+                            abort_reason = "no_order_post_observed"
+                        else:
+                            abort_reason = "probe_response_timeout"
+                        break
+
+                    if unexpected_accept:
+                        abort_reason = "probe_unexpectedly_accepted"
+                        break
+
+                    parsed = active_parsed[0]
+                    if parsed is None or parsed.status != "FAILED":
+                        abort_reason = "probe_response_not_rejected"
+                        break
+
+                    req_mono = active_req_mono[0]
+                    if req_mono is None:
+                        abort_reason = "no_order_post_observed"
+                        break
+
+                    delta_ms = round((req_mono - fire_mono) * 1000.0, 3)
+                    if delta_ms > 0:
+                        if idx == 0:
+                            warmup_ms = delta_ms
+                        else:
+                            warm_samples.append(delta_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if abort_reason is None:
+                abort_reason = f"probe_exception:{type(exc).__name__}"
+        finally:
+            active_done[0] = None
+            if listeners_attached:
+                with suppress(Exception):
+                    page.remove_listener("request", _on_probe_request)
+                with suppress(Exception):
+                    page.remove_listener("response", _on_probe_response)
+            for task in list(pending_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(pending_tasks):
+                with suppress(BaseException):
+                    await task
+
+            if touched_form:
+                restored_ok = False
+                try:
+                    cur_qty = normalize_numeric_text(await qty_loc.input_value())
+                    if cur_qty != str(order.quantity):
+                        await qty_loc.fill(str(order.quantity), timeout=fill_timeout_ms)
+                    await price_loc.fill(str(order.price), timeout=fill_timeout_ms)
+
+                    qty_verified = normalize_numeric_text(await qty_loc.input_value()) == str(
+                        order.quantity
+                    )
+                    price_verified = normalize_numeric_text(await price_loc.input_value()) == str(
+                        order.price
+                    )
+                    submit_visible = await submit_loc.is_visible()
+                    submit_enabled = await submit_loc.is_enabled()
+                    side_ok = True
+                    with suppress(Exception):
+                        cy_attr = await submit_loc.evaluate(
+                            """el => {
+                                const host = el.closest?.(
+                                    '[data-cy^="oms-order-form-submit-button-"]'
+                                );
+                                return host ? host.getAttribute('data-cy') : '';
+                            }"""
+                        )
+                        if isinstance(cy_attr, str) and cy_attr.endswith(("-buy", "-sell")):
+                            side_ok = cy_attr.endswith(f"-{order.side}")
+                    restored_ok = (
+                        qty_verified
+                        and price_verified
+                        and submit_visible
+                        and submit_enabled
+                        and side_ok
+                    )
+                except Exception:
+                    restored_ok = False
+
+                if restored_ok and not unexpected_accept:
+                    old_monitor = self._monitors.pop(page, None)
+                    if old_monitor is not None:
+                        with suppress(Exception):
+                            await old_monitor.close()
+                    if batch_deadline_mono - time.perf_counter() > 0.3:
+                        await asyncio.sleep(0.1)
+                    await self._prepare_outcome_monitor(page)
+                    refreshed_screenshot = await self._capture_screenshot(
+                        page, self._order_shot_prefix(order, "prewarm")
+                    )
+
+        return ClickToSendMeasurement(
+            warmup_ms=warmup_ms,
+            warm_samples_ms=tuple(warm_samples),
+            probe_price=probe_price,
+            touched_form=touched_form,
+            restored_ok=restored_ok,
+            unexpected_accept=unexpected_accept,
+            abort_reason=abort_reason,
+            refreshed_screenshot=refreshed_screenshot,
+            details={
+                "probe_price": probe_price,
+                "warmup_ms": warmup_ms,
+                "warm_samples_ms": warm_samples,
+                "abort_reason": abort_reason,
+            },
+        )
+
     async def _click_submit_attempt(
         self,
         page: Page,
@@ -1735,11 +2126,12 @@ class EasyTraderAdapter:
                         )
 
                     if allowed:
+                        wall_after = now_tehran()
                         mono_after = time.perf_counter()
                         ev = payload.get("event") if isinstance(payload, dict) else None
                         if not isinstance(payload, dict) or not isinstance(ev, dict):
                             placeholder.result = "RAISED"
-                            placeholder.completed_at = now_tehran().isoformat()
+                            placeholder.completed_at = wall_after.isoformat()
                             placeholder.duration_ms = round(
                                 (mono_after - mono_before) * 1000.0, 3
                             )
@@ -1757,18 +2149,15 @@ class EasyTraderAdapter:
                                 attempts=1,
                             )
 
-                        origin = float(payload["origin"])
-                        resolved_at = float(payload["resolved_at"])
-                        js_ms = max(0.0, resolved_at - origin)
-                        ipc_half_ms = max(0.0, ((mono_after - mono_before) * 1000.0 - js_ms) / 2.0)
-                        wall_origin = wall_before + timedelta(milliseconds=ipc_half_ms)
-                        mono_origin = mono_before + ipc_half_ms / 1000.0
-
                         ev_started = float(ev["started"])
                         ev_completed = float(ev.get("completed", ev_started))
-                        fired = wall_origin + timedelta(milliseconds=ev_started - origin)
-                        completed = wall_origin + timedelta(milliseconds=ev_completed - origin)
-                        fire_mono = mono_origin + (ev_started - origin) / 1000.0
+                        fired, completed, fire_mono = _reconstruct_in_page_click_timing(
+                            payload,
+                            wall_before=wall_before,
+                            wall_after=wall_after,
+                            mono_before=mono_before,
+                            mono_after=mono_after,
+                        )
                         click_timing = ClickTiming(
                             started_at=fired.isoformat(),
                             started_offset_ms=round(

@@ -224,6 +224,11 @@ UI_TEXT: dict[str, tuple[str, str]] = {
         "Shift opening clicks by measured broker clock offset (keep off for exchange-open timing unless verified).",
         "جابه‌جایی زمان کلیک گشایش بر اساس اختلاف ساعت کارگزاری (برای گشایش بازار خاموش نگه دارید مگر با بررسی دقیق).",
     ),
+    "safety_click_lead": ("Pre-open click lead", "پیش‌اندازی کلیک گشایش"),
+    "diag_click_lead_hint": (
+        "Opt-in: pre-08:45 sampling measures click-to-send latency in-page and shifts the 08:45 click earlier by min(warm) minus margin.",
+        "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه منهای حاشیه جلو می‌اندازد.",
+    ),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),
     "safety_browser": ("Headless browser", "مرورگر پس‌زمینه"),

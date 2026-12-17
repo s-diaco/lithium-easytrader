@@ -11,6 +11,8 @@ from lithium_easytrader.timeutil import (
     DEFAULT_EASYTRADER_SERVER_TIME_URL,
     TEHRAN_TZ,
     check_clock_sync,
+    compute_click_to_send_lead,
+    derive_probe_price,
     measure_broker_clock_offset,
     normalize_symbol_key,
     parse_execute_at,
@@ -183,3 +185,81 @@ async def test_measure_broker_clock_offset_oms_server_time_and_fallback() -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_check_linux_adjtimex_handles_sta_nano_and_microseconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    import lithium_easytrader.timeutil as timeutil_mod
+
+    state = {"status": timeutil_mod.STA_NANO | 0x0001, "offset": -12301, "esterror": 250}
+
+    class _FakeLibc:
+        def adjtimex(self, ptr: object) -> int:
+            # ctypes.byref(tx) wraps tx in _obj
+            tx = ptr._obj  # type: ignore[attr-defined]
+            tx.status = state["status"]
+            tx.offset = state["offset"]
+            tx.esterror = state["esterror"]
+            return 0
+
+    monkeypatch.setattr(timeutil_mod.sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: _FakeLibc())
+
+    nano = timeutil_mod._check_linux_adjtimex(500)
+    assert nano is not None
+    assert nano.synchronized is True
+    assert nano.offset_ms == -0.012
+    assert nano.estimated_error_ms == 0.25
+
+    state["status"] = 0x0001  # STA_NANO cleared -> offset in microseconds
+    micro = timeutil_mod._check_linux_adjtimex(500)
+    assert micro is not None
+    assert micro.synchronized is True
+    assert micro.offset_ms == -12.301
+    assert micro.estimated_error_ms == 0.25
+
+
+def test_compute_click_to_send_lead_estimator_and_rejections() -> None:
+    # Excludes warmup, drops >2x stall, uses min(kept) - margin
+    est = compute_click_to_send_lead(
+        [68.0, 220.0, 62.0, 70.0],
+        warmup_ms=260.0,
+        safety_margin_ms=15.0,
+        max_ms=500.0,
+    )
+    assert est.reason == "ok"
+    assert est.warmup_ms == 260.0
+    assert est.kept_ms == (68.0, 62.0, 70.0)
+    assert est.dropped_ms == (220.0,)
+    assert est.min_warm_ms == 62.0
+    assert est.lead_ms == 47.0
+
+    # Lower bound floors at 0.0 when min(kept) <= safety_margin_ms
+    floored = compute_click_to_send_lead([10.0, 12.0], safety_margin_ms=15.0, max_ms=500.0)
+    assert floored.reason == "ok"
+    assert floored.lead_ms == 0.0
+
+    # Filters non-finite / <= 0 values and rejects < 2 kept
+    too_few = compute_click_to_send_lead([0.0, -5.0, float("nan"), 65.0])
+    assert too_few.reason == "insufficient_samples"
+    assert too_few.lead_ms is None
+
+    # Rejects when min(kept) exceeds max_ms instead of clamping
+    too_high = compute_click_to_send_lead([540.0, 560.0, 550.0], max_ms=500.0)
+    assert too_high.reason == "exceeds_max_ms"
+    assert too_high.min_warm_ms == 540.0
+    assert too_high.lead_ms is None
+
+
+def test_derive_probe_price_respects_side_and_tick_alignment() -> None:
+    assert derive_probe_price(6800, "buy") == 3400
+    assert derive_probe_price(6810, "buy") == 3400
+    assert derive_probe_price(6805, "buy") == 3402
+    assert derive_probe_price(6800, "sell") == 13600
+    assert derive_probe_price(6810, "sell") == 13620
+    assert derive_probe_price(0, "buy") is None
+    assert derive_probe_price(100, "buy") is None  # == tick 100, cannot halve cleanly
+    assert derive_probe_price(600_000_000, "sell") is None

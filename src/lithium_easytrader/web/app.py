@@ -108,6 +108,8 @@ class AppServices:
             self.settings.compensate_broker_clock_offset = runtime_exec[
                 "compensate_broker_clock_offset"
             ]
+        if "open_click_lead_enabled" in runtime_exec:
+            self.settings.open_click_lead_enabled = runtime_exec["open_click_lead_enabled"]
         bootstrap_user = self.ledger.bootstrap_env_admin(
             self.settings.dashboard_username,
             self.settings.dashboard_password_hash,
@@ -1335,8 +1337,9 @@ def create_app(
         user: AdminCsrfUser,
         open_click_mode: str | None = Form(None),
         compensate_broker_clock_offset: str | None = Form(None),
+        open_click_lead_enabled: str | None = Form(None),
     ) -> Response:
-        """Persist runtime execution timing controls (open click mode & clock compensation)."""
+        """Persist runtime execution timing controls."""
         lang = _request_lang(request)
         if open_click_mode is None:
             chosen_mode: OpenClickMode = services.settings.open_click_mode
@@ -1363,12 +1366,23 @@ def create_app(
                 "on",
                 "yes",
             )
+        if open_click_lead_enabled is None:
+            lead_enabled = services.settings.open_click_lead_enabled
+        else:
+            lead_enabled = open_click_lead_enabled.strip().lower() in (
+                "true",
+                "1",
+                "on",
+                "yes",
+            )
         services.ledger.set_runtime_execution_settings(
             open_click_mode=chosen_mode,
             compensate_broker_clock_offset=comp,
+            open_click_lead_enabled=lead_enabled,
         )
         services.settings.open_click_mode = chosen_mode
         services.settings.compensate_broker_clock_offset = comp
+        services.settings.open_click_lead_enabled = lead_enabled
         services.scheduler.notify_changed()
         services.ledger.add_audit_log(
             "execution_settings_updated",
@@ -1378,6 +1392,7 @@ def create_app(
                 "by": user.username,
                 "open_click_mode": chosen_mode,
                 "compensate_broker_clock_offset": comp,
+                "open_click_lead_enabled": lead_enabled,
             },
         )
         flash = ("success", format_text(lang, "flash_exec_settings_saved"))

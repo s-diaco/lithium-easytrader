@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -808,6 +809,7 @@ async def test_in_page_click_js_absolute_target_and_disabled_button(tmp_path):
             assert len(clicks) == 1
             assert clicks[0] >= int(target_epoch_ms)
             assert payload["event"]["dispatched"] is True
+            assert isinstance(payload["event"]["started_epoch_ms"], (int, float))
 
         async with browser.page_lease() as page:
             await page.set_content("<button id='send' disabled>send</button>")
@@ -1689,6 +1691,296 @@ async def test_chromium_weak_dom_error_toast_does_not_preempt_broker_api_retry(
             assert outcome.attempt_timings[0].matched_selector == "api:order:OmsCustomError:8701"
             assert outcome.attempt_timings[1].outcome == "SUBMITTED"
             assert outcome.attempt_timings[1].evidence_source == "broker_api"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_in_page_click_uses_browser_started_epoch_and_falls_back(tmp_path, monkeypatch):
+    """Uses event.started_epoch_ms to avoid asymmetric CDP IPC skew, falling back when absent."""
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+    from lithium_easytrader.timeutil import TEHRAN_TZ
+
+    t0 = datetime(2026, 12, 18, 8, 45, 0, tzinfo=TEHRAN_TZ)
+    clock = {"ms": 0.0}
+
+    monkeypatch.setattr(
+        "lithium_easytrader.adapter.now_tehran",
+        lambda: t0 + timedelta(milliseconds=clock["ms"]),
+    )
+    monkeypatch.setattr(
+        "lithium_easytrader.adapter.time.perf_counter",
+        lambda: clock["ms"] / 1000.0,
+    )
+
+    event_payload: dict[str, object] = {}
+
+    async def fake_eval(script, target_epoch_ms):
+        _ = (script, target_epoch_ms)
+        clock["ms"] += 100.0
+        return {
+            "origin": 1000.0,
+            "resolved_at": 1000.0,
+            "event": dict(event_payload),
+        }
+
+    adapter = EasyTraderAdapter(SelectorsConfig(confirm_wait_ms=500), tmp_path)
+    fake_loc = SimpleNamespace(evaluate=fake_eval)
+
+    async def fake_resolve(*args, **kwargs):
+        _ = (args, kwargs)
+        return fake_loc
+
+    async def fake_poll(*args, **kwargs):
+        _ = (args, kwargs)
+        return "SUBMITTED", ".ok", "ok"
+
+    async def fake_shot(*args):
+        _ = args
+        return None
+
+    adapter._resolve_submit_locator = fake_resolve  # type: ignore[method-assign]
+    adapter._poll_submission_outcome = fake_poll  # type: ignore[method-assign]
+    adapter._capture_screenshot = fake_shot  # type: ignore[method-assign]
+
+    # Case A: started_epoch_ms reflects asymmetric 80ms send + 20ms return IPC
+    event_payload.update(
+        {
+            "started": 1000.0,
+            "started_epoch_ms": (t0 + timedelta(milliseconds=80)).timestamp() * 1000.0,
+            "completed": 1005.0,
+            "dispatched": True,
+            "disabled": False,
+            "disabled_after": False,
+            "connected": True,
+            "error": None,
+        }
+    )
+    out_a = await adapter.execute_prepared_order(
+        object(),
+        SimpleNamespace(user_id=1, order_key="epoch-skew"),
+        effective_dry_run=False,
+        initial_click_at=t0,
+    )
+    assert out_a.attempt_timings[0].click_calls[0].started_at == (
+        t0 + timedelta(milliseconds=80)
+    ).isoformat()
+
+    # Case B: missing started_epoch_ms falls back to symmetric ipc_half_ms (50ms)
+    clock["ms"] = 0.0
+    event_payload.pop("started_epoch_ms", None)
+    out_b = await adapter.execute_prepared_order(
+        object(),
+        SimpleNamespace(user_id=1, order_key="epoch-fallback"),
+        effective_dry_run=False,
+        initial_click_at=t0,
+    )
+    assert out_b.attempt_timings[0].click_calls[0].started_at == (
+        t0 + timedelta(milliseconds=50)
+    ).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_measure_click_to_send_chromium_restore_monitor_and_safety(tmp_path):
+    """measure_click_to_send handles 1+3 clicks, ignores RUM, resets monitor, and fails safely."""
+    import http.server
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from lithium_easytrader.config import SelectorsConfig
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    server_mode = {"mode": "reject_8701"}
+    received_prices: list[int] = []
+
+    html = b"""<!doctype html><html><body>
+    <div id="auth">ready</div>
+    <button id="buy" type="button">Buy</button>
+    <input id="qty" type="text">
+    <input id="price" type="text">
+    <div data-cy="oms-order-form-submit-button-buy">
+      <button id="send" type="button">Send</button>
+    </div>
+    <script>
+      document.querySelector('#send').addEventListener('click', () => {
+        const priceVal = Number(document.querySelector('#price').value || '0');
+        fetch('/intake/v2/rum/events', {method: 'POST', body: '{}'}).catch(() => {});
+        setTimeout(() => {
+          fetch('/core/api/v2/order', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({price: priceVal}),
+          }).then(() => {
+            document.body.insertAdjacentHTML(
+              'beforeend', '<div class="err-card">8701 card</div>'
+            );
+          });
+        }, 25);
+      });
+    </script></body></html>"""
+
+    class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            if self.path.startswith("/intake/"):
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            with suppress(Exception):
+                received_prices.append(int(json.loads(raw).get("price", 0)))
+            if server_mode["mode"] == "accept":
+                body = b'{"isSuccessful": true}'
+            else:
+                body = json.dumps(
+                    {
+                        "isSuccessful": False,
+                        "omsError": [{"code": 8701, "name": "OmsCustomError"}],
+                        "message": "8701: outside hours",
+                    }
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            trade_url=f"http://127.0.0.1:{port}/",
+            authenticated_indicators=["#auth"],
+            buy_tab=["#buy"],
+            quantity_input=["#qty"],
+            price_input=["#price"],
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[":text('8701')"],
+        ),
+        tmp_path / "shots",
+    )
+    fake_order = SimpleNamespace(
+        user_id=1,
+        order_key="probe-e2e",
+        symbol="فولاد",
+        side="buy",
+        quantity=10,
+        price=6800,
+    )
+    try:
+        async with browser.page_lease() as page:
+            prepared = await adapter.prewarm_order(page, fake_order)
+            # 1) Normal 1+3 sampling with 3400, ignores RUM, restores 6800 & resets monitor
+            res = await adapter.measure_click_to_send(
+                page,
+                fake_order,
+                prepared,
+                probe_price=3400,
+                probe_count=3,
+                min_interval_s=0.05,
+                batch_deadline_mono=time.perf_counter() + 10.0,
+            )
+            assert res.touched_form is True
+            assert res.restored_ok is True
+            assert res.unexpected_accept is False
+            assert res.abort_reason is None
+            assert res.warmup_ms is not None and res.warmup_ms >= 15.0
+            assert len(res.warm_samples_ms) == 3
+            assert all(s >= 15.0 for s in res.warm_samples_ms)
+            assert received_prices == [3400, 3400, 3400, 3400]
+            assert await page.locator("#price").input_value() == "6800"
+            assert res.refreshed_screenshot is not None
+            mon = adapter._monitors[page]
+            evidence = await mon.read()
+            assert evidence.generation == 0
+            assert evidence.reason == "no_fresh_signal"
+
+            # 2) Unexpected acceptance aborts immediately after click 1 and restores price
+            received_prices.clear()
+            server_mode["mode"] = "accept"
+            acc_res = await adapter.measure_click_to_send(
+                page,
+                fake_order,
+                prepared,
+                probe_price=3400,
+                probe_count=3,
+                min_interval_s=0.05,
+                batch_deadline_mono=time.perf_counter() + 10.0,
+            )
+            assert acc_res.unexpected_accept is True
+            assert acc_res.abort_reason == "probe_unexpectedly_accepted"
+            assert len(received_prices) == 1
+            assert acc_res.restored_ok is True
+            assert await page.locator("#price").input_value() == "6800"
+
+            # 3) Restore failure sets restored_ok=False when price cannot be restored
+            server_mode["mode"] = "reject_8701"
+            await page.evaluate(
+                """() => {
+                    const el = document.querySelector('#price');
+                    const proto = HTMLInputElement.prototype;
+                    const orig = Object.getOwnPropertyDescriptor(proto, 'value');
+                    Object.defineProperty(el, 'value', {
+                        get() { return orig.get.call(this); },
+                        set(v) {
+                            if (String(v) === '6800') return;
+                            orig.set.call(this, v);
+                        }
+                    });
+                }"""
+            )
+            bad_restore = await adapter.measure_click_to_send(
+                page,
+                fake_order,
+                prepared,
+                probe_price=3400,
+                probe_count=2,
+                min_interval_s=0.05,
+                batch_deadline_mono=time.perf_counter() + 10.0,
+            )
+            assert bad_restore.touched_form is True
+            assert bad_restore.restored_ok is False
+
+        # 4) confirm_button configured skips sampling immediately without touching form
+        confirm_adapter = EasyTraderAdapter(
+            SelectorsConfig(confirm_button=["#confirm"]),
+            tmp_path / "shots",
+        )
+        skip_res = await confirm_adapter.measure_click_to_send(
+            object(),
+            fake_order,
+            None,
+            probe_price=3400,
+            batch_deadline_mono=time.perf_counter() + 10.0,
+        )
+        assert skip_res.touched_form is False
+        assert skip_res.restored_ok is True
+        assert skip_res.abort_reason == "confirm_button_configured"
     finally:
         await browser.shutdown()
         server.shutdown()

@@ -142,3 +142,30 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
   - `POST /core/api/v2/order` sent at `09:33:00.124` (`sent_offset_ms: 154.25 ms`) and completed at `09:33:00.217` (`response_rtt_ms: 93.05 ms`, `status: 200`, `date_header: null`).
   - Confirmed live acceptance JSON envelope is simply `{"isSuccessful": true}` (no `oms_errors` or `message` field). Finalized as `SUBMITTED` via `evidence_source: "broker_api"`, `reason: "broker_api_accepted"`, `matched_selector: "api:order:http_200:ok"` (`outcome_poll: 393.75 ms`).
   - **DOM selector gap confirmed:** None of `selectors.yaml`'s `success_indicators` matched EasyTrader's live success notification, and only weak `:text('خطا')` matched the rejection toast (`"خطا در سفارش"`), validating `broker_api` as primary detection while leaving `selectors.yaml` toast selectors in need of live markup tuning.
+
+---
+
+## 7. Off-Hours Phase 1 Verification & Automated Pre-Open Click-to-Send Lead (`2026-12-18`)
+
+### Off-Hours VPS Calibration Findings (`00:52–01:02 Asia/Tehran`, `in_page`)
+- **Absolute-epoch `IN_PAGE_CLICK_JS` drift:** `planned_click_drift_ms` landed at **`+1.398 ms`** (`00:54:00`) and **`+0.110 ms`** (`01:02:00`). An apparent `-9.788 ms` on the `00:52:00` run was traced to asymmetric CDP IPC reconstruction (`ipc_half_ms`); `IN_PAGE_CLICK_JS` now reports `started_epoch_ms: Date.now()` directly so `click_started_at` and `observed_click_to_send_ms` are not skewed by asymmetric IPC.
+- **Measured `observed_click_to_send_ms`:** `73.28 ms` (true `~63.5 ms` after accounting for IPC skew, JS handler `56.8 ms`) and `77.66 ms` (`65.2 ms` JS handler), while non-order `POST t.clarity.ms/collect` was cleanly ignored.
+- **Client-side validation & post-rejection DOM:**
+  - Out-of-band tick-aligned prices (`6,810` and `6,800` vs day band `6,240–6,620`) highlighted red in the input, kept `ارسال خرید` enabled, and still dispatched `POST /core/api/v2/order`.
+  - A non-tick-aligned price (`6,809` vs `ضریب قیمت: 10`) triggered a client-side toast (`"قیمت باید مضربی از 10 باشد."`) and suppressed the `POST`.
+  - Rejected submissions preserved `quantity` and `price` inputs, while inserting a persistent `"خطا در سفارش"` card in the left order list — requiring `OutcomeMonitor` to be reinstalled *after* pre-open sampling + restore so pre-existing sample cards are baselined cleanly.
+- **Kernel `STA_NANO` NTP fix:** `chronyc tracking` confirmed tight VPS sync (`Offset: -57 us`, `Jitter: 229 us`). Prior `16–94 ms` / `-31.5 ms` readings in `linux-adjtimex` came from `STA_NANO` (`0x2000`) reporting `tx.offset` in nanoseconds rather than microseconds; `_check_linux_adjtimex` now scales by `1_000_000` when `STA_NANO` is set.
+
+### Pre-Open Click-to-Send Lead Architecture (Phase 2)
+- **Metric & semantics:** Measures `t(POST /core/api/v2/order request observed) - t(in_page click dispatched)` via `page.on("request")` + `IN_PAGE_CLICK_JS` (`started_epoch_ms` / `ipc_half_ms`). Note that `page.on("request")` observes browser-side fetch initiation (not TCP wire write), while the pre-open clicks also warm the user's `BrowserContext` (CORS preflight, Service Worker, connection pool).
+- **Conservative estimator (`compute_click_to_send_lead`):** Runs `1` discarded cold warmup click plus `OPEN_CLICK_LEAD_PROBES` (default `3`) warm clicks `>= 1.5 s` apart, drops warm stalls `> 2 × median(others)`, requires `>= 2` kept warm samples, rejects values where `min(kept) > OPEN_CLICK_LEAD_MAX_MS`, and sets `lead_ms = max(0.0, min(kept) - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)` (protecting against early `8701` rejection at `08:45:00`).
+- **Application & drift semantics:** Applies `click_at = center_at - lead_ms` only for `in_page`, composing additively with `COMPENSATE_BROKER_CLOCK_OFFSET` (first) and `OPEN_CLICK_ARM_LEAD_MS = 80`. When active, `trigger_drift_ms` and `click_start_drift_ms` shift negative by `lead_ms`, while `planned_click_drift_ms` remains near `0 ms`.
+- **Safety gates:** Opt-in (`OPEN_CLICK_LEAD_ENABLED=false`), strict pre-`08:45:00 - guard_s` gate (never samples intraday orders), tick-aligned side-aware `probe_price` (`derive_probe_price`), `try…finally` restore + full ticket readback (fail closed on restore failure), abort/fail-closed if any sample ever returns `isSuccessful=true`, per-`(open_at, user_id)` scoping/locking, and a hard `batch_deadline` guarantee.
+
+| Setting | Default | Scope | Purpose |
+|---|---:|---|---|
+| `OPEN_CLICK_LEAD_ENABLED` | `false` | Env + Diagnostics (`app_state`) | Enable pre-`08:45` click-to-send lead sampling |
+| `OPEN_CLICK_LEAD_PROBES` | `3` | Env only | Warm probe clicks per batch (after 1 discarded warmup) |
+| `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` | `15` | Env only | Subtracted from `min(kept_warm)` to avoid early `8701` |
+| `OPEN_CLICK_LEAD_MAX_MS` | `500` | Env only | Reject lead (fall back to `0`) if `min(kept_warm)` exceeds cap |
+| `OPEN_CLICK_LEAD_GUARD_S` | `15` | Env only | Latest seconds before `08:45:00` that sampling may run |

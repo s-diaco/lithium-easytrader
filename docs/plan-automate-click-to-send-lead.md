@@ -1,6 +1,6 @@
 # Plan: Single-Click Open Timing & Automated Click-to-Send Lead
 
-Status: **Approved design (2-phase rollout) — ready for Phase 1 implementation.**
+Status: **Implemented (Phase 1 + Phase 2).**
 
 This plan supersedes the earlier pre-open lead proposal and resolves all findings from the codebase review and the third-party review. Code and tests have not been modified yet.
 

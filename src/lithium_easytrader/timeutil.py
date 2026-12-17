@@ -20,6 +20,7 @@ import httpx
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 STA_UNSYNC = 0x0040
+STA_NANO = 0x2000
 # Shared freshness for Comp apply + coarse-vs-edge ledger protection (seconds).
 BROKER_CLOCK_STATUS_FRESHNESS_S = 1800
 DEFAULT_EASYTRADER_SERVER_TIME_URL = (
@@ -102,6 +103,124 @@ def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, flo
         sum(item[0] for item in kept) / len(kept),
         sum(item[1] for item in kept) / len(kept),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ClickToSendLeadEstimate:
+    """Conservative click-to-send lead computed from warm pre-open samples."""
+
+    lead_ms: float | None
+    warmup_ms: float | None
+    warm_samples_ms: tuple[float, ...]
+    kept_ms: tuple[float, ...]
+    dropped_ms: tuple[float, ...]
+    min_warm_ms: float | None
+    safety_margin_ms: float
+    reason: str
+
+
+def compute_click_to_send_lead(
+    warm_samples_ms: list[float],
+    *,
+    warmup_ms: float | None = None,
+    safety_margin_ms: float = 15.0,
+    max_ms: float = 500.0,
+) -> ClickToSendLeadEstimate:
+    """Estimate click-to-send lead using min(kept warm) minus safety margin.
+
+    Excludes the cold warmup sample, drops stalls > 2x the median of other warm
+    samples, requires >= 2 kept warm samples, and rejects (returns None) instead
+    of clamping when min(kept) > max_ms.
+    """
+    warmup_clean = (
+        round(float(warmup_ms), 2)
+        if isinstance(warmup_ms, (int, float))
+        and not isinstance(warmup_ms, bool)
+        and math.isfinite(float(warmup_ms))
+        and float(warmup_ms) > 0
+        else None
+    )
+    valid = [
+        round(float(v), 2)
+        for v in warm_samples_ms
+        if isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(float(v))
+        and float(v) > 0
+    ]
+    warm_tuple = tuple(valid)
+    margin = float(safety_margin_ms)
+    if len(valid) < 2:
+        return ClickToSendLeadEstimate(
+            lead_ms=None,
+            warmup_ms=warmup_clean,
+            warm_samples_ms=warm_tuple,
+            kept_ms=(),
+            dropped_ms=warm_tuple,
+            min_warm_ms=None,
+            safety_margin_ms=margin,
+            reason="insufficient_samples",
+        )
+
+    kept: list[float] = []
+    dropped: list[float] = []
+    for index, sample in enumerate(valid):
+        others = [item for other, item in enumerate(valid) if other != index]
+        if sample > 2.0 * _median(others):
+            dropped.append(sample)
+        else:
+            kept.append(sample)
+
+    if len(kept) < 2:
+        return ClickToSendLeadEstimate(
+            lead_ms=None,
+            warmup_ms=warmup_clean,
+            warm_samples_ms=warm_tuple,
+            kept_ms=tuple(kept),
+            dropped_ms=tuple(dropped),
+            min_warm_ms=None,
+            safety_margin_ms=margin,
+            reason="insufficient_samples",
+        )
+
+    min_warm = round(min(kept), 2)
+    if min_warm > max_ms:
+        return ClickToSendLeadEstimate(
+            lead_ms=None,
+            warmup_ms=warmup_clean,
+            warm_samples_ms=warm_tuple,
+            kept_ms=tuple(kept),
+            dropped_ms=tuple(dropped),
+            min_warm_ms=min_warm,
+            safety_margin_ms=margin,
+            reason="exceeds_max_ms",
+        )
+
+    lead_ms = round(max(0.0, min_warm - margin), 2)
+    return ClickToSendLeadEstimate(
+        lead_ms=lead_ms,
+        warmup_ms=warmup_clean,
+        warm_samples_ms=warm_tuple,
+        kept_ms=tuple(kept),
+        dropped_ms=tuple(dropped),
+        min_warm_ms=min_warm,
+        safety_margin_ms=margin,
+        reason="ok",
+    )
+
+
+def derive_probe_price(price: int, side: Literal["buy", "sell"]) -> int | None:
+    """Derive a tick-aligned out-of-band probe price for pre-open sampling."""
+    if price <= 0:
+        return None
+    tick = 100 if price % 100 == 0 else (10 if price % 10 == 0 else 1)
+    if side == "buy":
+        candidate = (price // (2 * tick)) * tick
+        return candidate if tick <= candidate < price else None
+    if side == "sell":
+        candidate = price * 2
+        return candidate if price < candidate <= 1_000_000_000 else None
+    return None
 
 
 _PERSIAN_CHAR_MAP = str.maketrans("يك", "یک")
@@ -206,9 +325,10 @@ def _check_linux_adjtimex(max_drift_ms: int) -> ClockSyncStatus | None:
         if rc < 0:
             return None
         unsync = bool(tx.status & STA_UNSYNC) or rc == 5  # TIME_ERROR == 5
-        # adjtimex offset/esterror are in microseconds (unless STA_NANO, still bounded check)
+        # esterror is always in microseconds; offset is in nanoseconds when STA_NANO is set.
         est_ms = round(abs(tx.esterror) / 1000.0, 2)
-        off_ms = round(tx.offset / 1000.0, 2)
+        offset_divisor = 1_000_000.0 if (tx.status & STA_NANO) else 1000.0
+        off_ms = round(tx.offset / offset_divisor, 3)
         warning = None
         if unsync:
             warning = "Kernel reports clock is NOT NTP-synchronized (STA_UNSYNC)"

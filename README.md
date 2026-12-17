@@ -210,11 +210,19 @@ orders (`in_page` by default):
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
-An admin can change `OPEN_CLICK_MODE` and `COMPENSATE_BROKER_CLOCK_OFFSET`
-independently from Diagnostics → Safety settings. Choices are stored in the
-ledger and override `.env` until changed again, including after a process
-restart. The running scheduler reads them when it plans the next open, so no
-restart is required for changes to take effect.
+An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`, and
+`OPEN_CLICK_LEAD_ENABLED` independently from Diagnostics → Safety settings.
+Choices are stored in the ledger and override `.env` until changed again,
+including after a process restart. The running scheduler reads them when it
+plans the next open, so no restart is required for changes to take effect.
+
+When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` orders
+scheduled on or after `08:45:00` Tehran time, the scheduler runs `1` warmup click
+plus `OPEN_CLICK_LEAD_PROBES` (default `3`) pre-open clicks strictly before
+`08:45:00 - OPEN_CLICK_LEAD_GUARD_S` using a tick-aligned out-of-band
+`probe_price`, verifies `isSuccessful=false` and full ticket restoration
+(failing closed if restore fails or a probe is ever accepted), and shifts the
+planned click earlier by `max(0, min(kept_warm) - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`.
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
@@ -226,7 +234,8 @@ clock health/source/observation time, requested/clamped/applied compensation wit
 selected `source` / decision `reason`, `open_click_fresh`, `open_click_mode`,
 `open_click_configured_mode`, `open_click_fallback_reason`, `open_click_at`,
 `open_click_rtt_ms`, `open_click_one_way_ms`, `open_click_sample_at`,
-`open_click_center_reason`,
+`open_click_center_reason`, `open_click_lead_ms`, `open_click_lead_sample_at`,
+`open_click_lead_fresh`, `open_click_lead_reason`,
 `claim_started_at`, `claim_completed_at`,
 `claim_duration_ms`, `final_gate_completed_at`, `click_started_at`,
 `planned_click_at`, `planned_click_drift_ms`, `observed_order_post_sent_at`, and

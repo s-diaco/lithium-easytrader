@@ -223,6 +223,11 @@ class Settings(BaseSettings):
     compensate_broker_clock_offset: bool = False
     max_broker_clock_compensation_ms: int = Field(default=3_000, ge=0, le=10_000)
     open_click_mode: OpenClickMode = "in_page"
+    open_click_lead_enabled: bool = False
+    open_click_lead_probes: int = Field(default=3, ge=2, le=6)
+    open_click_lead_safety_margin_ms: int = Field(default=15, ge=0, le=200)
+    open_click_lead_max_ms: int = Field(default=500, ge=50, le=2000)
+    open_click_lead_guard_s: int = Field(default=15, ge=5, le=45)
 
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""
