@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Iterator
@@ -24,6 +25,8 @@ from .timeutil import (
     parse_execute_at,
     to_epoch_ms,
 )
+
+logger = logging.getLogger(__name__)
 
 OrderStatus = Literal[
     "PENDING",
@@ -780,9 +783,14 @@ class Ledger:
         data = {str(r["key"]): str(r["value"]).strip().lower() for r in rows}
         out: dict[str, Any] = {}
         mode = data.get("open_click_mode", "")
-        if mode not in ("single", "in_page", "pair"):
+        if mode not in ("in_page", "single", "pair"):
             mode = data.get("runtime_open_click_mode", "")
-        if mode in ("single", "in_page", "pair"):
+        if mode == "pair":
+            logger.warning(
+                "Stored open_click_mode='pair' has been removed; coercing to 'in_page'."
+            )
+            out["open_click_mode"] = "in_page"
+        elif mode in ("in_page", "single"):
             out["open_click_mode"] = mode
         comp = data.get("compensate_broker_clock_offset", "")
         if comp not in ("true", "false"):
@@ -799,7 +807,7 @@ class Ledger:
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
-        if mode not in ("single", "in_page", "pair"):
+        if mode not in ("in_page", "single"):
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
         now_iso = now_tehran().isoformat()
         pairs = (

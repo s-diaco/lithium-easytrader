@@ -31,7 +31,6 @@
     {{ row(t.diag_checked, (broker_clock.checked_at | ts_date) ~ ' ' ~ (broker_clock.checked_at | ts_time) if broker_clock.checked_at else t.never) }}
   </dl>
   {% if broker_clock_warning_display %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ broker_clock_warning_display }}</span></p>{% endif %}
-  {% if pair_host_centered_warning %}<p class="callout callout--warn">{{ icon('alert') }}<span>{{ t.diag_pair_host_center }}</span></p>{% endif %}
 </div>
 
 <div class="card">
@@ -47,10 +46,10 @@
       <form method="post" action="/diagnostics/open-click-mode" hx-post="/diagnostics/open-click-mode" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <fieldset class="seg seg-stack" aria-labelledby="open-click-label">
-          {% for mode in ('single', 'in_page', 'pair') %}
+          {% for mode in ('in_page', 'single') %}
           <label>
             <input type="radio" name="open_click_mode" value="{{ mode }}"{% if settings.open_click_mode == mode %} checked{% endif %}>
-            <span{% if mode == 'pair' %} class="is-warn"{% endif %}><bdi>{{ t['open_click_' ~ mode] }}</bdi></span>
+            <span><bdi>{{ t['open_click_' ~ mode] }}</bdi></span>
           </label>
           {% endfor %}
         </fieldset>
@@ -58,14 +57,13 @@
       <p class="hint">{{ t.safety_open_click_hint }}</p>
     </div>
     {% else %}
-    {{ row(t.safety_open_click, t['open_click_' ~ settings.open_click_mode], 'warn' if settings.open_click_mode == 'pair' else '') }}
+    {{ row(t.safety_open_click, t['open_click_' ~ settings.open_click_mode]) }}
     {% endif %}
     {% if user.is_admin %}
     <div class="safety-mode">
       <p class="field-label" id="clock-comp-label">{{ t.safety_clock_comp }}</p>
       <form id="clock-comp-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="open_click_mode" value="{{ settings.open_click_mode }}">
         <fieldset class="seg seg-wide" aria-labelledby="clock-comp-label">
           <label>
             <input type="radio" name="compensate_broker_clock_offset" value="false"{% if not settings.compensate_broker_clock_offset %} checked{% endif %}>

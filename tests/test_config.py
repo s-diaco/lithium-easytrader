@@ -214,13 +214,16 @@ orders:
 
 def test_settings_open_click_mode_defaults_and_normalization(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.delenv("OPEN_CLICK_MODE", raising=False)
-    assert Settings().open_click_mode == "single"
-    assert Settings(open_click_mode="  IN_PAGE ").open_click_mode == "in_page"
-    assert Settings(open_click_mode="Pair").open_click_mode == "pair"
-    assert Settings(open_click_mode="   ").open_click_mode == "single"
-    assert Settings.model_validate({"open_click_mode": None}).open_click_mode == "single"
+    assert Settings().open_click_mode == "in_page"
+    assert Settings(open_click_mode="  SINGLE ").open_click_mode == "single"
+    assert Settings(open_click_mode="   ").open_click_mode == "in_page"
+    assert Settings.model_validate({"open_click_mode": None}).open_click_mode == "in_page"
+    with caplog.at_level("WARNING"):
+        assert Settings(open_click_mode="Pair").open_click_mode == "in_page"
+    assert "coercing to 'in_page'" in caplog.text
     with pytest.raises(ValidationError):
         Settings(open_click_mode="triple")
     with pytest.raises(ValidationError):

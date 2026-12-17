@@ -189,7 +189,10 @@ async def test_first_submit_local_benchmark(tmp_path, monkeypatch, capsys):
                         result = ledger.get_order(user.id, order.order_key)
                         assert result.status == "SUBMITTED", result.last_error
                         row = adapter.measurements[order.order_key]
-                        assert row["call_lateness_ms"] >= 0
+                        assert (
+                            row["dom_lateness_estimate_ms"] + row["clock_mapping_uncertainty_ms"]
+                            >= 0
+                        )
                         row["claim_ms"] = ledger.claim_ms[order.order_key]
                         rows.append(row)
                 report = {name: describe([row[name] for row in rows]) for name in rows[0]}

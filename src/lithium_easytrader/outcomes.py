@@ -17,7 +17,6 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         try {document.querySelectorAll(selector); return true;} catch (_) {return false;}
     });
     let generation = 0, active = false, sequence = 0, dropped = false;
-    let pairRemaining = 0, pairStarted = false;
     let journal = [], clicks = [], wake = null;
     const visible = el => {
         if (!el.isConnected) return false;
@@ -82,34 +81,13 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         const resolved = buttonSelectors.some(selector => event.target.closest?.(selector));
         if (!bound && !resolved) return;
         const pending = observer.takeRecords();
-        if (pairStarted && pairRemaining > 0) {
-            inspect(pending);
-            pairRemaining--;
-            if (pairRemaining === 0) pairStarted = false;
-            generation++;
-            clicks.push({generation, observed_ms: performance.now(), trusted: event.isTrusted});
-            clicks = clicks.slice(-32);
-            return;
-        }
         active = false; inspect(pending);
         generation++; journal = []; dropped = false; active = true;
-        if (pairRemaining > 0) {
-            pairRemaining--;
-            pairStarted = pairRemaining > 0;
-        }
         clicks.push({generation, observed_ms: performance.now(), trusted: event.isTrusted});
         clicks = clicks.slice(-32);
     };
     document.addEventListener('click', onClick, true);
     window.__leOutcome = {
-        armPair(count = 2) {
-            pairRemaining = Math.max(0, Number(count) || 0);
-            pairStarted = false;
-        },
-        disarmPair() {
-            pairRemaining = 0;
-            pairStarted = false;
-        },
         register(elements, item) {
             // Native selectors can stop matching a reused toast. Do not retain
             // its former status (e.g. a rejection node now showing acceptance).
@@ -147,7 +125,6 @@ INSTALL_MONITOR = r"""({groups, submit}) => {
         },
         stop() {
             observer.disconnect(); document.removeEventListener('click', onClick, true);
-            pairRemaining = 0; pairStarted = false;
             if (wake) wake();
             tracked.clear(); buttons.clear(); journal = []; clicks = [];
             delete window.__leOutcome;
@@ -217,7 +194,7 @@ class OutcomeMonitor:
             except Exception:
                 continue
 
-    async def read(self, *, prefer_submitted: bool = False) -> OutcomeEvidence:
+    async def read(self) -> OutcomeEvidence:
         await self.refresh_fallback()
         data = await self.page.evaluate("() => window.__leOutcome?.read()")
         if data is None:
@@ -273,9 +250,8 @@ class OutcomeMonitor:
         strong_failed = any(
             entry.get("status") == "FAILED" and not weak_failure(entry) for entry in entries
         )
-        # A weak خطا match is not a second status. A pair treats a real fill as
-        # the result even when the other click was rejected.
-        if submitted and (prefer_submitted or not strong_failed):
+        # A weak خطا match is not a strong failure.
+        if submitted and not strong_failed:
             entry = submitted[-1]
             self.last = OutcomeEvidence(
                 status="SUBMITTED",
