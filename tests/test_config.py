@@ -229,3 +229,20 @@ def test_settings_open_click_mode_defaults_and_normalization(
     with pytest.raises(ValidationError):
         Settings(open_click_mode=123)
 
+
+def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPEN_CLICK_LEAD_ENABLED", raising=False)
+    defaults = Settings()
+    assert defaults.open_click_lead_enabled is False
+    assert defaults.open_click_lead_probes == 3
+    assert defaults.open_click_lead_safety_margin_ms == 15
+    assert defaults.open_click_lead_max_ms == 500
+    assert defaults.open_click_lead_guard_s == 15
+
+    with pytest.raises(ValidationError):
+        Settings(open_click_lead_probes=1)
+    with pytest.raises(ValidationError):
+        Settings(open_click_lead_max_ms=20)
+    with pytest.raises(ValidationError):
+        Settings(open_click_lead_guard_s=2)
+

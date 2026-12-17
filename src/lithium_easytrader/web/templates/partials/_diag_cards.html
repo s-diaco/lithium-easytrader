@@ -80,6 +80,27 @@
     {% else %}
     {{ row(t.safety_clock_comp, t.on if settings.compensate_broker_clock_offset else t.off, 'warn' if settings.compensate_broker_clock_offset else '') }}
     {% endif %}
+    {% if user.is_admin %}
+    <div class="safety-mode">
+      <p class="field-label" id="click-lead-label">{{ t.safety_click_lead }}</p>
+      <form id="click-lead-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <fieldset class="seg seg-wide" aria-labelledby="click-lead-label">
+          <label>
+            <input type="radio" name="open_click_lead_enabled" value="false"{% if not settings.open_click_lead_enabled %} checked{% endif %}>
+            <span><bdi>{{ t.off }}</bdi></span>
+          </label>
+          <label>
+            <input type="radio" name="open_click_lead_enabled" value="true"{% if settings.open_click_lead_enabled %} checked{% endif %}>
+            <span class="is-warn"><bdi>{{ t.on }}</bdi></span>
+          </label>
+        </fieldset>
+      </form>
+      <p class="hint">{{ t.diag_click_lead_hint }}</p>
+    </div>
+    {% else %}
+    {{ row(t.safety_click_lead, t.on if settings.open_click_lead_enabled else t.off, 'warn' if settings.open_click_lead_enabled else '') }}
+    {% endif %}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}
     {{ row(t.safety_browser, t.browser_running if browser_running else t.browser_idle, 'ok' if browser_running else '') }}

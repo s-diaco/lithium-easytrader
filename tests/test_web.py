@@ -1660,8 +1660,10 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         dash = admin_client.get("/")
         assert dash.status_code == 200
         assert 'id="clock-comp-form"' in dash.text
+        assert 'id="click-lead-form"' in dash.text
         assert 'action="/diagnostics/execution-settings"' in dash.text
         assert UI_TEXT["safety_clock_comp"][0] in dash.text
+        assert UI_TEXT["safety_click_lead"][0] in dash.text
 
         bad = admin_client.post(
             "/diagnostics/execution-settings",
@@ -1708,13 +1710,26 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert ledger.get_state("open_click_mode") == "in_page"
         assert ledger.get_state("compensate_broker_clock_offset") == "true"
 
-        # Explicit update of both fields and verify audit log & live settings
+        # Toggling open_click_lead_enabled alone preserves mode and clock compensation
+        lead_only = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_lead_enabled": "true"},
+            headers={"HX-Request": "true"},
+        )
+        assert lead_only.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_mode == "in_page"
+        assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+        assert ledger.get_state("open_click_lead_enabled") == "true"
+
+        # Explicit update of all fields and verify audit log & live settings
         saved = admin_client.post(
             "/diagnostics/execution-settings",
             data={
                 "csrf_token": admin_csrf,
                 "open_click_mode": "in_page",
                 "compensate_broker_clock_offset": "true",
+                "open_click_lead_enabled": "true",
             },
             headers={"HX-Request": "true"},
         )
@@ -1722,11 +1737,13 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert UI_TEXT["open_click_in_page"][0] in saved.text
         assert admin_client.app.state.services.settings.open_click_mode == "in_page"
         assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
 
         audit_logs = ledger.list_audit_logs()
         updated_log = next(a for a in audit_logs if a.event == "execution_settings_updated")
         assert '"open_click_mode": "in_page"' in updated_log.details_json
         assert '"compensate_broker_clock_offset": true' in updated_log.details_json
+        assert '"open_click_lead_enabled": true' in updated_log.details_json
 
         # Non-admin user cannot view the form or call the endpoint
         admin_client.post(
@@ -1745,6 +1762,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
             alice_dash = alice_client.get("/")
             assert alice_dash.status_code == 200
             assert 'id="clock-comp-form"' not in alice_dash.text
+            assert 'id="click-lead-form"' not in alice_dash.text
             assert 'action="/diagnostics/execution-settings"' not in alice_dash.text
             denied = alice_client.post(
                 "/diagnostics/execution-settings",
@@ -1757,4 +1775,5 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
     with restarted_client:
         assert restarted_client.app.state.services.settings.open_click_mode == "in_page"
         assert restarted_client.app.state.services.settings.compensate_broker_clock_offset is True
+        assert restarted_client.app.state.services.settings.open_click_lead_enabled is True
 

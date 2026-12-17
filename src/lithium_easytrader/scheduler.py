@@ -16,6 +16,7 @@ from typing import Literal
 from .adapter import (
     ORDER_API_PATH_RE,
     AttemptTiming,
+    ClickToSendMeasurement,
     EasyTraderAdapter,
     PrewarmResult,
     SessionCheckResult,
@@ -30,6 +31,8 @@ from .timeutil import (
     ClockSyncStatus,
     average_edge_samples,
     check_clock_sync,
+    compute_click_to_send_lead,
+    derive_probe_price,
     filter_edge_samples,
     format_tehran,
     measure_broker_clock_offset,
@@ -51,6 +54,8 @@ OPEN_EDGE_MIN_REMAINING_S = 20
 # Claim is about 5–21ms, the dispatch gate about 1–10ms, and CDP IPC ~15–35ms.
 # Arm the page timer early enough that all of that completes before the target.
 OPEN_CLICK_ARM_LEAD_MS = 80
+# Minimum spacing between pre-open click-to-send probe clicks (seconds).
+OPEN_CLICK_LEAD_INTERVAL_S = 1.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +66,16 @@ class OpenEdgeAverage:
     offset_ms: float
     rtt_ms: float
     source: str = "http-date-edge"
+
+
+@dataclass(frozen=True, slots=True)
+class OpenClickLead:
+    """Conservative pre-open click-to-send lead for one (open_at, user_id)."""
+
+    sampled_at: datetime
+    lead_ms: float
+    min_warm_ms: float
+    safety_margin_ms: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +94,10 @@ class OpenClickPlan:
     host_error_exceeds_one_way: bool = False
     mode: Literal["in_page", "single"] = "in_page"
     fallback_reason: str | None = None
+    lead_ms: float = 0.0
+    lead_sample_at: str | None = None
+    lead_fresh: bool = False
+    lead_reason: str = "disabled"
 
 
 class SymbolOrderPacer:
@@ -148,9 +167,15 @@ class OrderScheduler:
         self._open_edge_attempts: dict[str, int] = {}
         self._open_edge_tasks: dict[str, asyncio.Task[None]] = {}
         self._open_edge_sem = asyncio.Semaphore(1)
+        self._open_click_leads: dict[tuple[str, int], OpenClickLead] = {}
+        self._open_click_lead_attempted: set[tuple[str, int]] = set()
+        self._open_click_lead_locks: dict[tuple[str, int], asyncio.Lock] = {}
 
     def _user_nav_lock(self, user_id: int) -> asyncio.Lock:
         return self._user_nav_locks.setdefault(user_id, asyncio.Lock())
+
+    def _click_lead_lock(self, open_key: str, user_id: int) -> asyncio.Lock:
+        return self._open_click_lead_locks.setdefault((open_key, user_id), asyncio.Lock())
 
     async def _maybe_persist_user_state(self, state_path: Path) -> None:
         persist_fn = getattr(self.browser, "persist_storage_state", None)
@@ -355,6 +380,50 @@ class OrderScheduler:
             self._open_edges.pop(key, None)
             self._open_edge_attempts.pop(key, None)
 
+        lead_keys = (
+            set(self._open_click_leads)
+            | self._open_click_lead_attempted
+            | set(self._open_click_lead_locks)
+        )
+        for pair_key in lead_keys:
+            open_key, _uid = pair_key
+            try:
+                open_dt = datetime.fromisoformat(open_key)
+                if open_dt.tzinfo is None:
+                    open_dt = open_dt.replace(tzinfo=now.tzinfo)
+            except ValueError:
+                open_dt = None
+            if open_dt is not None and open_dt >= cutoff:
+                continue
+            lock = self._open_click_lead_locks.get(pair_key)
+            if lock is not None and lock.locked():
+                continue
+            self._open_click_leads.pop(pair_key, None)
+            self._open_click_lead_attempted.discard(pair_key)
+            self._open_click_lead_locks.pop(pair_key, None)
+
+    def _fresh_open_click_lead(self, open_at: datetime, user_id: int) -> OpenClickLead | None:
+        """Return fresh pre-open click-to-send lead for (open_at, user_id), if any."""
+        lead = self._open_click_leads.get((open_at.isoformat(), user_id))
+        if lead is None or lead.lead_ms < 0:
+            return None
+        age_s = (open_at - lead.sampled_at).total_seconds()
+        if age_s < 0 or age_s > self.settings.prewarm_seconds + 30:
+            return None
+        return lead
+
+    def _pre_open_lead_cutoff(self, target_dt: datetime) -> datetime | None:
+        """Latest wall time allowed for pre-open sampling (strictly before 08:45 - guard)."""
+        open_0845 = target_dt.replace(hour=8, minute=45, second=0, microsecond=0)
+        if target_dt < open_0845:
+            return None
+        return min(open_0845, target_dt) - timedelta(seconds=self.settings.open_click_lead_guard_s)
+
+    def _is_pre_open_lead_window(self, target_dt: datetime, now: datetime) -> bool:
+        """True only on the morning of target_dt strictly before 08:45:00 - guard_s."""
+        cutoff = self._pre_open_lead_cutoff(target_dt)
+        return cutoff is not None and now.date() == target_dt.date() and now < cutoff
+
     async def _maybe_sample_open_edge(self, open_at: datetime, now: datetime) -> None:
         """Await one batch. The scheduler loop does not call this."""
         key = open_at.isoformat()
@@ -520,9 +589,13 @@ class OrderScheduler:
         return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
     def _plan_open_clicks(
-        self, open_at: datetime, *, retry_max_attempts: int = 1
+        self,
+        open_at: datetime,
+        *,
+        retry_max_attempts: int = 1,
+        user_id: int | None = None,
     ) -> OpenClickPlan:
-        """Plan the single opening click while always respecting COMPENSATE_BROKER_CLOCK_OFFSET.
+        """Plan the single opening click while respecting clock comp and click-to-send lead.
 
         A dashboard Probe is only a check and never places these clicks.
         """
@@ -530,13 +603,34 @@ class OrderScheduler:
         center_at, applied_ms = self._resolve_effective_target(open_at)
         center_reason = "applied" if applied_ms else "host_clock"
         configured_mode = self.settings.open_click_mode
+
+        lead_ms = 0.0
+        lead_sample_at: str | None = None
+        lead_fresh = False
+        if not self.settings.open_click_lead_enabled:
+            lead_reason = "disabled"
+        elif configured_mode != "in_page":
+            lead_reason = "mode_not_in_page"
+        else:
+            lead = self._fresh_open_click_lead(open_at, user_id) if user_id is not None else None
+            if lead is not None:
+                lead_ms = lead.lead_ms
+                lead_sample_at = lead.sampled_at.isoformat()
+                lead_fresh = True
+                lead_reason = "applied"
+            else:
+                lead_reason = "missing_or_stale"
+
+        click_moment = (
+            center_at - timedelta(milliseconds=lead_ms) if lead_ms > 0 else center_at
+        )
         edge = self._fresh_open_edge(open_at)
         if edge is None:
             return OpenClickPlan(
                 fresh=False,
                 open_at=open_at,
                 center_at=center_at,
-                click_at=(center_at,),
+                click_at=(click_moment,),
                 rtt_ms=None,
                 one_way_ms=None,
                 sample_at=None,
@@ -545,6 +639,10 @@ class OrderScheduler:
                 host_error_exceeds_one_way=False,
                 mode=configured_mode,
                 fallback_reason=None,
+                lead_ms=lead_ms,
+                lead_sample_at=lead_sample_at,
+                lead_fresh=lead_fresh,
+                lead_reason=lead_reason,
             )
 
         one_way_ms = edge.rtt_ms / 2.0
@@ -554,7 +652,7 @@ class OrderScheduler:
             fresh=True,
             open_at=open_at,
             center_at=center_at,
-            click_at=(center_at,),
+            click_at=(click_moment,),
             rtt_ms=edge.rtt_ms,
             one_way_ms=one_way_ms,
             sample_at=sample_at,
@@ -563,6 +661,10 @@ class OrderScheduler:
             host_error_exceeds_one_way=host_error_exceeds_one_way,
             mode=configured_mode,
             fallback_reason=None,
+            lead_ms=lead_ms,
+            lead_sample_at=lead_sample_at,
+            lead_fresh=lead_fresh,
+            lead_reason=lead_reason,
         )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
@@ -826,6 +928,243 @@ class OrderScheduler:
                     )
                     return
 
+                effective_interval_ms = max(
+                    order.retry_interval_ms, self.settings.min_symbol_order_interval_ms
+                )
+                if (
+                    self.settings.open_click_lead_enabled
+                    and not effective_dry_run
+                    and self.settings.open_click_mode == "in_page"
+                    and prepared is not None
+                    and prepared.outcome_ready
+                    and callable(getattr(self.adapter, "measure_click_to_send", None))
+                    and self._is_pre_open_lead_window(target_dt, now_tehran())
+                ):
+                    open_key = target_dt.isoformat()
+                    pair_key = (open_key, uid)
+                    async with self._click_lead_lock(open_key, uid):
+                        if (
+                            pair_key not in self._open_click_leads
+                            and pair_key not in self._open_click_lead_attempted
+                        ):
+                            self._open_click_lead_attempted.add(pair_key)
+                            cutoff_dt = self._pre_open_lead_cutoff(target_dt)
+                            pre_lead_dispatch = self._resolve_effective_target(target_dt)[
+                                0
+                            ] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
+                            assert cutoff_dt is not None
+                            batch_deadline_dt = min(
+                                cutoff_dt, pre_lead_dispatch - timedelta(seconds=2)
+                            )
+                            remain_s = (batch_deadline_dt - now_tehran()).total_seconds()
+                            probe_price = derive_probe_price(order.price, order.side)
+                            if remain_s < 2.0:
+                                self.ledger.add_audit_log(
+                                    "click_to_send_unavailable",
+                                    user_id=uid,
+                                    order_key=okey,
+                                    level="WARNING",
+                                    details={
+                                        "open_at": open_key,
+                                        "reason": "insufficient_time_before_guard",
+                                    },
+                                )
+                            elif probe_price is None:
+                                self.ledger.add_audit_log(
+                                    "click_to_send_unavailable",
+                                    user_id=uid,
+                                    order_key=okey,
+                                    level="WARNING",
+                                    details={
+                                        "open_at": open_key,
+                                        "reason": "invalid_probe_price",
+                                    },
+                                )
+                            else:
+
+                                @asynccontextmanager
+                                async def _acquire_probe_slot() -> AsyncIterator[None]:
+                                    async with self._symbol_pacer.slot(
+                                        uid,
+                                        order.symbol,
+                                        min_interval_ms=effective_interval_ms,
+                                    ):
+                                        yield
+
+                                def _should_continue_probe() -> Awaitable[bool]:
+                                    async def _check() -> bool:
+                                        if self._stop_event.is_set():
+                                            return False
+                                        cur_user = self.ledger.get_user_by_id(uid)
+                                        if (
+                                            cur_user is None
+                                            or not cur_user.enabled
+                                            or cur_user.kill_switch
+                                        ):
+                                            return False
+                                        cur_order = self.ledger.get_order(uid, okey)
+                                        return (
+                                            cur_order is not None
+                                            and cur_order.enabled
+                                            and cur_order.status in ("PREWARMING", "PREWARMED")
+                                            and self._ticket_signature(cur_order)
+                                            == self._ticket_signature(order)
+                                        )
+
+                                    return _check()
+
+                                batch_deadline_mono = time.perf_counter() + remain_s
+                                async with self._user_nav_lock(uid):
+                                    measurement: ClickToSendMeasurement = (
+                                        await self.adapter.measure_click_to_send(
+                                            page,
+                                            order,
+                                            prepared,
+                                            probe_price=probe_price,
+                                            probe_count=self.settings.open_click_lead_probes,
+                                            min_interval_s=OPEN_CLICK_LEAD_INTERVAL_S,
+                                            batch_deadline_mono=batch_deadline_mono,
+                                            should_continue=_should_continue_probe,
+                                            acquire_submit_slot=_acquire_probe_slot,
+                                        )
+                                    )
+
+                                if measurement.unexpected_accept:
+                                    self.ledger.add_audit_log(
+                                        "click_to_send_unexpected_accept",
+                                        user_id=uid,
+                                        order_key=okey,
+                                        level="ERROR",
+                                        details={
+                                            "open_at": open_key,
+                                            "probe_price": probe_price,
+                                            "restored_ok": measurement.restored_ok,
+                                        },
+                                    )
+                                    self.ledger.finalize_execution(
+                                        uid,
+                                        okey,
+                                        status="FAILED",
+                                        scheduled_trigger_at=format_tehran(target_dt),
+                                        last_error=(
+                                            "probe_unexpectedly_accepted: pre-open probe click "
+                                            "was accepted; live order aborted"
+                                        ),
+                                    )
+                                    await self._notify_user(
+                                        uid,
+                                        f"Pre-open Probe Accepted ({okey})",
+                                        "A pre-open probe click returned accepted; "
+                                        "aborted live order to prevent duplicates.",
+                                        level="ERROR",
+                                    )
+                                    return
+
+                                if not measurement.restored_ok:
+                                    self.ledger.add_audit_log(
+                                        "click_to_send_restore_failed",
+                                        user_id=uid,
+                                        order_key=okey,
+                                        level="ERROR",
+                                        details={
+                                            "open_at": open_key,
+                                            "probe_price": probe_price,
+                                            "abort_reason": measurement.abort_reason,
+                                        },
+                                    )
+                                    self.ledger.finalize_execution(
+                                        uid,
+                                        okey,
+                                        status="FAILED",
+                                        scheduled_trigger_at=format_tehran(target_dt),
+                                        last_error=(
+                                            "probe_restore_failed: could not verify restored "
+                                            "ticket after pre-open sampling; live order aborted"
+                                        ),
+                                    )
+                                    await self._notify_user(
+                                        uid,
+                                        f"Ticket Restore Failed ({okey})",
+                                        "Could not verify restored ticket after pre-open "
+                                        "lead sampling; live order aborted.",
+                                        level="ERROR",
+                                    )
+                                    return
+
+                                if measurement.refreshed_screenshot:
+                                    prewarm_shot = measurement.refreshed_screenshot
+
+                                if not measurement.touched_form:
+                                    self.ledger.add_audit_log(
+                                        "click_to_send_unavailable",
+                                        user_id=uid,
+                                        order_key=okey,
+                                        level="WARNING",
+                                        details={
+                                            "open_at": open_key,
+                                            "reason": measurement.abort_reason or "not_sampled",
+                                        },
+                                    )
+                                else:
+                                    estimate = compute_click_to_send_lead(
+                                        list(measurement.warm_samples_ms),
+                                        warmup_ms=measurement.warmup_ms,
+                                        safety_margin_ms=float(
+                                            self.settings.open_click_lead_safety_margin_ms
+                                        ),
+                                        max_ms=float(self.settings.open_click_lead_max_ms),
+                                    )
+                                    if estimate.lead_ms is not None:
+                                        sampled_at = now_tehran()
+                                        self._open_click_leads[pair_key] = OpenClickLead(
+                                            sampled_at=sampled_at,
+                                            lead_ms=estimate.lead_ms,
+                                            min_warm_ms=estimate.min_warm_ms or 0.0,
+                                            safety_margin_ms=estimate.safety_margin_ms,
+                                        )
+                                        self.ledger.add_audit_log(
+                                            "click_to_send_ready",
+                                            user_id=uid,
+                                            order_key=okey,
+                                            level="INFO",
+                                            details={
+                                                "open_at": open_key,
+                                                "sampled_at": sampled_at.isoformat(),
+                                                "probe_price": probe_price,
+                                                "warmup_ms": estimate.warmup_ms,
+                                                "warm_samples_ms": list(
+                                                    estimate.warm_samples_ms
+                                                ),
+                                                "kept_ms": list(estimate.kept_ms),
+                                                "dropped_ms": list(estimate.dropped_ms),
+                                                "min_warm_ms": estimate.min_warm_ms,
+                                                "safety_margin_ms": estimate.safety_margin_ms,
+                                                "lead_ms": estimate.lead_ms,
+                                                "abort_reason": measurement.abort_reason,
+                                            },
+                                        )
+                                    else:
+                                        self.ledger.add_audit_log(
+                                            "click_to_send_unavailable",
+                                            user_id=uid,
+                                            order_key=okey,
+                                            level="WARNING",
+                                            details={
+                                                "open_at": open_key,
+                                                "probe_price": probe_price,
+                                                "warmup_ms": estimate.warmup_ms,
+                                                "warm_samples_ms": list(
+                                                    estimate.warm_samples_ms
+                                                ),
+                                                "kept_ms": list(estimate.kept_ms),
+                                                "dropped_ms": list(estimate.dropped_ms),
+                                                "min_warm_ms": estimate.min_warm_ms,
+                                                "safety_margin_ms": estimate.safety_margin_ms,
+                                                "reason": estimate.reason,
+                                                "abort_reason": measurement.abort_reason,
+                                            },
+                                        )
+
                 self.ledger.mark_prewarmed(uid, okey, prewarm_shot)
                 prewarm_details: dict[str, object] = {
                     "dry_run": effective_dry_run,
@@ -959,7 +1298,9 @@ class OrderScheduler:
                     target_dt, compensation_details
                 )
                 click_plan = self._plan_open_clicks(
-                    target_dt, retry_max_attempts=order.retry_max_attempts
+                    target_dt,
+                    retry_max_attempts=order.retry_max_attempts,
+                    user_id=uid,
                 )
                 arm_in_page = (not effective_dry_run) and click_plan.mode == "in_page"
                 # Claim and the gate run before the click so they do not delay
@@ -987,6 +1328,20 @@ class OrderScheduler:
                             "Host offset exceeds one-way for %s; compensation is off "
                             "so the single click stays on the host clock",
                             okey,
+                        )
+                    if (
+                        not effective_dry_run
+                        and plan.lead_fresh
+                        and plan.lead_ms > 0
+                        and order.retry_max_attempts < 2
+                    ):
+                        warnings.append("open_click_lead_with_single_attempt")
+                        logger.warning(
+                            "Click-to-send lead %.2f ms applied for %s with "
+                            "retry_max_attempts=%s; early 8701 rejection cannot retry",
+                            plan.lead_ms,
+                            okey,
+                            order.retry_max_attempts,
                         )
                     if warnings:
                         compensation_details["warning"] = ": ".join(warnings)
@@ -1178,6 +1533,18 @@ class OrderScheduler:
                             "open_click_center_reason": summary_center_reason,
                             "open_click_host_error_exceeds_one_way": (
                                 click_plan.host_error_exceeds_one_way
+                            ),
+                            "open_click_lead_ms": (
+                                0.0 if effective_dry_run else click_plan.lead_ms
+                            ),
+                            "open_click_lead_sample_at": (
+                                None if effective_dry_run else click_plan.lead_sample_at
+                            ),
+                            "open_click_lead_fresh": (
+                                False if effective_dry_run else click_plan.lead_fresh
+                            ),
+                            "open_click_lead_reason": (
+                                "dry_run" if effective_dry_run else click_plan.lead_reason
                             ),
                             "planned_click_at": (
                                 planned_click_dt.isoformat()
