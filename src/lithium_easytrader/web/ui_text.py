@@ -229,6 +229,15 @@ UI_TEXT: dict[str, tuple[str, str]] = {
         "Opt-in: pre-08:45 sampling measures click-to-send latency in-page and shifts the 08:45 click earlier by min(warm) minus margin.",
         "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه منهای حاشیه جلو می‌اندازد.",
     ),
+    "diag_click_lead_requires_in_page": (
+        "Disabled — requires Single in-page timer mode.",
+        "غیرفعال — نیازمند حالت تک‌کلیک زمان‌سنج درون‌صفحه است.",
+    ),
+    "safety_click_lead_margin": ("Click lead safety margin", "حاشیه ایمنی پیش‌اندازی کلیک"),
+    "diag_click_lead_margin_hint": (
+        "Subtracted from min warm click-to-send latency (0–200 ms; default 15 ms) to guard against early 8701 rejections.",
+        "برای جلوگیری از خطای زودهنگام ۸۷۰۱ از کمینه تأخیر گرم کم می‌شود (۰ تا ۲۰۰ میلی‌ثانیه؛ پیش‌فرض ۱۵).",
+    ),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),
     "safety_browser": ("Headless browser", "مرورگر پس‌زمینه"),

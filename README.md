@@ -210,11 +210,13 @@ orders (`in_page` by default):
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
-An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`, and
-`OPEN_CLICK_LEAD_ENABLED` independently from Diagnostics → Safety settings.
-Choices are stored in the ledger and override `.env` until changed again,
-including after a process restart. The running scheduler reads them when it
-plans the next open, so no restart is required for changes to take effect.
+An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`,
+`OPEN_CLICK_LEAD_ENABLED`, and `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` from
+Diagnostics → Safety settings (`OPEN_CLICK_LEAD_ENABLED` is automatically
+turned off and disabled unless `OPEN_CLICK_MODE` is `in_page`). Choices are
+stored in the ledger and override `.env` until changed again, including after a
+process restart. The running scheduler reads them when it plans the next open,
+so no restart is required for changes to take effect.
 
 When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` orders
 scheduled on or after `08:45:00` Tehran time, the scheduler runs `1` warmup click

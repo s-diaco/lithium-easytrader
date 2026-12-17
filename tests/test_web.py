@@ -1661,9 +1661,11 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert dash.status_code == 200
         assert 'id="clock-comp-form"' in dash.text
         assert 'id="click-lead-form"' in dash.text
+        assert 'id="click-lead-margin-form"' in dash.text
         assert 'action="/diagnostics/execution-settings"' in dash.text
         assert UI_TEXT["safety_clock_comp"][0] in dash.text
         assert UI_TEXT["safety_click_lead"][0] in dash.text
+        assert UI_TEXT["safety_click_lead_margin"][0] in dash.text
 
         bad = admin_client.post(
             "/diagnostics/execution-settings",
@@ -1722,7 +1724,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert admin_client.app.state.services.settings.open_click_lead_enabled is True
         assert ledger.get_state("open_click_lead_enabled") == "true"
 
-        # Explicit update of all fields and verify audit log & live settings
+        # Explicit update of all fields (including margin) and verify audit log & live settings
         saved = admin_client.post(
             "/diagnostics/execution-settings",
             data={
@@ -1730,6 +1732,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
                 "open_click_mode": "in_page",
                 "compensate_broker_clock_offset": "true",
                 "open_click_lead_enabled": "true",
+                "open_click_lead_safety_margin_ms": "25",
             },
             headers={"HX-Request": "true"},
         )
@@ -1738,14 +1741,75 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert admin_client.app.state.services.settings.open_click_mode == "in_page"
         assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
         assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+        assert admin_client.app.state.services.settings.open_click_lead_safety_margin_ms == 25
+        assert ledger.get_state("open_click_lead_safety_margin_ms") == "25"
+
+        # Updating margin alone preserves sibling toggles
+        margin_only = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_lead_safety_margin_ms": "200"},
+            headers={"HX-Request": "true"},
+        )
+        assert margin_only.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_lead_safety_margin_ms == 200
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+        assert admin_client.app.state.services.settings.compensate_broker_clock_offset is True
+
+        # Reject invalid margins with 422 without overwriting stored value
+        for bad_margin in ("-1", "201", "abc"):
+            bad_m = admin_client.post(
+                "/diagnostics/execution-settings",
+                data={"csrf_token": admin_csrf, "open_click_lead_safety_margin_ms": bad_margin},
+                headers={"HX-Request": "true"},
+            )
+            assert bad_m.status_code == 422
+            assert TRANSLATIONS["en"]["flash_exec_margin_invalid"] in bad_m.text
+        assert admin_client.app.state.services.settings.open_click_lead_safety_margin_ms == 200
+
+        # Switching to single turns open_click_lead_enabled off and disables its fieldset
+        switch_single = admin_client.post(
+            "/diagnostics/open-click-mode",
+            data={"csrf_token": admin_csrf, "open_click_mode": "single"},
+            headers={"HX-Request": "true"},
+        )
+        assert switch_single.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_mode == "single"
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is False
+        assert ledger.get_state("open_click_lead_enabled") == "false"
+        assert 'aria-labelledby="click-lead-label" disabled' in switch_single.text
+        assert UI_TEXT["diag_click_lead_requires_in_page"][0] in switch_single.text
+
+        # Enabling open_click_lead_enabled while in single mode fails with 422
+        rejected_lead = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={"csrf_token": admin_csrf, "open_click_lead_enabled": "true"},
+            headers={"HX-Request": "true"},
+        )
+        assert rejected_lead.status_code == 422
+        assert TRANSLATIONS["en"]["flash_click_lead_requires_in_page"] in rejected_lead.text
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is False
+
+        # Re-enable in_page + click lead and set margin back to 30 for restart check
+        re_enabled = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={
+                "csrf_token": admin_csrf,
+                "open_click_mode": "in_page",
+                "open_click_lead_enabled": "true",
+                "open_click_lead_safety_margin_ms": "30",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert re_enabled.status_code == 200
 
         audit_logs = ledger.list_audit_logs()
         updated_log = next(a for a in audit_logs if a.event == "execution_settings_updated")
         assert '"open_click_mode": "in_page"' in updated_log.details_json
         assert '"compensate_broker_clock_offset": true' in updated_log.details_json
         assert '"open_click_lead_enabled": true' in updated_log.details_json
+        assert '"open_click_lead_safety_margin_ms": 30' in updated_log.details_json
 
-        # Non-admin user cannot view the form or call the endpoint
+        # Non-admin user cannot view the forms or call the endpoint
         admin_client.post(
             "/admin/users",
             data={
@@ -1763,6 +1827,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
             assert alice_dash.status_code == 200
             assert 'id="clock-comp-form"' not in alice_dash.text
             assert 'id="click-lead-form"' not in alice_dash.text
+            assert 'id="click-lead-margin-form"' not in alice_dash.text
             assert 'action="/diagnostics/execution-settings"' not in alice_dash.text
             denied = alice_client.post(
                 "/diagnostics/execution-settings",
@@ -1776,4 +1841,5 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert restarted_client.app.state.services.settings.open_click_mode == "in_page"
         assert restarted_client.app.state.services.settings.compensate_broker_clock_offset is True
         assert restarted_client.app.state.services.settings.open_click_lead_enabled is True
+        assert restarted_client.app.state.services.settings.open_click_lead_safety_margin_ms == 30
 
