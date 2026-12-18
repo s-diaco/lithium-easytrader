@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.7.0...v0.8.0) (2026-12-17)
+
+
+### Features
+
+* automate pre-open click-to-send lead sampling ([0485048](https://github.com/s-diaco/lithium-easytrader/commit/04850489ce08348a38c69c6a753d5e7566e81f85))
+* automate pre-open click-to-send lead sampling ([81ecdfd](https://github.com/s-diaco/lithium-easytrader/commit/81ecdfdd96d9351fc840766508a7731f2138f001))
+* expose click lead safety margin and gate toggle to in_page mode ([fec266a](https://github.com/s-diaco/lithium-easytrader/commit/fec266aab4ffe9762728e57a46c0f8dc61f2ec27))
+* expose click lead safety margin and gate toggle to in_page mode ([8015299](https://github.com/s-diaco/lithium-easytrader/commit/80152994ddb7b64f8a5b6f7716226b81b5cbb017))
+
 ## [0.7.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.6.1...v0.7.0) (2026-12-17)
 
 
