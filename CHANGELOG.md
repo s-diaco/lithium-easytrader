@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.9.0...v0.9.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* Update README.md ([b400cfd](https://github.com/s-diaco/lithium-easytrader/commit/b400cfdcd38ef18b9542fca6747190353098fb00))
+
 ## [0.9.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.8.0...v0.9.0) (2026-12-18)
 
 
