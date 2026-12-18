@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.8.0...v0.9.0) (2026-12-18)
+
+
+### Features
+
+* show all users' activity to admins and add table filters ([e655fc2](https://github.com/s-diaco/lithium-easytrader/commit/e655fc239c53faed0bd9df9278166c7b589da490))
+* show all users' activity to admins and add table filters ([5dc5566](https://github.com/s-diaco/lithium-easytrader/commit/5dc556647404ca9198c187c25fd3f362cfe566a1))
+
 ## [0.8.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.7.0...v0.8.0) (2026-12-17)
 
 
