@@ -191,7 +191,7 @@ img { display: block; }
   font-size: 12.5px; font-weight: 600; color: var(--text-2);
 }
 input[type="text"], input[type="password"], input[type="number"], input[type="search"],
-input[type="datetime-local"], textarea, select {
+input[type="datetime-local"], input[type="date"], textarea, select {
   width: 100%; min-width: 0; height: 42px; padding: 0 12px;
   border-radius: 12px; border: 1px solid var(--border-strong);
   background: var(--surface-solid); color: var(--text);
@@ -253,7 +253,7 @@ input[type="number"]::-webkit-inner-spin-button { opacity: .4; }
 .more[open] .chev { transform: rotate(180deg); }
 
 .seg {
-  display: inline-flex; padding: 3px; gap: 2px; border-radius: 12px;
+  display: inline-flex; flex-wrap: wrap; max-width: 100%; padding: 3px; gap: 2px; border-radius: 12px;
   background: var(--surface-3); border: 1px solid var(--border);
 }
 .seg button, .seg label span {
@@ -436,6 +436,22 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
 .search .i { position: absolute; inset-inline-start: 12px; color: var(--muted); }
 .search input { padding-inline-start: 38px; height: 40px; background: var(--surface); }
 
+.activity-controls { display: grid; gap: 10px; min-width: 0; max-width: 100%; }
+.activity-filter-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; max-width: 100%;
+}
+.filter-field {
+  display: grid; gap: 4px; flex: 1 1 170px; max-width: 260px; min-width: 0;
+}
+.filter-field.filter-date { flex: 0 1 165px; max-width: 190px; }
+.filter-label {
+  font-size: 11.5px; font-weight: 650; color: var(--muted); padding-inline: 2px;
+}
+.filter-field select,
+.filter-field input[type="date"] {
+  height: 36px; font-size: 13px; background: var(--surface); border-radius: 10px; padding-inline: 10px;
+}
+
 /* ---- Stats */
 .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
 .stat {
@@ -516,6 +532,7 @@ body.app { display: grid; grid-template-columns: auto minmax(0, 1fr); }
 .who { display: flex; align-items: center; gap: 10px; }
 .who .tg { display: inline-flex; vertical-align: middle; margin-inline-start: 4px; color: var(--tone, var(--muted)); }
 .who .tg .i { width: 14px; height: 14px; }
+.log-user { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 
 /* ---- Empty states */
 .empty {
@@ -809,6 +826,7 @@ body.auth { display: grid; place-items: center; padding: 24px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .topbar-title h1 { font-size: 22px; }
   .toolbar-end { margin-inline-start: 0; }
+  .filter-field, .filter-field.filter-date { flex: 1 1 140px; max-width: 100%; }
   .probe { grid-template-columns: auto minmax(0, 1fr) auto; }
   .probe .clip { grid-column: 2 / -1; }
 }

@@ -254,7 +254,9 @@
   setInterval(() => {
     if (visible() && current === "orders" && !$("#orders-region .htmx-request")) refresh("#orders-region");
   }, 10000);
-  setInterval(() => { if (visible() && current === "activity") refresh("#logs-region"); }, 20000);
+  setInterval(() => {
+    if (visible() && current === "activity" && !$("#logs-region.htmx-request")) refresh("#logs-region");
+  }, 20000);
   document.addEventListener("visibilitychange", () => { if (visible()) refresh("#status-strip"); });
 
   /* ---------------------------------------------------------------- Orders filter */
@@ -288,6 +290,150 @@
     const stat = e.target.closest("[data-stat-filter]");
     if (stat) setFilter(stat.dataset.statFilter === filter ? "all" : stat.dataset.statFilter);
   });
+
+  /* ---------------------------------------------------------------- Activity filter */
+  const actSearch = $("#activity-search");
+  const actUser = $("#activity-user");
+  const actEvent = $("#activity-event");
+  const actFrom = $("#activity-from");
+  const actTo = $("#activity-to");
+  const actClear = $("#activity-clear");
+  const actExport = $("#activity-export");
+  let actLevel = "";
+  let actTimer = 0;
+  let resetLogsScroll = false;
+
+  function activityQueryParams() {
+    const params = new URLSearchParams();
+    const q = (actSearch?.value || "").trim();
+    const userVal = actUser?.value || "";
+    const eventVal = actEvent?.value || "";
+    const fromVal = actFrom?.value || "";
+    const toVal = actTo?.value || "";
+    if (q) params.set("q", q);
+    if (actLevel) params.set("level", actLevel);
+    if (userVal) params.set("user", userVal);
+    if (eventVal) params.set("event", eventVal);
+    if (fromVal) params.set("date_from", fromVal);
+    if (toVal) params.set("date_to", toVal);
+    return params;
+  }
+
+  function syncActivityControls() {
+    const params = activityQueryParams();
+    const qs = params.toString();
+    const active = qs.length > 0;
+    if (actClear) actClear.hidden = !active;
+    if (actExport) {
+      actExport.href = active ? `/activity/export?${qs}` : "/activity/export";
+      const label = t(active ? "export_activity_filtered" : "export_activity");
+      actExport.dataset.tip = label;
+      actExport.setAttribute("aria-label", label);
+    }
+  }
+
+  function triggerActivityRefresh({ debounce = false } = {}) {
+    syncActivityControls();
+    clearTimeout(actTimer);
+    const run = () => {
+      resetLogsScroll = true;
+      refresh("#logs-region");
+    };
+    if (debounce) actTimer = setTimeout(run, 250);
+    else run();
+  }
+
+  function syncSelectOptions(selectEl, items, defaultLabel) {
+    if (!selectEl) return;
+    const currentOpts = Array.from(selectEl.options).slice(1).map((o) => `${o.value}\0${o.textContent}`);
+    const nextOpts = items.map((it) => (typeof it === "string" ? `${it}\0${it}` : `${it.value}\0${it.label}`));
+    if (currentOpts.length === nextOpts.length && currentOpts.every((v, i) => v === nextOpts[i])) return;
+    const prev = selectEl.value;
+    selectEl.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = defaultLabel;
+    selectEl.appendChild(defOpt);
+    for (const item of items) {
+      const opt = document.createElement("option");
+      if (typeof item === "string") {
+        opt.value = item;
+        opt.textContent = item;
+      } else {
+        opt.value = String(item.value);
+        opt.textContent = String(item.label);
+        if (item.dir) opt.setAttribute("dir", item.dir);
+      }
+      selectEl.appendChild(opt);
+    }
+    if (prev && Array.from(selectEl.options).some((o) => o.value === prev)) {
+      selectEl.value = prev;
+    } else {
+      selectEl.value = "";
+    }
+  }
+
+  function syncActivityMeta(logsRegion) {
+    const partial = $('[data-partial="logs"]', logsRegion);
+    if (!partial) return;
+    const shown = Number(partial.dataset.shown);
+    const total = Number(partial.dataset.total);
+    const countEl = $("#activity-count");
+    if (countEl && Number.isFinite(shown) && Number.isFinite(total)) {
+      const truncated = total > shown;
+      countEl.textContent = truncated ? `${fmtInt.format(shown)} / ${fmtInt.format(total)}` : fmtInt.format(total);
+      if (truncated) {
+        countEl.dataset.tip = t("activity_showing_tip", {
+          shown: fmtInt.format(shown),
+          total: fmtInt.format(total),
+        });
+        countEl.setAttribute("tabindex", "0");
+      } else {
+        delete countEl.dataset.tip;
+        countEl.removeAttribute("tabindex");
+      }
+    }
+    if (actEvent && partial.dataset.events) {
+      try {
+        const events = JSON.parse(partial.dataset.events);
+        syncSelectOptions(actEvent, events, t("activity_all_events"));
+      } catch { /* ignore malformed */ }
+    }
+    if (actUser && partial.dataset.users) {
+      try {
+        const users = JSON.parse(partial.dataset.users);
+        const items = [{ value: "system", label: t("log_system") }].concat(
+          users.map((u) => ({ value: String(u.id), label: u.username, dir: "ltr" }))
+        );
+        syncSelectOptions(actUser, items, t("activity_all_users"));
+      } catch { /* ignore malformed */ }
+    }
+    syncActivityControls();
+  }
+
+  actSearch?.addEventListener("input", () => triggerActivityRefresh({ debounce: true }));
+  $("#activity-level")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-level]");
+    if (!b) return;
+    actLevel = b.dataset.level || "";
+    $$("#activity-level [data-level]").forEach((x) => x.setAttribute("aria-checked", String(x.dataset.level === actLevel)));
+    triggerActivityRefresh();
+  });
+  [actUser, actEvent, actFrom, actTo].forEach((el) => {
+    el?.addEventListener("change", () => triggerActivityRefresh());
+  });
+  actClear?.addEventListener("click", () => {
+    hideTip();
+    if (actSearch) actSearch.value = "";
+    actLevel = "";
+    $$("#activity-level [data-level]").forEach((x) => x.setAttribute("aria-checked", String(x.dataset.level === "")));
+    if (actUser) actUser.value = "";
+    if (actEvent) actEvent.value = "";
+    if (actFrom) actFrom.value = "";
+    if (actTo) actTo.value = "";
+    triggerActivityRefresh();
+  });
+  syncActivityControls();
 
   /* ---------------------------------------------------------------- Order form */
   const form = $("#order-form");
@@ -388,13 +534,24 @@
     return { x: scroller.scrollLeft, y: scroller.scrollTop, anchorKey, anchorOff };
   }
 
+  document.body.addEventListener("htmx:configRequest", (e) => {
+    if (e.detail.elt?.id !== "logs-region") return;
+    for (const [k, v] of activityQueryParams().entries()) {
+      e.detail.parameters[k] = v;
+    }
+  });
+
   document.body.addEventListener("htmx:beforeSwap", (e) => {
     hideTip();
     const xhr = e.detail.xhr;
     const target = e.detail.target;
     if (target) {
-      const scroller = target.classList?.contains("scroll-x") ? target : $(".scroll-x", target);
-      if (scroller) savedScroll.set(target, captureScroll(scroller));
+      if (target.id === "logs-region" && resetLogsScroll) {
+        savedScroll.delete(target);
+      } else {
+        const scroller = target.classList?.contains("scroll-x") ? target : $(".scroll-x", target);
+        if (scroller) savedScroll.set(target, captureScroll(scroller));
+      }
     }
     if (xhr.status < 400) return;
     if (xhr.status === 401) { location.href = "/login"; return; }
@@ -413,6 +570,13 @@
   document.body.addEventListener("htmx:afterSwap", (e) => {
     const target = e.detail.target;
     if (target.id === "orders-region") applyFilter();
+    if (target.id === "logs-region") {
+      syncActivityMeta(target);
+      if (resetLogsScroll) {
+        resetLogsScroll = false;
+        target.scrollTop = 0;
+      }
+    }
     const prev = savedScroll.get(target);
     if (prev) {
       const scroller = target.classList?.contains("scroll-x") ? target : $(".scroll-x", target);

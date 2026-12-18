@@ -1843,3 +1843,415 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert restarted_client.app.state.services.settings.open_click_lead_enabled is True
         assert restarted_client.app.state.services.settings.open_click_lead_safety_margin_ms == 30
 
+
+def test_admin_activity_all_users_visibility_filters_and_filtered_export(tmp_path: Path) -> None:
+    import csv
+    import io
+    import json
+    import sqlite3
+
+    client, settings = _make_client(tmp_path)
+    with client:
+        csrf = _login_client(client, "admin", "TestPass1234!")
+        for uname, pw in (("alice", "AlicePass123!"), ("bob", "BobPass1234!")):
+            resp = client.post(
+                "/admin/users",
+                data={
+                    "csrf_token": csrf,
+                    "username": uname,
+                    "password": pw,
+                    "role": "user",
+                },
+                headers={"HX-Request": "true"},
+            )
+            assert resp.status_code == 200
+
+        ledger = client.app.state.services.ledger
+        admin = ledger.get_user_by_username("admin")
+        alice = ledger.get_user_by_username("alice")
+        bob = ledger.get_user_by_username("bob")
+        assert admin is not None and alice is not None and bob is not None
+
+        # Seed >200 older Alice rows so table truncation and uncapped export can both be verified
+        for idx in range(205):
+            ledger.add_audit_log(
+                "alice_bulk_event",
+                user_id=alice.id,
+                level="INFO",
+                order_key=f"bulk-{idx}",
+                details={"tag": "bulk"},
+            )
+        with sqlite3.connect(settings.db_path) as conn:
+            conn.execute(
+                "UPDATE audit_logs SET created_at = '2026-12-01T08:00:00+03:30' "
+                "WHERE event = 'alice_bulk_event'"
+            )
+            conn.commit()
+
+        ledger.add_audit_log(
+            "admin_only_event",
+            user_id=admin.id,
+            level="INFO",
+            order_key="adm-100",
+            details={"symbol": "شستا"},
+        )
+        ledger.add_audit_log(
+            "alice_warn_event",
+            user_id=alice.id,
+            level="WARNING",
+            order_key="alc-200",
+            details={"symbol": "فولاد", "note": "alice warn"},
+        )
+        ledger.add_audit_log(
+            "alice_err_event",
+            user_id=alice.id,
+            level="ERROR",
+            order_key="alc-201",
+            details={"symbol": "خودرو"},
+        )
+        ledger.add_audit_log(
+            "bob_info_event",
+            user_id=bob.id,
+            level="INFO",
+            order_key="bob-300",
+            details={"symbol": "فولاد"},
+        )
+        ledger.add_audit_log(
+            "system_clock_event",
+            user_id=None,
+            level="INFO",
+            details={"source": "oms-server-time"},
+        )
+        with sqlite3.connect(settings.db_path) as conn:
+            for evt, ts in (
+                ("admin_only_event", "2026-12-10T08:45:00+03:30"),
+                ("alice_warn_event", "2026-12-11T08:45:00+03:30"),
+                ("alice_err_event", "2026-12-12T08:45:00+03:30"),
+                ("bob_info_event", "2026-12-13T08:45:00+03:30"),
+                ("system_clock_event", "2026-12-14T08:45:00+03:30"),
+            ):
+                conn.execute("UPDATE audit_logs SET created_at = ? WHERE event = ?", (ts, evt))
+            conn.commit()
+
+        # Admin sees all users + System in dashboard and /partials/logs
+        dash_html = client.get("/").text
+        for needle in (
+            'id="activity-user"',
+            'id="activity-event"',
+            'id="activity-from"',
+            'id="activity-to"',
+            'id="activity-search"',
+            'id="activity-level"',
+            'id="activity-clear"',
+            'id="activity-export"',
+            'href="/activity/export"',
+            f'<th scope="col">{UI_TEXT["log_user"][0]}</th>',
+            "admin_only_event",
+            "alice_warn_event",
+            "alice_err_event",
+            "bob_info_event",
+            "system_clock_event",
+            f">{UI_TEXT['log_system'][0]}</span>",
+        ):
+            assert needle in dash_html
+
+        def _tbody(html: str) -> str:
+            m = re.search(r"<tbody>(.*?)</tbody>", html, re.S)
+            assert m is not None, f"Expected <tbody> in HTML:\n{html[:500]}"
+            return m.group(1)
+
+        unfiltered_partial = client.get("/partials/logs").text
+        assert 'data-shown="200"' in unfiltered_partial
+        unfiltered_body = _tbody(unfiltered_partial)
+        assert "admin_only_event" in unfiltered_body
+        assert "alice_warn_event" in unfiltered_body
+        assert "bob_info_event" in unfiltered_body
+        assert "system_clock_event" in unfiltered_body
+
+        # Admin user, system, level, event, search, date, and combined filters
+        only_alice = _tbody(client.get("/partials/logs", params={"user": str(alice.id)}).text)
+        assert "alice_warn_event" in only_alice and "alice_err_event" in only_alice
+        assert "admin_only_event" not in only_alice
+        assert "bob_info_event" not in only_alice
+        assert "system_clock_event" not in only_alice
+
+        only_system = _tbody(client.get("/partials/logs", params={"user": "system"}).text)
+        assert "system_clock_event" in only_system
+        assert "alice_warn_event" not in only_system
+        assert "bob_info_event" not in only_system
+
+        warn_logs = _tbody(client.get("/partials/logs", params={"level": "WARNING"}).text)
+        assert "alice_warn_event" in warn_logs
+        assert "alice_err_event" not in warn_logs
+        assert "bob_info_event" not in warn_logs
+
+        err_logs = _tbody(client.get("/partials/logs", params={"level": "ERROR"}).text)
+        assert "alice_err_event" in err_logs
+        assert "alice_warn_event" not in err_logs
+
+        event_logs = _tbody(client.get("/partials/logs", params={"event": "bob_info_event"}).text)
+        assert "bob_info_event" in event_logs
+        assert "alice_warn_event" not in event_logs
+
+        user_search = _tbody(client.get("/partials/logs", params={"q": "bob"}).text)
+        assert "bob_info_event" in user_search
+        assert "alice_warn_event" not in user_search
+
+        symbol_search = _tbody(client.get("/partials/logs", params={"q": "فولاد"}).text)
+        assert "alice_warn_event" in symbol_search and "bob_info_event" in symbol_search
+        assert "admin_only_event" not in symbol_search
+
+        dated = _tbody(
+            client.get(
+                "/partials/logs", params={"date_from": "2026-12-11", "date_to": "2026-12-13"}
+            ).text
+        )
+        assert "alice_warn_event" in dated
+        assert "alice_err_event" in dated
+        assert "bob_info_event" in dated
+        assert "admin_only_event" not in dated
+        assert "system_clock_event" not in dated
+        assert "alice_bulk_event" not in dated
+
+        combined = _tbody(
+            client.get(
+                "/partials/logs",
+                params={
+                    "user": str(alice.id),
+                    "level": "WARNING",
+                    "q": "فولاد",
+                    "date_from": "2026-12-11",
+                    "date_to": "2026-12-11",
+                },
+            ).text
+        )
+        assert "alice_warn_event" in combined
+        assert "alice_err_event" not in combined
+
+        empty_filtered = client.get(
+            "/partials/logs", params={"q": "definitely-no-such-event"}
+        ).text
+        assert UI_TEXT["empty_logs_filtered"][0] in empty_filtered
+
+        # Admin CSV export: unfiltered exports all rows; filtered export ignores table 200 cap
+        all_csv = client.get("/activity/export")
+        assert all_csv.status_code == 200
+        all_rows = list(csv.DictReader(io.StringIO(all_csv.content.decode("utf-8-sig"))))
+        assert len(all_rows) >= 210
+        assert {"admin_only_event", "alice_warn_event", "bob_info_event", "system_clock_event"} <= {
+            r["event"] for r in all_rows
+        }
+
+        alice_csv = client.get("/activity/export", params={"user": str(alice.id)})
+        assert alice_csv.status_code == 200
+        alice_rows = list(csv.DictReader(io.StringIO(alice_csv.content.decode("utf-8-sig"))))
+        assert len(alice_rows) == 207
+        assert {r["username"] for r in alice_rows} == {"alice"}
+
+        narrow_csv = client.get(
+            "/activity/export",
+            params={"user": str(alice.id), "level": "WARNING", "q": "فولاد"},
+        )
+        assert narrow_csv.status_code == 200
+        narrow_rows = list(csv.DictReader(io.StringIO(narrow_csv.content.decode("utf-8-sig"))))
+        assert len(narrow_rows) == 1
+        assert narrow_rows[0]["event"] == "alice_warn_event"
+
+        # Non-admin user isolation & tampering protection
+        client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+        _login_client(client, "alice", "AlicePass123!")
+
+        alice_dash = client.get("/").text
+        assert 'id="activity-user"' not in alice_dash
+        assert 'id="activity-export"' not in alice_dash
+        assert 'href="/activity/export"' not in alice_dash
+        assert f'<th scope="col">{UI_TEXT["log_user"][0]}</th>' not in alice_dash
+        assert "alice_warn_event" in alice_dash and "alice_err_event" in alice_dash
+        assert "admin_only_event" not in alice_dash
+        assert "bob_info_event" not in alice_dash
+        assert "system_clock_event" not in alice_dash
+
+        alice_partial = client.get("/partials/logs").text
+        assert f'<th scope="col">{UI_TEXT["log_user"][0]}</th>' not in alice_partial
+        events_match = re.search(r"data-events='([^']*)'", alice_partial)
+        assert events_match is not None
+        alice_events = set(json.loads(events_match.group(1)))
+        assert {"alice_warn_event", "alice_err_event", "alice_bulk_event"} <= alice_events
+        assert "admin_only_event" not in alice_events
+        assert "bob_info_event" not in alice_events
+        assert "system_clock_event" not in alice_events
+
+        alice_warn = _tbody(client.get("/partials/logs", params={"level": "WARNING"}).text)
+        assert "alice_warn_event" in alice_warn
+        assert "alice_err_event" not in alice_warn
+
+        alice_dated = _tbody(
+            client.get(
+                "/partials/logs",
+                params={"q": "فولاد", "date_from": "2026-12-11", "date_to": "2026-12-11"},
+            ).text
+        )
+        assert "alice_warn_event" in alice_dated
+
+        # Tampered user/system/search parameters never leak other tenants or system events
+        tamper_admin = client.get("/partials/logs", params={"user": str(admin.id)}).text
+        assert "admin_only_event" not in tamper_admin
+        assert "alice_warn_event" in tamper_admin
+
+        tamper_sys = client.get("/partials/logs", params={"user": "system"}).text
+        assert "system_clock_event" not in tamper_sys
+        assert "alice_warn_event" in tamper_sys
+
+        tamper_q = client.get("/partials/logs", params={"q": "admin_only"}).text
+        assert "admin_only_event" not in tamper_q
+        assert UI_TEXT["empty_logs_filtered"][0] in tamper_q
+
+        assert client.get("/activity/export").status_code == 403
+        assert client.get("/activity/export", params={"user": str(alice.id)}).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_activity_filters_and_export_link_in_browser(tmp_path: Path) -> None:
+    import asyncio
+    import socket
+
+    import uvicorn
+    from playwright.async_api import async_playwright
+
+    from lithium_easytrader.browser import LOW_MEMORY_CHROMIUM_ARGS
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        artifacts_dir=tmp_path / "artifacts",
+        selectors_file=Path(__file__).resolve().parent.parent / "selectors.yaml",
+        dashboard_username="admin",
+        dashboard_password_hash=hash_password("TestPass1234!"),
+        session_secret_key="test-session-secret-key-at-least-32-chars",
+        session_cookie_secure=False,
+        force_dry_run=True,
+    )
+    app = create_app(settings, start_scheduler=False)
+    ledger = app.state.services.ledger
+    admin = ledger.get_user_by_username("admin")
+    assert admin is not None
+    alice = ledger.create_user("alice", hash_password("AlicePass123!"), role="user")
+    bob = ledger.create_user("bob", hash_password("BobPass1234!"), role="user")
+
+    ledger.add_audit_log("admin_evt", user_id=admin.id, level="INFO", order_key="adm-1")
+    ledger.add_audit_log("alice_info_evt", user_id=alice.id, level="INFO", order_key="alc-1")
+    ledger.add_audit_log(
+        "alice_warn_evt",
+        user_id=alice.id,
+        level="WARNING",
+        order_key="alc-2",
+        details={"symbol": "فولاد"},
+    )
+    ledger.add_audit_log("bob_evt", user_id=bob.id, level="INFO", order_key="bob-1")
+    ledger.add_audit_log("sys_evt", user_id=None, level="INFO", details={"src": "clock"})
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    server_task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=list(LOW_MEMORY_CHROMIUM_ARGS))
+            context = await browser.new_context(viewport={"width": 1366, "height": 840})
+            page = await context.new_page()
+            console_errors: list[str] = []
+            page.on("pageerror", lambda exc: console_errors.append(str(exc)))
+
+            await page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
+            await page.fill('input[name="username"]', "admin")
+            await page.fill('input[name="password"]', "TestPass1234!")
+            await page.click('form[action="/login"] button[type="submit"]')
+            await page.wait_for_url(f"http://127.0.0.1:{port}/")
+
+            await page.click("#nav-activity")
+            await page.wait_for_selector("#panel-activity:not([hidden])")
+            logs_region = page.locator("#logs-region")
+            for evt in ("admin_evt", "alice_info_evt", "alice_warn_evt", "bob_evt", "sys_evt"):
+                assert evt in await logs_region.inner_text()
+
+            clear_btn = page.locator("#activity-clear")
+            export_link = page.locator("#activity-export")
+            assert await clear_btn.is_hidden()
+            assert await export_link.get_attribute("href") == "/activity/export"
+
+            # Filter by user=alice
+            async with page.expect_response(
+                lambda r: f"/partials/logs?user={alice.id}" in r.url and r.status == 200
+            ):
+                await page.select_option("#activity-user", str(alice.id))
+            await page.wait_for_timeout(80)
+            text_alice = await logs_region.inner_text()
+            assert "alice_info_evt" in text_alice and "alice_warn_evt" in text_alice
+            assert "bob_evt" not in text_alice and "sys_evt" not in text_alice
+            assert await clear_btn.is_visible()
+            assert await export_link.get_attribute("href") == f"/activity/export?user={alice.id}"
+
+            # Add level=WARNING
+            async with page.expect_response(
+                lambda r: "/partials/logs?" in r.url
+                and f"user={alice.id}" in r.url
+                and "level=WARNING" in r.url
+                and r.status == 200
+            ):
+                await page.click('#activity-level [data-level="WARNING"]')
+            await page.wait_for_timeout(80)
+            text_warn = await logs_region.inner_text()
+            assert "alice_warn_evt" in text_warn and "alice_info_evt" not in text_warn
+            href_warn = await export_link.get_attribute("href") or ""
+            assert f"user={alice.id}" in href_warn and "level=WARNING" in href_warn
+
+            # Add debounced text search (Persian symbol)
+            async with page.expect_response(
+                lambda r: "/partials/logs?" in r.url and "q=" in r.url and r.status == 200
+            ):
+                await page.fill("#activity-search", "فولاد")
+            await page.wait_for_timeout(80)
+            assert "alice_warn_evt" in await logs_region.inner_text()
+            href_search = await export_link.get_attribute("href") or ""
+            assert "q=" in href_search and "level=WARNING" in href_search
+
+            # Manual refresh preserves active filters
+            async with page.expect_response(
+                lambda r: "/partials/logs?" in r.url
+                and f"user={alice.id}" in r.url
+                and "level=WARNING" in r.url
+                and "q=" in r.url
+                and r.status == 200
+            ):
+                await page.click('[data-refresh="#logs-region"]')
+            await page.wait_for_timeout(80)
+            assert "alice_warn_evt" in await logs_region.inner_text()
+
+            # Clear filters resets controls, export href, and restores all users + System
+            async with page.expect_response(
+                lambda r: r.url.endswith("/partials/logs") and r.status == 200
+            ):
+                await clear_btn.click()
+            await page.wait_for_timeout(80)
+            assert await clear_btn.is_hidden()
+            assert await export_link.get_attribute("href") == "/activity/export"
+            assert await page.locator("#activity-user").input_value() == ""
+            assert await page.locator("#activity-search").input_value() == ""
+            assert (
+                await page.get_attribute('#activity-level [data-level=""]', "aria-checked")
+                == "true"
+            )
+            restored = await logs_region.inner_text()
+            assert "bob_evt" in restored and "sys_evt" in restored
+
+            assert console_errors == []
+            await browser.close()
+    finally:
+        server.should_exit = True
+        await server_task
