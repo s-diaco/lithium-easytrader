@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -83,6 +84,94 @@ THEME_COOKIE_NAME = "le_theme"
 OPEN_CLICK_MODE_STATE_KEY = "open_click_mode"
 SAFE_ARTIFACT_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
 ARTIFACT_OWNER_RE = re.compile(r"^u(\d+)__")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ACTIVITY_TABLE_LIMIT = 200
+_ALLOWED_ACTIVITY_LEVELS = {"INFO", "WARNING", "ERROR", "CRITICAL", "DEBUG"}
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityFilterParams:
+    """Validated Activity table and export filter parameters."""
+
+    user_filter: str = ""
+    user_id: int | None = None
+    system_only: bool = False
+    level: str = ""
+    event: str = ""
+    query: str = ""
+    date_from: str = ""
+    date_to: str = ""
+
+    @property
+    def has_filters(self) -> bool:
+        return bool(
+            self.user_filter
+            or self.level
+            or self.event
+            or self.query
+            or self.date_from
+            or self.date_to
+        )
+
+
+def _parse_activity_filters(
+    user: UserRecord,
+    *,
+    user_param: str = "",
+    level: str = "",
+    event: str = "",
+    q: str = "",
+    date_from: str = "",
+    date_to: str = "",
+) -> ActivityFilterParams:
+    """Parse and security-scope Activity query parameters."""
+    if not user.is_admin:
+        user_filter = ""
+        user_id: int | None = user.id
+        system_only = False
+    else:
+        raw_user = user_param.strip().lower()
+        if raw_user == "system":
+            user_filter = "system"
+            user_id = None
+            system_only = True
+        elif raw_user.isdigit():
+            uid = int(raw_user)
+            user_filter = str(uid)
+            user_id = uid
+            system_only = False
+        else:
+            user_filter = ""
+            user_id = None
+            system_only = False
+
+    clean_level = level.strip().upper()
+    if clean_level in ("", "ALL"):
+        norm_level = ""
+    elif clean_level == "WARN":
+        norm_level = "WARNING"
+    elif clean_level in _ALLOWED_ACTIVITY_LEVELS:
+        norm_level = clean_level
+    else:
+        norm_level = ""
+
+    clean_event = event.strip()[:128]
+    clean_query = q.strip()[:200]
+    raw_from = date_from.strip()
+    clean_from = raw_from if ISO_DATE_RE.match(raw_from) else ""
+    raw_to = date_to.strip()
+    clean_to = raw_to if ISO_DATE_RE.match(raw_to) else ""
+
+    return ActivityFilterParams(
+        user_filter=user_filter,
+        user_id=user_id,
+        system_only=system_only,
+        level=norm_level,
+        event=clean_event,
+        query=clean_query,
+        date_from=clean_from,
+        date_to=clean_to,
+    )
 
 
 def _parse_open_click_mode(value: str) -> OpenClickMode | None:
@@ -359,13 +448,40 @@ def create_app(
         probe_results: list[dict[str, Any]] | None = None,
         admin_flash: tuple[str, str] | None = None,
         account_flash: tuple[str, str] | None = None,
+        activity_filters: ActivityFilterParams | None = None,
     ) -> dict[str, Any]:
         lang = _request_lang(request)
         fresh_user = services.ledger.get_user_by_id(user.id) or user
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         csrf_token = create_csrf_token(session_token, services.secret)
         orders = services.ledger.list_orders(user_id=fresh_user.id, newest_first=True)
-        logs = services.ledger.list_audit_logs(user_id=fresh_user.id, limit=60)
+        act_filters = activity_filters or _parse_activity_filters(fresh_user)
+        effective_user_id = act_filters.user_id if fresh_user.is_admin else fresh_user.id
+        effective_system_only = act_filters.system_only if fresh_user.is_admin else False
+        logs = services.ledger.list_audit_logs(
+            user_id=effective_user_id,
+            system_only=effective_system_only,
+            level=act_filters.level,
+            event=act_filters.event,
+            query=act_filters.query,
+            date_from=act_filters.date_from,
+            date_to=act_filters.date_to,
+            include_username_search=fresh_user.is_admin,
+            limit=ACTIVITY_TABLE_LIMIT,
+        )
+        logs_total = services.ledger.count_audit_logs(
+            user_id=effective_user_id,
+            system_only=effective_system_only,
+            level=act_filters.level,
+            event=act_filters.event,
+            query=act_filters.query,
+            date_from=act_filters.date_from,
+            date_to=act_filters.date_to,
+            include_username_search=fresh_user.is_admin,
+        )
+        activity_events = services.ledger.list_audit_event_names(
+            user_id=None if fresh_user.is_admin else fresh_user.id,
+        )
         clock = check_clock_sync(services.settings.max_clock_drift_ms)
         broker_clock = services.ledger.get_broker_clock_status()
         now_t = now_tehran()
@@ -412,6 +528,12 @@ def create_app(
                 )
                 user_session_displays[u.id] = translate_session_status(lang, effective_status)
 
+        activity_users = (
+            [{"id": u.id, "username": u.username} for u in users_list]
+            if fresh_user.is_admin
+            else []
+        )
+
         return {
             "request": request,
             "user": fresh_user,
@@ -423,6 +545,10 @@ def create_app(
             "settings": services.settings,
             "orders": orders,
             "logs": logs,
+            "logs_total": logs_total,
+            "activity_filters": act_filters,
+            "activity_events": activity_events,
+            "activity_users": activity_users,
             "clock": clock,
             "clock_warning_display": (
                 translate_known_detail(lang, clock.warning) if clock.warning else ""
@@ -672,11 +798,29 @@ def create_app(
         )
 
     @app.get("/partials/logs", response_class=HTMLResponse)
-    async def partial_logs(request: Request, user: CurrentUser) -> Response:
+    async def partial_logs(
+        request: Request,
+        user: CurrentUser,
+        user_filter: Annotated[str, Query(alias="user")] = "",
+        level: str = Query(""),
+        event: str = Query(""),
+        q: str = Query(""),
+        date_from: str = Query(""),
+        date_to: str = Query(""),
+    ) -> Response:
+        filters = _parse_activity_filters(
+            user,
+            user_param=user_filter,
+            level=level,
+            event=event,
+            q=q,
+            date_from=date_from,
+            date_to=date_to,
+        )
         return templates.TemplateResponse(
             request,
             "partials/logs.html",
-            dashboard_context(request, user),
+            dashboard_context(request, user, activity_filters=filters),
         )
 
     @app.get("/partials/users", response_class=HTMLResponse)
@@ -997,10 +1141,36 @@ def create_app(
         )
 
     @app.get("/activity/export")
-    async def export_activity(_user: AdminUser) -> Response:
-        """All users' audit rows. Non-admins are rejected before any log is read."""
-        logs = services.ledger.list_audit_logs(limit=None)
-        names = {u.id: u.username for u in services.ledger.list_users()}
+    async def export_activity(
+        admin_user: AdminUser,
+        user_filter: Annotated[str, Query(alias="user")] = "",
+        level: str = Query(""),
+        event: str = Query(""),
+        q: str = Query(""),
+        date_from: str = Query(""),
+        date_to: str = Query(""),
+    ) -> Response:
+        """All users' audit rows (optionally filtered). Non-admins are rejected before any read."""
+        filters = _parse_activity_filters(
+            admin_user,
+            user_param=user_filter,
+            level=level,
+            event=event,
+            q=q,
+            date_from=date_from,
+            date_to=date_to,
+        )
+        logs = services.ledger.list_audit_logs(
+            user_id=filters.user_id,
+            system_only=filters.system_only,
+            level=filters.level,
+            event=filters.event,
+            query=filters.query,
+            date_from=filters.date_from,
+            date_to=filters.date_to,
+            include_username_search=True,
+            limit=None,
+        )
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -1018,7 +1188,7 @@ def create_app(
             writer.writerow(
                 [
                     "" if log.user_id is None else log.user_id,
-                    names.get(log.user_id, "") if log.user_id is not None else "",
+                    log.username or "",
                     log.created_at,
                     log.level,
                     log.event,

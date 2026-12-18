@@ -230,14 +230,67 @@
   </section>
 
   {# ============================ Activity #}
-  <section class="panel" id="panel-activity" role="tabpanel" aria-labelledby="nav-activity" data-title="{{ t.nav_activity }}" data-sub="{{ t.sub_activity }}" hidden>
+  <section class="panel" id="panel-activity" role="tabpanel" aria-labelledby="nav-activity" data-title="{{ t.nav_activity }}" data-sub="{{ t.sub_activity_admin if user.is_admin else t.sub_activity }}" hidden>
+    <div id="activity-filters" class="activity-controls">
+      <div class="toolbar">
+        <div class="search">
+          {{ icon('search') }}
+          {% set act_search_ph = t.search_activity_admin if user.is_admin else t.search_activity %}
+          <input type="search" id="activity-search" name="q" placeholder="{{ act_search_ph }}" aria-label="{{ act_search_ph }}">
+        </div>
+        <div class="seg" role="radiogroup" aria-label="{{ t.activity_filter_level }}" id="activity-level">
+          <button type="button" role="radio" aria-checked="true" data-level="">{{ t.filter_all }}</button>
+          <button type="button" role="radio" aria-checked="false" data-level="INFO">{{ t.level_info }}</button>
+          <button type="button" role="radio" aria-checked="false" data-level="WARNING">{{ t.level_warning }}</button>
+          <button type="button" role="radio" aria-checked="false" data-level="ERROR">{{ t.level_error }}</button>
+        </div>
+        <div class="toolbar-end">
+          <button type="button" class="ib ib-outline" id="activity-clear" data-tip="{{ t.activity_clear_filters }}" aria-label="{{ t.activity_clear_filters }}" hidden>{{ icon('eraser') }}</button>
+          {% if user.is_admin %}
+          <a class="ib ib-outline" id="activity-export" href="/activity/export" data-tip="{{ t.export_activity }}" aria-label="{{ t.export_activity }}">{{ icon('download') }}</a>
+          {% endif %}
+          <button type="button" class="ib ib-outline" data-refresh="#logs-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        </div>
+      </div>
+      <div class="activity-filter-row">
+        {% if user.is_admin %}
+        <label class="filter-field">
+          <span class="filter-label">{{ t.log_user }}</span>
+          <select id="activity-user" name="user" aria-label="{{ t.activity_filter_user }}">
+            <option value="">{{ t.activity_all_users }}</option>
+            <option value="system">{{ t.log_system }}</option>
+            {% for u in users_list %}
+            <option value="{{ u.id }}" dir="ltr">{{ u.username }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% endif %}
+        <label class="filter-field">
+          <span class="filter-label">{{ t.log_event }}</span>
+          <select id="activity-event" name="event" aria-label="{{ t.activity_filter_event }}" dir="ltr">
+            <option value="">{{ t.activity_all_events }}</option>
+            {% for evt in activity_events %}
+            <option value="{{ evt }}">{{ evt }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="filter-field filter-date">
+          <span class="filter-label">{{ t.activity_date_from }}</span>
+          <input type="date" id="activity-from" name="date_from" aria-label="{{ t.activity_date_from }}" dir="ltr">
+        </label>
+        <label class="filter-field filter-date">
+          <span class="filter-label">{{ t.activity_date_to }}</span>
+          <input type="date" id="activity-to" name="date_to" aria-label="{{ t.activity_date_to }}" dir="ltr">
+        </label>
+      </div>
+    </div>
     <div class="card card-flush">
       <div class="card-head pad">
         <span class="badge-ic tone-info">{{ icon('scroll') }}</span><h2>{{ t.nav_activity }}</h2>
-        {% if user.is_admin %}
-        <a class="ib ib-sm push" href="/activity/export" data-tip="{{ t.export_activity }}" aria-label="{{ t.export_activity }}">{{ icon('download') }}</a>
-        {% endif %}
-        <button type="button" class="ib ib-sm{% if not user.is_admin %} push{% endif %}" data-refresh="#logs-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        {% set act_truncated = logs_total > (logs | length) %}
+        <span class="pill tone-mute mono push" id="activity-count" dir="ltr"{% if act_truncated %} data-tip="{{ t.activity_showing_tip | replace('{shown}', logs | length | num) | replace('{total}', logs_total | num) }}" tabindex="0"{% endif %}>
+          {% if act_truncated %}{{ logs | length | num }} / {{ logs_total | num }}{% else %}{{ logs_total | num }}{% endif %}
+        </span>
       </div>
       <div id="logs-region" class="scroll-x" hx-get="/partials/logs" hx-trigger="refresh">
         {% include "partials/logs.html" %}

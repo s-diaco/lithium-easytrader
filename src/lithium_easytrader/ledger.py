@@ -129,6 +129,11 @@ class OrderRecord:
         return self.quantity * self.price
 
 
+def _escape_like(value: str) -> str:
+    """Escape SQLite LIKE wildcards using backslash as the escape character."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @dataclass(frozen=True, slots=True)
 class AuditLogRecord:
     """Audit event entry stored in SQLite."""
@@ -140,6 +145,7 @@ class AuditLogRecord:
     order_key: str | None
     event: str
     details_json: str | None
+    username: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +320,12 @@ class Ledger:
 
                 CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created
                     ON audit_logs(user_id, id DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_event
+                    ON audit_logs(event);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_logs_level
+                    ON audit_logs(level);
                 """
             )
 
@@ -717,19 +729,97 @@ class Ledger:
                 (user_id, now_iso, level.upper(), order_key, event, details_json),
             )
 
+    @staticmethod
+    def _build_audit_log_where(
+        *,
+        user_id: int | None = None,
+        system_only: bool = False,
+        level: str | None = None,
+        event: str | None = None,
+        query: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_username_search: bool = False,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("a.user_id = ?")
+            params.append(user_id)
+        elif system_only:
+            clauses.append("a.user_id IS NULL")
+
+        clean_level = (level or "").strip().upper()
+        if clean_level == "ERROR":
+            clauses.append("UPPER(a.level) IN ('ERROR', 'CRITICAL')")
+        elif clean_level in ("WARNING", "WARN"):
+            clauses.append("UPPER(a.level) IN ('WARNING', 'WARN')")
+        elif clean_level:
+            clauses.append("UPPER(a.level) = ?")
+            params.append(clean_level)
+
+        clean_event = (event or "").strip()
+        if clean_event:
+            clauses.append("a.event = ?")
+            params.append(clean_event)
+
+        clean_q = (query or "").strip()
+        if clean_q:
+            pattern = f"%{_escape_like(clean_q.lower())}%"
+            search_cols = [
+                "LOWER(a.event) LIKE ? ESCAPE '\\'",
+                "LOWER(COALESCE(a.order_key, '')) LIKE ? ESCAPE '\\'",
+                "LOWER(COALESCE(a.details_json, '')) LIKE ? ESCAPE '\\'",
+            ]
+            if include_username_search:
+                search_cols.append("LOWER(COALESCE(u.username, '')) LIKE ? ESCAPE '\\'")
+            clauses.append(f"({' OR '.join(search_cols)})")
+            params.extend([pattern] * len(search_cols))
+
+        clean_from = (date_from or "").strip()
+        if clean_from:
+            clauses.append("substr(a.created_at, 1, 10) >= ?")
+            params.append(clean_from)
+
+        clean_to = (date_to or "").strip()
+        if clean_to:
+            clauses.append("substr(a.created_at, 1, 10) <= ?")
+            params.append(clean_to)
+
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
     def list_audit_logs(
         self,
         *,
         user_id: int | None = None,
+        system_only: bool = False,
+        level: str | None = None,
+        event: str | None = None,
+        query: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_username_search: bool = False,
         limit: int | None = 100,
     ) -> list[AuditLogRecord]:
         """Newest first. ``limit=None`` returns every matching row (admin export)."""
-        sql = "SELECT * FROM audit_logs"
-        params: list[Any] = []
-        if user_id is not None:
-            sql += " WHERE user_id = ?"
-            params.append(user_id)
-        sql += " ORDER BY id DESC"
+        where_sql, params = self._build_audit_log_where(
+            user_id=user_id,
+            system_only=system_only,
+            level=level,
+            event=event,
+            query=query,
+            date_from=date_from,
+            date_to=date_to,
+            include_username_search=include_username_search,
+        )
+        sql = (
+            "SELECT a.*, u.username AS username "
+            "FROM audit_logs a "
+            "LEFT JOIN users u ON u.id = a.user_id"
+            f"{where_sql} "
+            "ORDER BY a.id DESC"
+        )
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
@@ -744,9 +834,53 @@ class Ledger:
                 order_key=r["order_key"],
                 event=str(r["event"]),
                 details_json=r["details_json"],
+                username=str(r["username"]) if r["username"] is not None else None,
             )
             for r in rows
         ]
+
+    def count_audit_logs(
+        self,
+        *,
+        user_id: int | None = None,
+        system_only: bool = False,
+        level: str | None = None,
+        event: str | None = None,
+        query: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        include_username_search: bool = False,
+    ) -> int:
+        where_sql, params = self._build_audit_log_where(
+            user_id=user_id,
+            system_only=system_only,
+            level=level,
+            event=event,
+            query=query,
+            date_from=date_from,
+            date_to=date_to,
+            include_username_search=include_username_search,
+        )
+        sql = (
+            "SELECT COUNT(*) AS cnt "
+            "FROM audit_logs a "
+            "LEFT JOIN users u ON u.id = a.user_id"
+            f"{where_sql}"
+        )
+        with self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def list_audit_event_names(self, *, user_id: int | None = None) -> list[str]:
+        sql = "SELECT DISTINCT event FROM audit_logs"
+        params: list[Any] = []
+        if user_id is not None:
+            sql += " WHERE user_id = ?"
+            params.append(user_id)
+        sql += " ORDER BY event ASC"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [str(r["event"]) for r in rows]
 
     def get_state(self, key: str, default: str = "") -> str:
         with self._connect() as conn:

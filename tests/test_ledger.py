@@ -491,3 +491,120 @@ def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
             open_click_mode="invalid",
             compensate_broker_clock_offset=False,
         )
+
+
+def test_audit_log_filters_count_usernames_and_events(tmp_path: Path) -> None:
+    db_path = tmp_path / "audit_filters.db"
+    ledger = Ledger(db_path)
+    alice = ledger.create_user("alice", hash_password("AlicePass123!"), role="admin")
+    bob = ledger.create_user("bob", hash_password("BobPass1234!"))
+
+    ledger.add_audit_log(
+        "order_submitted",
+        user_id=alice.id,
+        level="INFO",
+        order_key="ord-1",
+        details={"symbol": "فولاد", "note": "100% fill"},
+    )
+    ledger.add_audit_log(
+        "order_failed",
+        user_id=bob.id,
+        level="ERROR",
+        order_key="ord_2",
+        details={"symbol": "خودرو", "err": "timeout"},
+    )
+    ledger.add_audit_log(
+        "kill_switch_toggled",
+        user_id=bob.id,
+        level="WARNING",
+        details={"active": True},
+    )
+    ledger.add_audit_log(
+        "order_critical",
+        user_id=bob.id,
+        level="CRITICAL",
+        order_key="ord-3",
+    )
+    ledger.add_audit_log(
+        "open_edge_average_ready",
+        user_id=None,
+        level="INFO",
+        details={"source": "oms-server-time"},
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        dates = {
+            "order_submitted": "2026-12-01T08:45:00+03:30",
+            "order_failed": "2026-12-05T08:45:00+03:30",
+            "kill_switch_toggled": "2026-12-10T08:45:00+03:30",
+            "order_critical": "2026-12-12T08:45:00+03:30",
+            "open_edge_average_ready": "2026-12-15T08:45:00+03:30",
+        }
+        for evt, ts in dates.items():
+            conn.execute("UPDATE audit_logs SET created_at = ? WHERE event = ?", (ts, evt))
+        conn.commit()
+
+    all_logs = ledger.list_audit_logs()
+    assert len(all_logs) == 5
+    assert ledger.count_audit_logs() == 5
+    by_event = {row.event: row for row in all_logs}
+    assert by_event["order_submitted"].username == "alice"
+    assert by_event["order_failed"].username == "bob"
+    assert by_event["open_edge_average_ready"].username is None
+
+    # User & system scoping (explicit user_id always wins over system_only)
+    bob_logs = ledger.list_audit_logs(user_id=bob.id)
+    assert len(bob_logs) == 3
+    assert all(row.user_id == bob.id for row in bob_logs)
+    assert ledger.count_audit_logs(user_id=bob.id) == 3
+    assert [r.event for r in ledger.list_audit_logs(system_only=True)] == [
+        "open_edge_average_ready"
+    ]
+    assert len(ledger.list_audit_logs(user_id=bob.id, system_only=True)) == 3
+
+    # Level filtering (including WARN alias and ERROR matching CRITICAL)
+    assert len(ledger.list_audit_logs(level="INFO")) == 2
+    assert [r.event for r in ledger.list_audit_logs(level="WARNING")] == ["kill_switch_toggled"]
+    assert [r.event for r in ledger.list_audit_logs(level="warn")] == ["kill_switch_toggled"]
+    assert {r.event for r in ledger.list_audit_logs(level="ERROR")} == {
+        "order_failed",
+        "order_critical",
+    }
+    assert [r.event for r in ledger.list_audit_logs(level="CRITICAL")] == ["order_critical"]
+
+    # Exact event match
+    assert [r.event for r in ledger.list_audit_logs(event="order_failed")] == ["order_failed"]
+    assert ledger.count_audit_logs(event="order_failed") == 1
+
+    # Query search: case-insensitive ASCII, Persian text, escaped LIKE wildcards, username toggle
+    assert [r.order_key for r in ledger.list_audit_logs(query="ORD-1")] == ["ord-1"]
+    assert [r.order_key for r in ledger.list_audit_logs(query="فولاد")] == ["ord-1"]
+    assert [r.order_key for r in ledger.list_audit_logs(query="100%")] == ["ord-1"]
+    assert [r.order_key for r in ledger.list_audit_logs(query="ord_2")] == ["ord_2"]
+    assert ledger.list_audit_logs(query="alice", include_username_search=False) == []
+    assert [
+        r.event for r in ledger.list_audit_logs(query="alice", include_username_search=True)
+    ] == ["order_submitted"]
+
+    # Date range filtering
+    dated = ledger.list_audit_logs(date_from="2026-12-05", date_to="2026-12-12")
+    assert {r.event for r in dated} == {
+        "order_failed",
+        "kill_switch_toggled",
+        "order_critical",
+    }
+    assert ledger.count_audit_logs(date_from="2026-12-05", date_to="2026-12-12") == 3
+
+    # Event name catalog
+    assert ledger.list_audit_event_names() == [
+        "kill_switch_toggled",
+        "open_edge_average_ready",
+        "order_critical",
+        "order_failed",
+        "order_submitted",
+    ]
+    assert ledger.list_audit_event_names(user_id=bob.id) == [
+        "kill_switch_toggled",
+        "order_critical",
+        "order_failed",
+    ]
