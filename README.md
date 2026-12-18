@@ -1,4 +1,4 @@
-# lithium-easytrader
+# Lithium-EasyTrader
 
 Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control dashboard for **`https://d.easytrader.ir/`**, built to integrate cleanly with a Traefik v3 `selfhost` Docker Compose stack on Ubuntu VPS while keeping its own GitHub repository.
 
