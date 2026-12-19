@@ -232,12 +232,24 @@ def test_settings_open_click_mode_defaults_and_normalization(
 
 def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OPEN_CLICK_LEAD_ENABLED", raising=False)
+    monkeypatch.delenv("OPEN_CLICK_LEAD_ESTIMATOR", raising=False)
+    monkeypatch.delenv("OPEN_CLICK_LEAD_INCLUDE_ONE_WAY", raising=False)
     defaults = Settings()
     assert defaults.open_click_lead_enabled is False
     assert defaults.open_click_lead_probes == 3
     assert defaults.open_click_lead_safety_margin_ms == 15
     assert defaults.open_click_lead_max_ms == 500
     assert defaults.open_click_lead_guard_s == 15
+    assert defaults.open_click_lead_estimator == "min"
+    assert defaults.open_click_lead_include_one_way is False
+
+    assert Settings(open_click_lead_estimator="  MEDIAN ").open_click_lead_estimator == "median"
+    assert Settings(open_click_lead_estimator="  ").open_click_lead_estimator == "min"
+    assert (
+        Settings.model_validate({"open_click_lead_estimator": None}).open_click_lead_estimator
+        == "min"
+    )
+    assert Settings(open_click_lead_include_one_way=True).open_click_lead_include_one_way is True
 
     with pytest.raises(ValidationError):
         Settings(open_click_lead_probes=1)
@@ -245,4 +257,6 @@ def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.Monkey
         Settings(open_click_lead_max_ms=20)
     with pytest.raises(ValidationError):
         Settings(open_click_lead_guard_s=2)
+    with pytest.raises(ValidationError):
+        Settings(open_click_lead_estimator="mean")
 

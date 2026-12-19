@@ -203,6 +203,12 @@ class AppServices:
             self.settings.open_click_lead_safety_margin_ms = runtime_exec[
                 "open_click_lead_safety_margin_ms"
             ]
+        if "open_click_lead_estimator" in runtime_exec:
+            self.settings.open_click_lead_estimator = runtime_exec["open_click_lead_estimator"]
+        if "open_click_lead_include_one_way" in runtime_exec:
+            self.settings.open_click_lead_include_one_way = runtime_exec[
+                "open_click_lead_include_one_way"
+            ]
         if self.settings.open_click_mode != "in_page":
             self.settings.open_click_lead_enabled = False
         bootstrap_user = self.ledger.bootstrap_env_admin(
@@ -1523,6 +1529,8 @@ def create_app(
         compensate_broker_clock_offset: str | None = Form(None),
         open_click_lead_enabled: str | None = Form(None),
         open_click_lead_safety_margin_ms: str | None = Form(None),
+        open_click_lead_estimator: str | None = Form(None),
+        open_click_lead_include_one_way: str | None = Form(None),
     ) -> Response:
         """Persist runtime execution timing controls."""
         lang = _request_lang(request)
@@ -1596,16 +1604,46 @@ def create_app(
                     )
                 return RedirectResponse(url="/#diag", status_code=303)
 
+        if open_click_lead_estimator is None:
+            chosen_estimator = services.settings.open_click_lead_estimator
+        else:
+            est_clean = open_click_lead_estimator.strip().lower()
+            if est_clean not in ("min", "median"):
+                flash = ("error", format_text(lang, "flash_exec_estimator_invalid"))
+                if _is_htmx(request):
+                    return templates.TemplateResponse(
+                        request,
+                        "partials/status.html",
+                        dashboard_context(request, user, flash=flash),
+                        status_code=422,
+                    )
+                return RedirectResponse(url="/#diag", status_code=303)
+            chosen_estimator = est_clean  # type: ignore[assignment]
+
+        if open_click_lead_include_one_way is None:
+            include_one_way = services.settings.open_click_lead_include_one_way
+        else:
+            include_one_way = open_click_lead_include_one_way.strip().lower() in (
+                "true",
+                "1",
+                "on",
+                "yes",
+            )
+
         services.ledger.set_runtime_execution_settings(
             open_click_mode=chosen_mode,
             compensate_broker_clock_offset=comp,
             open_click_lead_enabled=lead_enabled,
             open_click_lead_safety_margin_ms=margin_ms,
+            open_click_lead_estimator=chosen_estimator,
+            open_click_lead_include_one_way=include_one_way,
         )
         services.settings.open_click_mode = chosen_mode
         services.settings.compensate_broker_clock_offset = comp
         services.settings.open_click_lead_enabled = lead_enabled
         services.settings.open_click_lead_safety_margin_ms = margin_ms
+        services.settings.open_click_lead_estimator = chosen_estimator
+        services.settings.open_click_lead_include_one_way = include_one_way
         services.scheduler.notify_changed()
         services.ledger.add_audit_log(
             "execution_settings_updated",
@@ -1617,6 +1655,8 @@ def create_app(
                 "compensate_broker_clock_offset": comp,
                 "open_click_lead_enabled": lead_enabled,
                 "open_click_lead_safety_margin_ms": margin_ms,
+                "open_click_lead_estimator": chosen_estimator,
+                "open_click_lead_include_one_way": include_one_way,
             },
         )
         flash = ("success", format_text(lang, "flash_exec_settings_saved"))

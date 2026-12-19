@@ -227,8 +227,8 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     ),
     "safety_click_lead": ("Pre-open click lead", "پیش‌اندازی کلیک گشایش"),
     "diag_click_lead_hint": (
-        "Opt-in: pre-08:45 sampling measures click-to-send latency in-page and shifts the 08:45 click earlier by min(warm) minus margin.",
-        "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه منهای حاشیه جلو می‌اندازد.",
+        "Opt-in: pre-08:45 sampling measures click-to-send latency in-page and shifts the 08:45 click earlier by min/median(warm) minus margin.",
+        "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه/میانه منهای حاشیه جلو می‌اندازد.",
     ),
     "diag_click_lead_requires_in_page": (
         "Disabled — requires Single in-page timer mode.",
@@ -236,8 +236,20 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     ),
     "safety_click_lead_margin": ("Click lead safety margin", "حاشیه ایمنی پیش‌اندازی کلیک"),
     "diag_click_lead_margin_hint": (
-        "Subtracted from min warm click-to-send latency (0–200 ms; default 15 ms) to guard against early 8701 rejections.",
-        "برای جلوگیری از خطای زودهنگام ۸۷۰۱ از کمینه تأخیر گرم کم می‌شود (۰ تا ۲۰۰ میلی‌ثانیه؛ پیش‌فرض ۱۵).",
+        "Subtracted from estimated warm click-to-send latency (0–200 ms; default 15 ms) to guard against early 8701 rejections.",
+        "برای جلوگیری از خطای زودهنگام ۸۷۰۱ از تأخیر گرم برآوردشده کم می‌شود (۰ تا ۲۰۰ میلی‌ثانیه؛ پیش‌فرض ۱۵).",
+    ),
+    "safety_click_lead_estimator": ("Click lead estimator", "برآوردگر پیش‌اندازی کلیک"),
+    "click_lead_est_min": ("Min (conservative)", "کمینه (محافظه‌کارانه)"),
+    "click_lead_est_median": ("Median (tighter)", "میانه (نزدیک‌تر به گشایش)"),
+    "diag_click_lead_estimator_hint": (
+        "Choose min(warm) to minimize early 8701 risk or median(warm) to reduce late-open shortfall.",
+        "کمینه برای کمترین ریسک ۸۷۰۱ یا میانه برای کاهش تأخیر پس از گشایش.",
+    ),
+    "safety_click_lead_one_way": ("Include one-way RTT lead", "افزودن تأخیر یک‌طرفه شبکه"),
+    "diag_click_lead_one_way_hint": (
+        "Adds half of measured pre-open RTT (capped at 50 ms) to the click-to-send lead.",
+        "نیمی از RTT اندازه‌گیری‌شده پیش از گشایش (حداکثر ۵۰ میلی‌ثانیه) به پیش‌اندازی اضافه می‌شود.",
     ),
     "safety_cap": ("Default value cap", "سقف پیش‌فرض ارزش"),
     "safety_pacing": ("Same-symbol pacing", "فاصله سفارش‌های هم‌نماد"),

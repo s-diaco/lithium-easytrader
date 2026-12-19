@@ -481,6 +481,29 @@ def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
                 open_click_lead_safety_margin_ms=bad_margin,
             )
 
+    final_ledger.set_runtime_execution_settings(
+        open_click_mode="in_page",
+        compensate_broker_clock_offset=True,
+        open_click_lead_enabled=True,
+        open_click_lead_safety_margin_ms=10,
+        open_click_lead_estimator="MEDIAN",
+        open_click_lead_include_one_way=True,
+    )
+    assert Ledger(db_path).get_runtime_execution_settings() == {
+        "open_click_mode": "in_page",
+        "compensate_broker_clock_offset": True,
+        "open_click_lead_enabled": True,
+        "open_click_lead_safety_margin_ms": 10,
+        "open_click_lead_estimator": "median",
+        "open_click_lead_include_one_way": True,
+    }
+    with pytest.raises(ValueError, match="open_click_lead_estimator"):
+        reopened.set_runtime_execution_settings(
+            open_click_mode="in_page",
+            compensate_broker_clock_offset=False,
+            open_click_lead_estimator="mean",
+        )
+
     with pytest.raises(ValueError, match="open_click_mode"):
         reopened.set_runtime_execution_settings(
             open_click_mode="pair",

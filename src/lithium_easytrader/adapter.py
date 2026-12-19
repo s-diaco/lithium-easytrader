@@ -24,7 +24,7 @@ from playwright.async_api import Locator, Page
 from .config import SelectorsConfig
 from .ledger import OrderRecord
 from .outcomes import OutcomeMonitor
-from .timeutil import now_tehran
+from .timeutil import average_edge_samples, filter_edge_samples, now_tehran
 
 logger = logging.getLogger(__name__)
 _API_OUTCOMES: ContextVar[_ApiOutcomeBuffer | None] = ContextVar(
@@ -34,7 +34,10 @@ _API_CURSOR: ContextVar[int] = ContextVar("api_outcomes_cursor", default=0)
 
 # Opening click runs inside the page against an absolute wall-clock epoch ms
 # target so Python->Chromium CDP IPC transit time does not shift dispatch late.
+# Wakes setTimeout slightly early and finishes the last <= 5ms with a bounded spin.
 IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
+    const SPIN_LEAD_MS = 5;
+    const MAX_SPIN_MS = 12;
     const origin = performance.now();
     const targetNum = Number(targetEpochMs);
     const delay = Number.isFinite(targetNum) ? Math.max(0, targetNum - Date.now()) : 0;
@@ -42,16 +45,24 @@ IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
     let rearm = 0;
     const fire = () => {
         const rem = target - performance.now();
-        if (rem > 0 && rearm < 10) {
+        if (rem > SPIN_LEAD_MS && rearm < 10) {
             rearm += 1;
-            setTimeout(fire, rem);
+            setTimeout(fire, Math.max(0, rem - SPIN_LEAD_MS));
             return;
         }
         const wallRem = Number.isFinite(targetNum) ? targetNum - Date.now() : 0;
-        if (wallRem > 0 && rearm < 10) {
+        if (wallRem > SPIN_LEAD_MS && rearm < 10) {
             rearm += 1;
-            setTimeout(fire, wallRem);
+            setTimeout(fire, Math.max(0, wallRem - SPIN_LEAD_MS));
             return;
+        }
+        if (rem > 0 || wallRem > 0) {
+            const spinDeadline = performance.now() + MAX_SPIN_MS;
+            while (performance.now() < spinDeadline) {
+                const monoDone = performance.now() >= target;
+                const wallDone = !Number.isFinite(targetNum) || Date.now() >= targetNum;
+                if (monoDone && wallDone) break;
+            }
         }
         const started = performance.now();
         const started_epoch_ms = Date.now();
@@ -91,8 +102,72 @@ IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
             },
         });
     };
-    setTimeout(fire, delay);
+    setTimeout(fire, Math.max(0, delay - SPIN_LEAD_MS));
 })"""
+
+# Warm authenticated OMS server-time probe + HTTP/2/SW keep-alive executed in-page.
+# Avoid cache-control/pragma headers so CORS preflights are not re-triggered.
+IN_PAGE_OMS_CLOCK_PROBE_JS = """async ({ baseUrl, count, intervalMs }) => {
+    const cleanBase = String(baseUrl || '').replace(/\\/+$/, '');
+    const total = Math.max(1, Number(count) || 1);
+    const spacing = Math.max(0, Number(intervalMs) || 0);
+    const samples = [];
+    for (let i = 0; i < total; i++) {
+        if (i > 0 && spacing > 0) {
+            await new Promise((r) => setTimeout(r, spacing));
+        }
+        const t0Wall = Date.now();
+        const t0Perf = performance.now();
+        let status = null;
+        let rttMs = null;
+        let offsetMs = null;
+        let error = null;
+        let fatal = false;
+        try {
+            const resp = await fetch(`${cleanBase}/${t0Wall}`, {
+                method: 'GET',
+                credentials: 'include',
+                headers: { Accept: 'application/json' },
+            });
+            rttMs = performance.now() - t0Perf;
+            status = resp.status;
+            if (!resp.ok) {
+                error = `http_${resp.status}`;
+                if (resp.status === 401 || resp.status === 403 || resp.status === 404) {
+                    fatal = true;
+                }
+            } else {
+                const payload = await resp.json();
+                const serverTs = payload && typeof payload === 'object'
+                    ? Number(payload.serverTimestamp)
+                    : NaN;
+                if (Number.isFinite(serverTs) && serverTs > 1500000000000) {
+                    offsetMs = serverTs - (t0Wall + rttMs / 2.0);
+                } else {
+                    error = 'invalid_server_timestamp';
+                }
+            }
+        } catch (err) {
+            rttMs = performance.now() - t0Perf;
+            error = err && err.name ? String(err.name) : 'fetch_error';
+            fatal = true;
+        }
+        const entry = {
+            index: i,
+            status,
+            rtt_ms: Number.isFinite(rttMs) ? Number(rttMs.toFixed(2)) : null,
+            offset_ms: Number.isFinite(offsetMs) ? Number(offsetMs.toFixed(2)) : null,
+        };
+        if (error) {
+            entry.error = String(error).slice(0, 120);
+        }
+        samples.push(entry);
+        if (fatal) {
+            break;
+        }
+    }
+    return samples;
+}"""
 
 
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -246,6 +321,22 @@ class ClickToSendMeasurement:
     abort_reason: str | None = None
     refreshed_screenshot: str | None = None
     details: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class OmsClockProbeResult:
+    """Result of warm authenticated in-page OMS server-time probe or keep-alive."""
+
+    ok: bool
+    keepalive_only: bool = False
+    offset_ms: float | None = None
+    rtt_ms: float | None = None
+    probes_attempted: int = 0
+    probes_valid: int = 0
+    probes_kept: int = 0
+    probes_dropped: int = 0
+    samples: tuple[dict[str, object], ...] = ()
+    reason: str | None = None
 
 
 def _reconstruct_in_page_click_timing(
@@ -455,22 +546,37 @@ class _ApiOutcomeBuffer:
         self.next_seq = 0
         self.first_click_cursor: int | None = None
         self.req_seq: dict[int, int] = {}
+        self.inflight_seqs: set[int] = set()
+        self.settled_seqs: set[int] = set()
+        self.ambiguous_seqs: set[int] = set()
+        self.failed_network_seqs: set[int] = set()
         self.entries: list[_ApiOutcomeEntry] = []
         self.last_match: _ApiOutcomeMatch | None = None
 
     def mark(self) -> int:
         return self.next_seq
 
-    def alloc_seq(self, req_key: int | None = None) -> int:
+    def alloc_seq(self, req_key: int | None = None, *, track_inflight: bool = False) -> int:
         self.next_seq += 1
         if req_key is not None:
             self.req_seq[req_key] = self.next_seq
+        if track_inflight:
+            self.inflight_seqs.add(self.next_seq)
         return self.next_seq
 
     def seq_for_response(self, req_key: int | None) -> int:
         if req_key is not None and req_key in self.req_seq:
             return self.req_seq[req_key]
         return self.alloc_seq(req_key)
+
+    def has_inflight(self, after_cursor: int) -> bool:
+        return any(seq > after_cursor for seq in self.inflight_seqs)
+
+    def has_ambiguous(self, after_cursor: int) -> bool:
+        return any(seq > after_cursor for seq in self.ambiguous_seqs)
+
+    def has_network_failure(self, after_cursor: int) -> bool:
+        return any(seq > after_cursor for seq in self.failed_network_seqs)
 
     def record(
         self,
@@ -480,6 +586,8 @@ class _ApiOutcomeBuffer:
         selector: str,
         text: str,
     ) -> None:
+        self.inflight_seqs.discard(seq)
+        self.settled_seqs.add(seq)
         observed_ms = round((time.perf_counter() - self.started_mono) * 1000.0, 2)
         self.entries.append(
             _ApiOutcomeEntry(
@@ -492,6 +600,27 @@ class _ApiOutcomeBuffer:
         )
         if len(self.entries) > 64:
             self.entries = self.entries[-64:]
+        self.version += 1
+        self.event.set()
+
+    def finish_seq(
+        self,
+        seq: int,
+        *,
+        status: Literal["SUBMITTED", "FAILED"] | None = None,
+        selector: str = "",
+        text: str = "",
+        network_failed: bool = False,
+    ) -> None:
+        if status in ("SUBMITTED", "FAILED"):
+            self.record(seq=seq, status=status, selector=selector, text=text)
+            return
+        self.inflight_seqs.discard(seq)
+        self.settled_seqs.add(seq)
+        if network_failed:
+            self.failed_network_seqs.add(seq)
+        else:
+            self.ambiguous_seqs.add(seq)
         self.version += 1
         self.event.set()
 
@@ -1094,6 +1223,172 @@ class EasyTraderAdapter:
         _, submit_loc = await self._find_first(page, self.selectors.submit_button, timeout_ms=2000)
         return submit_loc
 
+    async def probe_in_page_oms_clock(
+        self,
+        page: Page,
+        server_time_url: str,
+        *,
+        probe_count: int = 4,
+        warmup: bool = True,
+        interval_ms: int = 60,
+        timeout_s: float = 2.5,
+    ) -> OmsClockProbeResult:
+        """Run warm authenticated in-page GET /server-time probes and keep the connection hot."""
+        if not callable(getattr(page, "evaluate", None)):
+            return OmsClockProbeResult(ok=False, reason="page_evaluate_unavailable")
+        clean_url = server_time_url.strip().rstrip("/")
+        if not clean_url:
+            return OmsClockProbeResult(ok=False, reason="server_time_url_empty")
+
+        keepalive_only = (not warmup) and probe_count <= 1
+        total_count = 1 if keepalive_only else (1 if warmup else 0) + max(2, probe_count)
+        try:
+            async with asyncio.timeout(max(0.2, timeout_s)):
+                raw_samples = await page.evaluate(
+                    IN_PAGE_OMS_CLOCK_PROBE_JS,
+                    {
+                        "baseUrl": clean_url,
+                        "count": total_count,
+                        "intervalMs": max(0, interval_ms),
+                    },
+                )
+        except TimeoutError:
+            return OmsClockProbeResult(
+                ok=False,
+                keepalive_only=keepalive_only,
+                probes_attempted=total_count,
+                reason="timeout",
+            )
+        except Exception as exc:
+            return OmsClockProbeResult(
+                ok=False,
+                keepalive_only=keepalive_only,
+                probes_attempted=total_count,
+                reason=f"evaluate_error:{type(exc).__name__}",
+            )
+
+        if not isinstance(raw_samples, list):
+            return OmsClockProbeResult(
+                ok=False,
+                keepalive_only=keepalive_only,
+                probes_attempted=total_count,
+                reason="invalid_payload",
+            )
+
+        sanitized: list[dict[str, object]] = []
+        first_error: str | None = None
+        for idx, item in enumerate(raw_samples[:total_count]):
+            if not isinstance(item, dict):
+                continue
+            raw_idx = item.get("index", idx)
+            sample_idx = (
+                int(raw_idx)
+                if isinstance(raw_idx, (int, float)) and not isinstance(raw_idx, bool)
+                else idx
+            )
+            raw_status = item.get("status")
+            status_val = (
+                int(raw_status)
+                if isinstance(raw_status, (int, float)) and not isinstance(raw_status, bool)
+                else None
+            )
+            raw_rtt = item.get("rtt_ms")
+            rtt_val = (
+                round(float(raw_rtt), 2)
+                if isinstance(raw_rtt, (int, float))
+                and not isinstance(raw_rtt, bool)
+                and math.isfinite(float(raw_rtt))
+                else None
+            )
+            raw_off = item.get("offset_ms")
+            off_val = (
+                round(float(raw_off), 2)
+                if isinstance(raw_off, (int, float))
+                and not isinstance(raw_off, bool)
+                and math.isfinite(float(raw_off))
+                else None
+            )
+            entry: dict[str, object] = {
+                "index": sample_idx,
+                "status": status_val,
+                "rtt_ms": rtt_val,
+                "offset_ms": off_val,
+            }
+            raw_err = item.get("error")
+            if isinstance(raw_err, str) and raw_err.strip():
+                err_clean = raw_err.strip()[:120]
+                entry["error"] = err_clean
+                if first_error is None:
+                    first_error = err_clean
+            sanitized.append(entry)
+
+        if keepalive_only:
+            first = sanitized[0] if sanitized else None
+            if (
+                first is not None
+                and first.get("status") == 200
+                and isinstance(first.get("rtt_ms"), (int, float))
+                and float(first["rtt_ms"]) > 0
+            ):
+                off_raw = first.get("offset_ms")
+                off_num = float(off_raw) if isinstance(off_raw, (int, float)) else None
+                return OmsClockProbeResult(
+                    ok=True,
+                    keepalive_only=True,
+                    offset_ms=off_num,
+                    rtt_ms=float(first["rtt_ms"]),
+                    probes_attempted=1,
+                    probes_valid=1,
+                    samples=tuple(sanitized),
+                )
+            return OmsClockProbeResult(
+                ok=False,
+                keepalive_only=True,
+                probes_attempted=1,
+                probes_valid=0,
+                samples=tuple(sanitized),
+                reason=first_error or "keepalive_failed",
+            )
+
+        readings: list[tuple[float, float]] = []
+        for entry in sanitized:
+            if warmup and int(entry["index"]) == 0:
+                continue
+            off_raw = entry.get("offset_ms")
+            rtt_raw = entry.get("rtt_ms")
+            if (
+                entry.get("status") == 200
+                and isinstance(off_raw, (int, float))
+                and isinstance(rtt_raw, (int, float))
+                and float(rtt_raw) > 0
+            ):
+                readings.append((float(off_raw), float(rtt_raw)))
+
+        kept = filter_edge_samples(readings)
+        averaged = average_edge_samples(readings)
+        if averaged is None or len(kept) < 2:
+            return OmsClockProbeResult(
+                ok=False,
+                keepalive_only=False,
+                probes_attempted=len(sanitized) or total_count,
+                probes_valid=len(readings),
+                probes_kept=len(kept),
+                probes_dropped=max(0, len(readings) - len(kept)),
+                samples=tuple(sanitized),
+                reason=first_error or "insufficient_warm_samples",
+            )
+        return OmsClockProbeResult(
+            ok=True,
+            keepalive_only=False,
+            offset_ms=round(averaged[0], 2),
+            rtt_ms=round(averaged[1], 2),
+            probes_attempted=len(sanitized) or total_count,
+            probes_valid=len(readings),
+            probes_kept=len(kept),
+            probes_dropped=len(readings) - len(kept),
+            samples=tuple(sanitized),
+        )
+
     async def measure_click_to_send(
         self,
         page: Page,
@@ -1684,28 +1979,36 @@ class EasyTraderAdapter:
             status_code: int | None,
             req_seq: int,
         ) -> None:
-            raw_payload: object = None
-            json_fn = getattr(resp_obj, "json", None)
-            if callable(json_fn):
-                try:
-                    raw_coro = json_fn()
-                    raw_payload = (
-                        await asyncio.wait_for(raw_coro, timeout=0.5)
-                        if inspect.isawaitable(raw_coro)
-                        else raw_coro
+            parsed_status: Literal["SUBMITTED", "FAILED"] | None = None
+            parsed_selector = ""
+            parsed_text = ""
+            try:
+                raw_payload: object = None
+                json_fn = getattr(resp_obj, "json", None)
+                if callable(json_fn):
+                    try:
+                        raw_coro = json_fn()
+                        raw_payload = (
+                            await asyncio.wait_for(raw_coro, timeout=0.5)
+                            if inspect.isawaitable(raw_coro)
+                            else raw_coro
+                        )
+                    except Exception:
+                        raw_payload = None
+                parsed = _parse_oms_order_payload(raw_payload, status_code=status_code)
+                if target_entry is not None and parsed.api_summary:
+                    target_entry.update(parsed.api_summary)
+                parsed_status = parsed.status
+                parsed_selector = parsed.selector
+                parsed_text = parsed.text
+            finally:
+                if parsed_status in ("SUBMITTED", "FAILED") or req_seq not in api_buf.settled_seqs:
+                    api_buf.finish_seq(
+                        req_seq,
+                        status=parsed_status,
+                        selector=parsed_selector,
+                        text=parsed_text,
                     )
-                except Exception:
-                    raw_payload = None
-            parsed = _parse_oms_order_payload(raw_payload, status_code=status_code)
-            if target_entry is not None and parsed.api_summary:
-                target_entry.update(parsed.api_summary)
-            if parsed.status is not None:
-                api_buf.record(
-                    seq=req_seq,
-                    status=parsed.status,
-                    selector=parsed.selector,
-                    text=parsed.text,
-                )
 
         def _on_request(req: object) -> None:
             with suppress(Exception):
@@ -1714,7 +2017,7 @@ class EasyTraderAdapter:
                     return
                 parsed = urlparse(str(getattr(req, "url", "") or ""))
                 if method == "POST" and ORDER_API_PATH_RE.search(parsed.path):
-                    api_buf.alloc_seq(id(req))
+                    api_buf.alloc_seq(id(req), track_inflight=True)
                 if len(http_events) >= 16:
                     return
                 now_mono = time.perf_counter()
@@ -1731,6 +2034,25 @@ class EasyTraderAdapter:
                 }
                 http_events.append(entry)
                 req_map[id(req)] = (entry, now_mono)
+
+        def _on_request_failed(req: object) -> None:
+            with suppress(Exception):
+                method = str(getattr(req, "method", "") or "").upper()
+                if method != "POST":
+                    return
+                parsed = urlparse(str(getattr(req, "url", "") or ""))
+                if not ORDER_API_PATH_RE.search(parsed.path):
+                    return
+                raw_failure = getattr(req, "failure", None)
+                fail_text = (
+                    _clean_oms_text(str(raw_failure), limit=120) if raw_failure else "failed"
+                )
+                matched = req_map.get(id(req))
+                if matched is not None:
+                    matched[0]["request_failed"] = fail_text
+                req_seq = api_buf.req_seq.get(id(req))
+                if req_seq is not None and req_seq not in api_buf.settled_seqs:
+                    api_buf.finish_seq(req_seq, network_failed=True)
 
         def _on_response(resp: object) -> None:
             with suppress(Exception):
@@ -1802,6 +2124,7 @@ class EasyTraderAdapter:
             ):
                 with suppress(Exception):
                     page.on("request", _on_request)
+                    page.on("requestfailed", _on_request_failed)
                     page.on("response", _on_response)
                     listeners_attached = True
             outcome = await self._execute_prepared_order(
@@ -1843,6 +2166,8 @@ class EasyTraderAdapter:
             if listeners_attached:
                 with suppress(Exception):
                     page.remove_listener("request", _on_request)
+                with suppress(Exception):
+                    page.remove_listener("requestfailed", _on_request_failed)
                 with suppress(Exception):
                     page.remove_listener("response", _on_response)
             for task in list(pending_api_tasks):
@@ -1931,6 +2256,7 @@ class EasyTraderAdapter:
         )
 
         api_buf = _API_OUTCOMES.get()
+        prev_attempt_api_cursor = 0
         decided_status: Literal["SUBMITTED", "FAILED"] | None = None
         decided_sel = ""
         saw_failed = False
@@ -1945,6 +2271,44 @@ class EasyTraderAdapter:
             for task in tasks:
                 with suppress(asyncio.CancelledError):
                     await task
+
+        async def _wait_for_inflight_order_post(
+            timing: AttemptTiming, after_cursor: int
+        ) -> Literal["clear", "decided", "unresolved", "ambiguous", "aborted"]:
+            nonlocal decided_status, decided_sel
+            if api_buf is None:
+                return "clear"
+            while api_buf.has_inflight(after_cursor) and decided_status is None:
+                remaining_s = retry_deadline - time.perf_counter()
+                if remaining_s <= 0:
+                    return "unresolved"
+                if should_continue is not None and not await should_continue():
+                    return "aborted"
+                since_ver = api_buf.version
+                if not api_buf.has_inflight(after_cursor) or decided_status is not None:
+                    break
+                with _timed_phase(timing, "inflight_wait"), suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        api_buf.wait_update(since_ver),
+                        timeout=min(remaining_s, 0.25),
+                    )
+            if api_buf.evaluate(after_cursor) is not None and poll_tasks:
+                active_polls = [t for t in poll_tasks if not t.done()]
+                if active_polls:
+                    wait_poll_s = min(0.25, max(0.05, retry_deadline - time.perf_counter()))
+                    await asyncio.wait(active_polls, timeout=wait_poll_s)
+            if decided_status is not None:
+                return "decided"
+            api_eval = api_buf.evaluate(after_cursor)
+            if api_eval is not None and api_eval[0][0] == "SUBMITTED":
+                decided_status = "SUBMITTED"
+                decided_sel = api_eval[0][1]
+                return "decided"
+            if api_buf.has_inflight(after_cursor):
+                return "unresolved"
+            if api_buf.has_ambiguous(after_cursor) or api_buf.has_network_failure(after_cursor):
+                return "ambiguous"
+            return "clear"
 
         async def run_poll(
             click_num: int,
@@ -2203,6 +2567,7 @@ class EasyTraderAdapter:
                             try:
                                 timing.click_calls.append(click_timing)
                                 clicks_sent += 1
+                                prev_attempt_api_cursor = click_api_cursor
                                 retry_deadline = fire_mono + retry_window_ms / 1000.0
                                 last_click_mono = time.perf_counter()
                                 trace.previous_click_mono = last_click_mono
@@ -2279,6 +2644,16 @@ class EasyTraderAdapter:
                     with _timed_phase(timing, "retry_guard"):
                         keep_going = should_continue is None or await should_continue()
                     if not keep_going:
+                        if api_buf is not None and (
+                            api_buf.has_inflight(prev_attempt_api_cursor)
+                            or api_buf.has_ambiguous(prev_attempt_api_cursor)
+                            or api_buf.has_network_failure(prev_attempt_api_cursor)
+                        ):
+                            if not timing.click_calls:
+                                trace.attempts.pop()
+                            if trace.attempts:
+                                trace.attempts[-1].retry_stop_reason = "retry_aborted_inflight"
+                            break
                         await cancel_poll()
                         shot = await capture(self._order_shot_prefix(order, "aborted"))
                         return SubmitOutcome(
@@ -2291,10 +2666,49 @@ class EasyTraderAdapter:
                         if not timing.click_calls:
                             trace.attempts.pop()
                         break
+                    if api_buf is not None and (
+                        api_buf.has_inflight(prev_attempt_api_cursor)
+                        or api_buf.has_ambiguous(prev_attempt_api_cursor)
+                        or api_buf.has_network_failure(prev_attempt_api_cursor)
+                    ):
+                        inflight_state = await _wait_for_inflight_order_post(
+                            timing, prev_attempt_api_cursor
+                        )
+                        if inflight_state == "decided":
+                            if not timing.click_calls:
+                                trace.attempts.pop()
+                            break
+                        if inflight_state != "clear":
+                            still_uncertain = (
+                                api_buf.has_inflight(prev_attempt_api_cursor)
+                                or api_buf.has_ambiguous(prev_attempt_api_cursor)
+                                or api_buf.has_network_failure(prev_attempt_api_cursor)
+                            )
+                            if inflight_state == "aborted" and not still_uncertain:
+                                await cancel_poll()
+                                shot = await capture(self._order_shot_prefix(order, "aborted"))
+                                return SubmitOutcome(
+                                    status="FAILED",
+                                    detail=(
+                                        f"Retry aborted before attempt {attempt}: {last_err_detail}"
+                                    ),
+                                    screenshot_name=shot,
+                                    attempts=clicks_sent,
+                                )
+                            stop_map = {
+                                "unresolved": "inflight_order_post_unresolved",
+                                "ambiguous": "ambiguous_order_post_response",
+                                "aborted": "retry_aborted_inflight",
+                            }
+                            if not timing.click_calls:
+                                trace.attempts.pop()
+                            if trace.attempts:
+                                trace.attempts[-1].retry_stop_reason = stop_map[inflight_state]
+                            break
                     if page not in self._monitors:
                         with _timed_phase(timing, "mark_stale_indicators"):
                             await self._mark_visible_indicators(page, all_indicators)
-                    # Interval-only wait — do not await broker poll before the next click.
+                    # Interval-only wait when no prior POST is in flight or ambiguous.
                     if acquire_submit_slot is None and last_click_mono is not None:
                         wait_s = (retry_interval_ms / 1000.0) - (
                             time.perf_counter() - last_click_mono
@@ -2308,6 +2722,8 @@ class EasyTraderAdapter:
                         break
 
                 click_api_cursor = api_buf.mark() if api_buf is not None else 0
+                halt_retries_for_inflight = False
+                halt_reason = ""
 
                 def _mark_click_cursor() -> None:
                     nonlocal click_api_cursor
@@ -2316,7 +2732,12 @@ class EasyTraderAdapter:
                         if api_buf.first_click_cursor is None:
                             api_buf.first_click_cursor = click_api_cursor
 
-                async def before_click(attempt=attempt, timing=timing) -> bool:
+                async def before_click(
+                    attempt=attempt,
+                    timing=timing,
+                    prev_cursor=prev_attempt_api_cursor,
+                ) -> bool:
+                    nonlocal halt_retries_for_inflight, halt_reason
                     if decided_status is not None:
                         timing.reason = "outcome_decided"
                         return False
@@ -2347,12 +2768,55 @@ class EasyTraderAdapter:
                         else ""
                     )
                     if not allowed or remaining <= 0:
+                        if api_buf is not None and (
+                            api_buf.has_inflight(prev_cursor)
+                            or api_buf.has_ambiguous(prev_cursor)
+                            or api_buf.has_network_failure(prev_cursor)
+                        ):
+                            halt_retries_for_inflight = True
+                            halt_reason = (
+                                "retry_aborted_inflight"
+                                if not allowed
+                                else (
+                                    "inflight_order_post_unresolved"
+                                    if api_buf.has_inflight(prev_cursor)
+                                    else "ambiguous_order_post_response"
+                                )
+                            )
+                            timing.reason = halt_reason
                         return False
                     # Let an in-flight poll observe a fast toast before we abandon it.
                     await asyncio.sleep(0)
                     if decided_status is not None:
                         timing.reason = "outcome_decided"
                         return False
+                    if api_buf is not None and (
+                        api_buf.has_inflight(prev_cursor)
+                        or api_buf.has_ambiguous(prev_cursor)
+                        or api_buf.has_network_failure(prev_cursor)
+                    ):
+                        inflight_state = await _wait_for_inflight_order_post(timing, prev_cursor)
+                        if inflight_state == "decided":
+                            timing.reason = "outcome_decided"
+                            return False
+                        if inflight_state != "clear":
+                            stop_map = {
+                                "unresolved": "inflight_order_post_unresolved",
+                                "ambiguous": "ambiguous_order_post_response",
+                                "aborted": "retry_aborted_inflight",
+                            }
+                            halt_retries_for_inflight = True
+                            halt_reason = stop_map[inflight_state]
+                            timing.reason = halt_reason
+                            return False
+                        allowed = should_continue is None or await should_continue()
+                        remaining = (retry_deadline - time.perf_counter()) * 1000
+                        timing.retry_window_remaining_ms = round(remaining, 3)
+                        if not allowed or remaining <= 0:
+                            timing.reason = (
+                                "retry_aborted" if not allowed else "retry_window_expired"
+                            )
+                            return False
                     # Pacing is done; abandon a slow/UNKNOWN poll so it cannot block this click.
                     await cancel_poll()
                     _mark_click_cursor()
@@ -2374,6 +2838,12 @@ class EasyTraderAdapter:
                             if not timing.click_calls:
                                 trace.attempts.pop()
                             break
+                        if halt_retries_for_inflight:
+                            if not timing.click_calls:
+                                trace.attempts.pop()
+                            if trace.attempts:
+                                trace.attempts[-1].retry_stop_reason = halt_reason
+                            break
                         await cancel_poll()
                         shot = await capture(self._order_shot_prefix(order, "submit_missing"))
                         detail = timing.reason or (
@@ -2392,6 +2862,7 @@ class EasyTraderAdapter:
                         )
 
                     clicks_sent += 1
+                    prev_attempt_api_cursor = click_api_cursor
                     last_click_mono = time.perf_counter()
 
                     with _timed_phase(timing, "confirmation"):

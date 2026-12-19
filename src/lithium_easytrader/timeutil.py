@@ -107,7 +107,7 @@ def average_edge_samples(samples: list[tuple[float, float]]) -> tuple[float, flo
 
 @dataclass(frozen=True, slots=True)
 class ClickToSendLeadEstimate:
-    """Conservative click-to-send lead computed from warm pre-open samples."""
+    """Click-to-send lead computed from warm pre-open samples."""
 
     lead_ms: float | None
     warmup_ms: float | None
@@ -117,6 +117,9 @@ class ClickToSendLeadEstimate:
     min_warm_ms: float | None
     safety_margin_ms: float
     reason: str
+    median_warm_ms: float | None = None
+    base_warm_ms: float | None = None
+    estimator: Literal["min", "median"] = "min"
 
 
 def compute_click_to_send_lead(
@@ -125,13 +128,16 @@ def compute_click_to_send_lead(
     warmup_ms: float | None = None,
     safety_margin_ms: float = 15.0,
     max_ms: float = 500.0,
+    estimator: Literal["min", "median"] = "min",
 ) -> ClickToSendLeadEstimate:
-    """Estimate click-to-send lead using min(kept warm) minus safety margin.
+    """Estimate click-to-send lead using min(kept) or median(kept) minus safety margin.
 
     Excludes the cold warmup sample, drops stalls > 2x the median of other warm
     samples, requires >= 2 kept warm samples, and rejects (returns None) instead
-    of clamping when min(kept) > max_ms.
+    of clamping when base_warm_ms > max_ms.
     """
+    if estimator not in ("min", "median"):
+        raise ValueError(f"Unsupported click-to-send estimator: {estimator!r}")
     warmup_clean = (
         round(float(warmup_ms), 2)
         if isinstance(warmup_ms, (int, float))
@@ -160,6 +166,9 @@ def compute_click_to_send_lead(
             min_warm_ms=None,
             safety_margin_ms=margin,
             reason="insufficient_samples",
+            median_warm_ms=None,
+            base_warm_ms=None,
+            estimator=estimator,
         )
 
     kept: list[float] = []
@@ -181,10 +190,15 @@ def compute_click_to_send_lead(
             min_warm_ms=None,
             safety_margin_ms=margin,
             reason="insufficient_samples",
+            median_warm_ms=None,
+            base_warm_ms=None,
+            estimator=estimator,
         )
 
     min_warm = round(min(kept), 2)
-    if min_warm > max_ms:
+    median_warm = round(_median(kept), 2)
+    base_warm = min_warm if estimator == "min" else median_warm
+    if base_warm > max_ms:
         return ClickToSendLeadEstimate(
             lead_ms=None,
             warmup_ms=warmup_clean,
@@ -194,9 +208,12 @@ def compute_click_to_send_lead(
             min_warm_ms=min_warm,
             safety_margin_ms=margin,
             reason="exceeds_max_ms",
+            median_warm_ms=median_warm,
+            base_warm_ms=base_warm,
+            estimator=estimator,
         )
 
-    lead_ms = round(max(0.0, min_warm - margin), 2)
+    lead_ms = round(max(0.0, base_warm - margin), 2)
     return ClickToSendLeadEstimate(
         lead_ms=lead_ms,
         warmup_ms=warmup_clean,
@@ -206,6 +223,9 @@ def compute_click_to_send_lead(
         min_warm_ms=min_warm,
         safety_margin_ms=margin,
         reason="ok",
+        median_warm_ms=median_warm,
+        base_warm_ms=base_warm,
+        estimator=estimator,
     )
 
 

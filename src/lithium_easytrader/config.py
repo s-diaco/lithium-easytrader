@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 OrderSide = Literal["buy", "sell"]
 OpenClickMode = Literal["in_page", "single"]
+ClickLeadEstimator = Literal["min", "median"]
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_INSECURE_SECRET = "change-me-generate-a-long-random-secret"
 
@@ -228,6 +229,8 @@ class Settings(BaseSettings):
     open_click_lead_safety_margin_ms: int = Field(default=15, ge=0, le=200)
     open_click_lead_max_ms: int = Field(default=500, ge=50, le=2000)
     open_click_lead_guard_s: int = Field(default=15, ge=5, le=45)
+    open_click_lead_estimator: ClickLeadEstimator = "min"
+    open_click_lead_include_one_way: bool = False
 
     playwright_headless: bool = True
     playwright_chromium_executable_path: str = ""
@@ -260,6 +263,18 @@ class Settings(BaseSettings):
             if cleaned == "pair":
                 logger.warning("OPEN_CLICK_MODE='pair' has been removed; coercing to 'in_page'.")
                 return "in_page"
+            return cleaned
+        return value
+
+    @field_validator("open_click_lead_estimator", mode="before")
+    @classmethod
+    def normalize_open_click_lead_estimator(cls, value: object) -> object:
+        if value is None:
+            return "min"
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if not cleaned:
+                return "min"
             return cleaned
         return value
 

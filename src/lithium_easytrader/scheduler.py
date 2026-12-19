@@ -18,6 +18,7 @@ from .adapter import (
     AttemptTiming,
     ClickToSendMeasurement,
     EasyTraderAdapter,
+    OmsClockProbeResult,
     PrewarmResult,
     SessionCheckResult,
 )
@@ -38,6 +39,7 @@ from .timeutil import (
     measure_broker_clock_offset,
     normalize_symbol_key,
     now_tehran,
+    resolve_broker_server_time_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,12 @@ OPEN_EDGE_MIN_REMAINING_S = 20
 OPEN_CLICK_ARM_LEAD_MS = 80
 # Minimum spacing between pre-open click-to-send probe clicks (seconds).
 OPEN_CLICK_LEAD_INTERVAL_S = 1.5
+# Warm authenticated in-page OMS server-time probe + keep-alive lead before open.
+OPEN_OMS_PROBE_LEAD_S = 5.0
+OPEN_OMS_PROBE_COUNT = 4
+OPEN_OMS_PROBE_INTERVAL_MS = 60
+# Upper bound for optional one-way network lead added to click-to-send lead.
+OPEN_CLICK_ONE_WAY_LEAD_CAP_MS = 50.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,12 +78,15 @@ class OpenEdgeAverage:
 
 @dataclass(frozen=True, slots=True)
 class OpenClickLead:
-    """Conservative pre-open click-to-send lead for one (open_at, user_id)."""
+    """Pre-open click-to-send lead for one (open_at, user_id)."""
 
     sampled_at: datetime
     lead_ms: float
     min_warm_ms: float
     safety_margin_ms: float
+    median_warm_ms: float | None = None
+    base_warm_ms: float | None = None
+    estimator: Literal["min", "median"] = "min"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +109,8 @@ class OpenClickPlan:
     lead_sample_at: str | None = None
     lead_fresh: bool = False
     lead_reason: str = "disabled"
+    lead_estimator: str = "min"
+    lead_one_way_ms: float = 0.0
 
 
 class SymbolOrderPacer:
@@ -170,12 +183,17 @@ class OrderScheduler:
         self._open_click_leads: dict[tuple[str, int], OpenClickLead] = {}
         self._open_click_lead_attempted: set[tuple[str, int]] = set()
         self._open_click_lead_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._open_oms_probed: set[tuple[str, int]] = set()
+        self._open_oms_probe_locks: dict[tuple[str, int], asyncio.Lock] = {}
 
     def _user_nav_lock(self, user_id: int) -> asyncio.Lock:
         return self._user_nav_locks.setdefault(user_id, asyncio.Lock())
 
     def _click_lead_lock(self, open_key: str, user_id: int) -> asyncio.Lock:
         return self._open_click_lead_locks.setdefault((open_key, user_id), asyncio.Lock())
+
+    def _oms_probe_lock(self, open_key: str, user_id: int) -> asyncio.Lock:
+        return self._open_oms_probe_locks.setdefault((open_key, user_id), asyncio.Lock())
 
     async def _maybe_persist_user_state(self, state_path: Path) -> None:
         persist_fn = getattr(self.browser, "persist_storage_state", None)
@@ -384,6 +402,8 @@ class OrderScheduler:
             set(self._open_click_leads)
             | self._open_click_lead_attempted
             | set(self._open_click_lead_locks)
+            | self._open_oms_probed
+            | set(self._open_oms_probe_locks)
         )
         for pair_key in lead_keys:
             open_key, _uid = pair_key
@@ -396,11 +416,16 @@ class OrderScheduler:
             if open_dt is not None and open_dt >= cutoff:
                 continue
             lock = self._open_click_lead_locks.get(pair_key)
-            if lock is not None and lock.locked():
+            oms_lock = self._open_oms_probe_locks.get(pair_key)
+            if (lock is not None and lock.locked()) or (
+                oms_lock is not None and oms_lock.locked()
+            ):
                 continue
             self._open_click_leads.pop(pair_key, None)
             self._open_click_lead_attempted.discard(pair_key)
             self._open_click_lead_locks.pop(pair_key, None)
+            self._open_oms_probed.discard(pair_key)
+            self._open_oms_probe_locks.pop(pair_key, None)
 
     def _fresh_open_click_lead(self, open_at: datetime, user_id: int) -> OpenClickLead | None:
         """Return fresh pre-open click-to-send lead for (open_at, user_id), if any."""
@@ -604,9 +629,12 @@ class OrderScheduler:
         center_reason = "applied" if applied_ms else "host_clock"
         configured_mode = self.settings.open_click_mode
 
+        edge = self._fresh_open_edge(open_at)
         lead_ms = 0.0
         lead_sample_at: str | None = None
         lead_fresh = False
+        lead_estimator = "min"
+        lead_one_way_ms = 0.0
         if not self.settings.open_click_lead_enabled:
             lead_reason = "disabled"
         elif configured_mode != "in_page":
@@ -614,17 +642,34 @@ class OrderScheduler:
         else:
             lead = self._fresh_open_click_lead(open_at, user_id) if user_id is not None else None
             if lead is not None:
-                lead_ms = lead.lead_ms
+                lead_estimator = lead.estimator
                 lead_sample_at = lead.sampled_at.isoformat()
                 lead_fresh = True
                 lead_reason = "applied"
+                if (
+                    self.settings.open_click_lead_include_one_way
+                    and edge is not None
+                    and edge.rtt_ms > 0
+                ):
+                    lead_one_way_ms = round(
+                        min(edge.rtt_ms / 2.0, OPEN_CLICK_ONE_WAY_LEAD_CAP_MS), 2
+                    )
+                    base_ms = (
+                        lead.base_warm_ms
+                        if lead.base_warm_ms is not None
+                        else (lead.lead_ms + lead.safety_margin_ms)
+                    )
+                    lead_ms = round(
+                        max(0.0, base_ms + lead_one_way_ms - lead.safety_margin_ms), 2
+                    )
+                else:
+                    lead_ms = lead.lead_ms
             else:
                 lead_reason = "missing_or_stale"
 
         click_moment = (
             center_at - timedelta(milliseconds=lead_ms) if lead_ms > 0 else center_at
         )
-        edge = self._fresh_open_edge(open_at)
         if edge is None:
             return OpenClickPlan(
                 fresh=False,
@@ -643,6 +688,8 @@ class OrderScheduler:
                 lead_sample_at=lead_sample_at,
                 lead_fresh=lead_fresh,
                 lead_reason=lead_reason,
+                lead_estimator=lead_estimator,
+                lead_one_way_ms=lead_one_way_ms,
             )
 
         one_way_ms = edge.rtt_ms / 2.0
@@ -665,6 +712,8 @@ class OrderScheduler:
             lead_sample_at=lead_sample_at,
             lead_fresh=lead_fresh,
             lead_reason=lead_reason,
+            lead_estimator=lead_estimator,
+            lead_one_way_ms=lead_one_way_ms,
         )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
@@ -942,23 +991,70 @@ class OrderScheduler:
                 ):
                     open_key = target_dt.isoformat()
                     pair_key = (open_key, uid)
+                    cutoff_dt = self._pre_open_lead_cutoff(target_dt)
+                    pre_lead_dispatch = self._resolve_effective_target(target_dt)[0] - timedelta(
+                        milliseconds=OPEN_CLICK_ARM_LEAD_MS
+                    )
+                    assert cutoff_dt is not None
+                    batch_deadline_dt = min(cutoff_dt, pre_lead_dispatch - timedelta(seconds=2))
+                    batch_window_s = max(
+                        10.0,
+                        (self.settings.open_click_lead_probes + 1) * OPEN_CLICK_LEAD_INTERVAL_S
+                        + 5.0,
+                    )
+                    sample_start_dt = batch_deadline_dt - timedelta(seconds=batch_window_s)
+                    if (
+                        pair_key not in self._open_click_leads
+                        and pair_key not in self._open_click_lead_attempted
+                        and now_tehran() < sample_start_dt
+                    ):
+                        await self._precision_wait_until(sample_start_dt)
+                        if self._stop_event.is_set():
+                            return
+
                     async with self._click_lead_lock(open_key, uid):
                         if (
                             pair_key not in self._open_click_leads
                             and pair_key not in self._open_click_lead_attempted
                         ):
                             self._open_click_lead_attempted.add(pair_key)
-                            cutoff_dt = self._pre_open_lead_cutoff(target_dt)
-                            pre_lead_dispatch = self._resolve_effective_target(target_dt)[
-                                0
-                            ] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
-                            assert cutoff_dt is not None
-                            batch_deadline_dt = min(
-                                cutoff_dt, pre_lead_dispatch - timedelta(seconds=2)
-                            )
                             remain_s = (batch_deadline_dt - now_tehran()).total_seconds()
                             probe_price = derive_probe_price(order.price, order.side)
-                            if remain_s < 2.0:
+
+                            def _should_continue_probe() -> Awaitable[bool]:
+                                async def _check() -> bool:
+                                    if self._stop_event.is_set():
+                                        return False
+                                    cur_user = self.ledger.get_user_by_id(uid)
+                                    if (
+                                        cur_user is None
+                                        or not cur_user.enabled
+                                        or cur_user.kill_switch
+                                    ):
+                                        return False
+                                    cur_order = self.ledger.get_order(uid, okey)
+                                    return (
+                                        cur_order is not None
+                                        and cur_order.enabled
+                                        and cur_order.status in ("PREWARMING", "PREWARMED")
+                                        and self._ticket_signature(cur_order)
+                                        == self._ticket_signature(order)
+                                    )
+
+                                return _check()
+
+                            if not await _should_continue_probe():
+                                self.ledger.add_audit_log(
+                                    "click_to_send_unavailable",
+                                    user_id=uid,
+                                    order_key=okey,
+                                    level="WARNING",
+                                    details={
+                                        "open_at": open_key,
+                                        "reason": "aborted",
+                                    },
+                                )
+                            elif remain_s < 2.0:
                                 self.ledger.add_audit_log(
                                     "click_to_send_unavailable",
                                     user_id=uid,
@@ -990,28 +1086,6 @@ class OrderScheduler:
                                         min_interval_ms=effective_interval_ms,
                                     ):
                                         yield
-
-                                def _should_continue_probe() -> Awaitable[bool]:
-                                    async def _check() -> bool:
-                                        if self._stop_event.is_set():
-                                            return False
-                                        cur_user = self.ledger.get_user_by_id(uid)
-                                        if (
-                                            cur_user is None
-                                            or not cur_user.enabled
-                                            or cur_user.kill_switch
-                                        ):
-                                            return False
-                                        cur_order = self.ledger.get_order(uid, okey)
-                                        return (
-                                            cur_order is not None
-                                            and cur_order.enabled
-                                            and cur_order.status in ("PREWARMING", "PREWARMED")
-                                            and self._ticket_signature(cur_order)
-                                            == self._ticket_signature(order)
-                                        )
-
-                                    return _check()
 
                                 batch_deadline_mono = time.perf_counter() + remain_s
                                 async with self._user_nav_lock(uid):
@@ -1113,6 +1187,7 @@ class OrderScheduler:
                                             self.settings.open_click_lead_safety_margin_ms
                                         ),
                                         max_ms=float(self.settings.open_click_lead_max_ms),
+                                        estimator=self.settings.open_click_lead_estimator,
                                     )
                                     if estimate.lead_ms is not None:
                                         sampled_at = now_tehran()
@@ -1121,6 +1196,9 @@ class OrderScheduler:
                                             lead_ms=estimate.lead_ms,
                                             min_warm_ms=estimate.min_warm_ms or 0.0,
                                             safety_margin_ms=estimate.safety_margin_ms,
+                                            median_warm_ms=estimate.median_warm_ms,
+                                            base_warm_ms=estimate.base_warm_ms,
+                                            estimator=estimate.estimator,
                                         )
                                         self.ledger.add_audit_log(
                                             "click_to_send_ready",
@@ -1138,6 +1216,9 @@ class OrderScheduler:
                                                 "kept_ms": list(estimate.kept_ms),
                                                 "dropped_ms": list(estimate.dropped_ms),
                                                 "min_warm_ms": estimate.min_warm_ms,
+                                                "median_warm_ms": estimate.median_warm_ms,
+                                                "base_warm_ms": estimate.base_warm_ms,
+                                                "estimator": estimate.estimator,
                                                 "safety_margin_ms": estimate.safety_margin_ms,
                                                 "lead_ms": estimate.lead_ms,
                                                 "abort_reason": measurement.abort_reason,
@@ -1159,6 +1240,9 @@ class OrderScheduler:
                                                 "kept_ms": list(estimate.kept_ms),
                                                 "dropped_ms": list(estimate.dropped_ms),
                                                 "min_warm_ms": estimate.min_warm_ms,
+                                                "median_warm_ms": estimate.median_warm_ms,
+                                                "base_warm_ms": estimate.base_warm_ms,
+                                                "estimator": estimate.estimator,
                                                 "safety_margin_ms": estimate.safety_margin_ms,
                                                 "reason": estimate.reason,
                                                 "abort_reason": measurement.abort_reason,
@@ -1292,6 +1376,137 @@ class OrderScheduler:
                             self._schedule_open_edge(target_dt, now_tehran())
                         else:
                             break
+
+                st_url = resolve_broker_server_time_url(
+                    self.settings.broker_base_url, self.settings.broker_server_time_url
+                )
+                if (
+                    not effective_dry_run
+                    and self.settings.broker_clock_sync_enabled
+                    and st_url is not None
+                    and callable(getattr(self.adapter, "probe_in_page_oms_clock", None))
+                    and callable(getattr(page, "evaluate", None))
+                ):
+                    base_center = self._resolve_effective_target(target_dt)[0]
+                    comp_buffer_s = (
+                        self.settings.max_broker_clock_compensation_ms / 1000.0
+                        if self.settings.compensate_broker_clock_offset
+                        else 0.0
+                    )
+                    oms_lead_s = max(OPEN_OMS_PROBE_LEAD_S, comp_buffer_s + 2.5)
+                    oms_probe_at = min(target_dt, base_center) - timedelta(seconds=oms_lead_s)
+                    oms_deadline_dt = min(target_dt, base_center) - timedelta(
+                        seconds=comp_buffer_s + 1.2
+                    )
+                    if now_tehran() < oms_probe_at:
+                        await self._precision_wait_until(oms_probe_at)
+                        if self._stop_event.is_set():
+                            return
+                    remain_s = (oms_deadline_dt - now_tehran()).total_seconds()
+                    cur_user = self.ledger.get_user_by_id(uid)
+                    if (
+                        remain_s >= 0.8
+                        and cur_user is not None
+                        and cur_user.enabled
+                        and not cur_user.kill_switch
+                    ):
+                        open_key = target_dt.isoformat()
+                        oms_pair_key = (open_key, uid)
+                        async with self._oms_probe_lock(open_key, uid):
+                            if oms_pair_key not in self._open_oms_probed:
+                                self._open_oms_probed.add(oms_pair_key)
+                                existing_edge = self._fresh_open_edge(target_dt)
+                                need_clock_sync = (
+                                    existing_edge is None
+                                    or existing_edge.source != "oms-server-time"
+                                )
+                                remain_s = (oms_deadline_dt - now_tehran()).total_seconds()
+                                if remain_s >= 0.5:
+                                    async with self._user_nav_lock(uid):
+                                        oms_res: OmsClockProbeResult = (
+                                            await self.adapter.probe_in_page_oms_clock(
+                                                page,
+                                                st_url,
+                                                probe_count=(
+                                                    OPEN_OMS_PROBE_COUNT if need_clock_sync else 1
+                                                ),
+                                                warmup=need_clock_sync,
+                                                interval_ms=OPEN_OMS_PROBE_INTERVAL_MS,
+                                                timeout_s=min(2.5, max(0.3, remain_s - 0.1)),
+                                            )
+                                        )
+                                    if (
+                                        need_clock_sync
+                                        and oms_res.ok
+                                        and oms_res.offset_ms is not None
+                                        and oms_res.rtt_ms is not None
+                                        and oms_res.rtt_ms > 0
+                                    ):
+                                        sampled_at = now_tehran()
+                                        self._open_edges[open_key] = OpenEdgeAverage(
+                                            sampled_at=sampled_at,
+                                            offset_ms=oms_res.offset_ms,
+                                            rtt_ms=oms_res.rtt_ms,
+                                            source="oms-server-time",
+                                        )
+                                        self.ledger.set_broker_clock_status(
+                                            BrokerClockStatus(
+                                                offset_ms=oms_res.offset_ms,
+                                                rtt_ms=oms_res.rtt_ms,
+                                                source="oms-server-time",
+                                                checked_at=sampled_at.isoformat(),
+                                                warning=None,
+                                            )
+                                        )
+                                        self.ledger.add_audit_log(
+                                            "open_oms_clock_ready",
+                                            user_id=uid,
+                                            order_key=okey,
+                                            level="INFO",
+                                            details={
+                                                "open_at": open_key,
+                                                "sampled_at": sampled_at.isoformat(),
+                                                "source": "oms-server-time",
+                                                "offset_ms": oms_res.offset_ms,
+                                                "rtt_ms": oms_res.rtt_ms,
+                                                "one_way_ms": round(oms_res.rtt_ms / 2.0, 2),
+                                                "probes_attempted": oms_res.probes_attempted,
+                                                "probes_valid": oms_res.probes_valid,
+                                                "probes_kept": oms_res.probes_kept,
+                                                "probes_dropped": oms_res.probes_dropped,
+                                                "samples": list(oms_res.samples),
+                                            },
+                                        )
+                                    elif not need_clock_sync and oms_res.ok:
+                                        self.ledger.add_audit_log(
+                                            "open_oms_keepalive_ok",
+                                            user_id=uid,
+                                            order_key=okey,
+                                            level="INFO",
+                                            details={
+                                                "open_at": open_key,
+                                                "offset_ms": oms_res.offset_ms,
+                                                "rtt_ms": oms_res.rtt_ms,
+                                                "samples": list(oms_res.samples),
+                                            },
+                                        )
+                                    else:
+                                        self.ledger.add_audit_log(
+                                            "open_oms_clock_unavailable",
+                                            user_id=uid,
+                                            order_key=okey,
+                                            level="WARNING",
+                                            details={
+                                                "open_at": open_key,
+                                                "keepalive_only": not need_clock_sync,
+                                                "reason": oms_res.reason,
+                                                "probes_attempted": oms_res.probes_attempted,
+                                                "probes_valid": oms_res.probes_valid,
+                                                "probes_kept": oms_res.probes_kept,
+                                                "probes_dropped": oms_res.probes_dropped,
+                                                "samples": list(oms_res.samples),
+                                            },
+                                        )
 
                 compensation_details: dict = {}
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
@@ -1545,6 +1760,12 @@ class OrderScheduler:
                             ),
                             "open_click_lead_reason": (
                                 "dry_run" if effective_dry_run else click_plan.lead_reason
+                            ),
+                            "open_click_lead_estimator": (
+                                "min" if effective_dry_run else click_plan.lead_estimator
+                            ),
+                            "open_click_lead_one_way_ms": (
+                                0.0 if effective_dry_run else click_plan.lead_one_way_ms
                             ),
                             "planned_click_at": (
                                 planned_click_dt.isoformat()

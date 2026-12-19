@@ -169,3 +169,26 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 | `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` | `15` | Env + Diagnostics (`app_state`) | Subtracted from `min(kept_warm)` to avoid early `8701` |
 | `OPEN_CLICK_LEAD_MAX_MS` | `500` | Env only | Reject lead (fall back to `0`) if `min(kept_warm)` exceeds cap |
 | `OPEN_CLICK_LEAD_GUARD_S` | `15` | Env only | Latest seconds before `08:45:00` that sampling may run |
+| `OPEN_CLICK_LEAD_ESTIMATOR` | `min` | Env + Diagnostics (`app_state`) | Warm sample estimator (`min` or `median`) |
+| `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY` | `false` | Env + Diagnostics (`app_state`) | Add half of pre-open RTT (capped at `50 ms`) to lead |
+
+---
+
+## 8. Live `08:45:00` Open Telemetry & Follow-up Improvements (`2026-12-19`)
+
+### Sanitized `2026-12-19` `08:45:00` open observations (`in_page`, `OPEN_CLICK_LEAD_ENABLED=true`, `safety_margin_ms=5`)
+- **Pre-open edge & lead sampling:**
+  - `T-3m` `open_edge_average_ready` fell back to `http-date-edge` (`offset_ms: -6.35 ms`, `rtt_ms: 7.63 ms`, `probes_kept: 4`, `probes_dropped: 1` rejecting a `199.27 ms` RTT stall).
+  - Pre-open `click_to_send_ready` ran at `08:44:14.738` (~`45.3 s` before open): `warmup_ms: 31.23`, `warm_samples_ms: [27.61, 43.49, 34.02]`, `lead_ms: 22.61` (`min - 5 ms`).
+- **Open execution & OMS congestion:**
+  - Planned click `08:44:59.977390`, actual `in_page_js` click `08:44:59.981000` (`planned_click_drift_ms: +3.61 ms`, JS handler `36.2 ms`).
+  - `POST /core/api/v2/order` (`seq: 1`) observed at **`08:45:00.021760`** (`+21.76 ms` vs `08:45:00.000`, `observed_click_to_send_ms: 40.745 ms`).
+  - OMS responded `HTTP 200` `{"isSuccessful": true}` at `08:45:01.010053` (**`response_rtt_ms: 988.1 ms`**, >`10x` intraday `83–93 ms`). EasyTrader's UI displayed registration second `08:45:00`.
+  - Attempt 2 fired blindly at `08:45:00.375844` while `seq: 1` was still in flight; EasyTrader suppressed a second `POST`, and Attempt 2 matched `seq: 1`.
+
+### Four implemented improvements
+1. **Warm authenticated in-page OMS clock probe + keep-alive (`T - 5s`):** `EasyTraderAdapter.probe_in_page_oms_clock` runs warm in-page `GET /easy/api/account/server-time/<epoch_ms>` calls (without `cache-control`/`pragma` headers so CORS preflights are not repeated), upgrades `_open_edges[open_at]` to `oms-server-time` when RTT-compensated samples succeed (or sends a single keep-alive for subsequent users sharing the open), and keeps the authenticated connection hot immediately before `08:45:00`.
+2. **Tightened `IN_PAGE_CLICK_JS` dispatch:** Wakes `setTimeout` `5 ms` early (`SPIN_LEAD_MS = 5`) and finishes the final interval with a strictly bounded `performance.now()` spin (`MAX_SPIN_MS = 12`) to eliminate multi-ms `setTimeout` coalescing drift (`+3.61 ms` → sub-ms).
+3. **Closer lead sampling, `min`/`median` estimator, and optional one-way RTT lead:** Delays pre-open `measure_click_to_send` until close to `08:45:00 - guard_s` (eliminating the `~45 s` idle gap), supports `OPEN_CLICK_LEAD_ESTIMATOR` (`min` or `median`, default `min`), and adds opt-in `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY` (half of pre-open RTT, capped at `50 ms`), both persisted in `app_state` and editable in Diagnostics.
+4. **In-flight & ambiguous `POST` retry guard:** `_ApiOutcomeBuffer` tracks `inflight_seqs`, `ambiguous_seqs`, and `failed_network_seqs` via `request`, `requestfailed`, and guaranteed `response` settlement (`finally`). Later retry attempts wait while a previous `POST /core/api/v2/order` is in flight (up to `retry_deadline`), retry only after an explicit rejection (`8701`), and halt retries safely on unresolved timeouts, `HTTP 5xx`/unparseable responses, or network failures (`ambiguous_order_post_response` / `inflight_order_post_unresolved`) while still letting Attempt 1's poll settle.
+

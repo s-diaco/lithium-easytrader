@@ -205,26 +205,34 @@ orders (`in_page` by default):
 
 - `in_page` (default): one click pre-armed inside the page (`OPEN_CLICK_ARM_LEAD_MS` =
   80 ms early) using an absolute wall-epoch target (`targetEpochMs - Date.now()`
-  plus a `performance.now()` rearm loop) so claim, policy checks, and Playwright
-  IPC latency do not delay dispatch.
+  plus a `performance.now()` rearm loop and a bounded final short spin) so claim,
+  policy checks, Playwright IPC latency, and timer coalescing do not delay dispatch.
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
+Right before live opening dispatch (`T - 5s`), the scheduler runs a warm authenticated
+in-page `GET /easy/api/account/server-time/<epoch_ms>` probe (upgrading `http-date-edge`
+to `oms-server-time` when RTT-compensated samples succeed, or issuing a single keep-alive
+for subsequent users sharing the open) to keep the browser connection hot into `08:45:00`.
+
 An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`,
-`OPEN_CLICK_LEAD_ENABLED`, and `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS` from
-Diagnostics → Safety settings (`OPEN_CLICK_LEAD_ENABLED` is automatically
+`OPEN_CLICK_LEAD_ENABLED`, `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS`,
+`OPEN_CLICK_LEAD_ESTIMATOR` (`min` or `median`), and `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY`
+from Diagnostics → Safety settings (`OPEN_CLICK_LEAD_ENABLED` is automatically
 turned off and disabled unless `OPEN_CLICK_MODE` is `in_page`). Choices are
 stored in the ledger and override `.env` until changed again, including after a
 process restart. The running scheduler reads them when it plans the next open,
 so no restart is required for changes to take effect.
 
 When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` orders
-scheduled on or after `08:45:00` Tehran time, the scheduler runs `1` warmup click
-plus `OPEN_CLICK_LEAD_PROBES` (default `3`) pre-open clicks strictly before
-`08:45:00 - OPEN_CLICK_LEAD_GUARD_S` using a tick-aligned out-of-band
-`probe_price`, verifies `isSuccessful=false` and full ticket restoration
-(failing closed if restore fails or a probe is ever accepted), and shifts the
-planned click earlier by `max(0, min(kept_warm) - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`.
+scheduled on or after `08:45:00` Tehran time, the scheduler waits until shortly before
+`08:45:00 - OPEN_CLICK_LEAD_GUARD_S`, runs `1` warmup click plus `OPEN_CLICK_LEAD_PROBES`
+(default `3`) pre-open clicks using a tick-aligned out-of-band `probe_price`, verifies
+`isSuccessful=false` and full ticket restoration (failing closed if restore fails or a
+probe is ever accepted), and shifts the planned click earlier by
+`max(0, estimator(kept_warm) + one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`
+(where `estimator` is `min` or `median`, and optional `one_way_lead` is half of measured
+pre-open RTT capped at `50 ms`).
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
@@ -237,7 +245,8 @@ selected `source` / decision `reason`, `open_click_fresh`, `open_click_mode`,
 `open_click_configured_mode`, `open_click_fallback_reason`, `open_click_at`,
 `open_click_rtt_ms`, `open_click_one_way_ms`, `open_click_sample_at`,
 `open_click_center_reason`, `open_click_lead_ms`, `open_click_lead_sample_at`,
-`open_click_lead_fresh`, `open_click_lead_reason`,
+`open_click_lead_fresh`, `open_click_lead_reason`, `open_click_lead_estimator`,
+`open_click_lead_one_way_ms`,
 `claim_started_at`, `claim_completed_at`,
 `claim_duration_ms`, `final_gate_completed_at`, `click_started_at`,
 `planned_click_at`, `planned_click_drift_ms`, `observed_order_post_sent_at`, and
@@ -256,7 +265,11 @@ concurrently on separate pages; waiting for one result does not hold another
 order's response path. Same-user/symbol pacing still applies.
 
 Safety retries of one intended order require fresh rejection evidence and remaining
-attempt/time budget. The retry window is rechecked after pacing, immediately
+attempt/time budget. Later retry clicks also wait while a prior
+`POST /core/api/v2/order` is still in flight (up to `retry_window_ms`) and halt
+safely if that request times out unresolved, fails at the network layer, or
+returns an ambiguous response (`HTTP 5xx` / unparseable body) without risking
+duplicate orders. The retry window is rechecked after pacing, immediately
 before those later clicks. There are no catch-up bursts. A raised submit click is ambiguous:
 it may have dispatched, so it is not followed by a fallback click. `UNKNOWN` is
 never automatically retried. Later retries still do not overlap.
