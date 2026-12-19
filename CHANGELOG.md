@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.9.1...v0.10.0) (2026-12-19)
+
+
+### Features
+
+* add in-page OMS clock warm probe, spin dispatch, click-lead tuning, and in-flight retry guard ([decb906](https://github.com/s-diaco/lithium-easytrader/commit/decb906e357fd3cef63043cc33ca6262c5bfc49e))
+* add in-page OMS clock warm probe, spin dispatch, click-lead tuning, and in-flight retry guard ([20eedf1](https://github.com/s-diaco/lithium-easytrader/commit/20eedf12ab16d7523364086e2c405cba186df4c6))
+
 ## [0.9.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.9.0...v0.9.1) (2026-12-18)
 
 
