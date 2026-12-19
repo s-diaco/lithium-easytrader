@@ -2325,7 +2325,14 @@ async def test_click_lead_pre0845_gate_fail_closed_and_per_user_dedupe(tmp_path,
     assert sum_u1a["open_click_lead_fresh"] is True
     assert sum_u1a["open_click_lead_reason"] == "applied"
     assert "open_click_lead_with_single_attempt" in sum_u1a["clock_compensation"]["warning"]
-    assert scheduler.ledger.get_order(uid1, "u1-a").prewarm_screenshot == "refreshed.png"
+    u1_probed_key = next(c[1] for c in probe_calls if c[0] == uid1)
+    u1_other_key = "u1-b" if u1_probed_key == "u1-a" else "u1-a"
+    assert scheduler.ledger.get_order(uid1, u1_probed_key).prewarm_screenshot == "refreshed.png"
+    assert (
+        scheduler.ledger.get_order(uid1, u1_other_key).prewarm_screenshot
+        == f"u1__{u1_other_key}_prewarm.png"
+    )
+    assert scheduler.ledger.get_order(uid2, "u2-a").prewarm_screenshot == "refreshed.png"
 
     # 3) Measurement exceeding max_ms falls back cleanly to 0ms lead
     wall["now"] = open_at - timedelta(seconds=55)
@@ -2410,5 +2417,281 @@ async def test_click_lead_pre0845_gate_fail_closed_and_per_user_dedupe(tmp_path,
     assert res_af is not None and res_af.status == "FAILED"
     assert "probe_unexpectedly_accepted" in (res_af.last_error or "")
     assert exec_clicks == []
+
+
+async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
+    tmp_path, monkeypatch
+):
+    """T-5s in-page OMS clock probe upgrades edge, runs keepalive for user 2, and falls back."""
+    from unittest.mock import AsyncMock
+
+    from lithium_easytrader.adapter import OmsClockProbeResult
+
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid1 = 1
+    user2 = scheduler.ledger.create_user("user2", hash_password("UserTwo123!"))
+    uid2 = user2.id
+    state2 = scheduler.settings.user_storage_state_path(uid2)
+    state2.parent.mkdir(parents=True, exist_ok=True)
+    state2.write_text('{"cookies": [], "origins": []}')
+
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.compensate_broker_clock_offset = True
+    scheduler.settings.max_broker_clock_compensation_ms = 500
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.broker_server_time_url = "https://mock-st.local/easy/api/account/server-time"
+
+    class _EvalBrowser(FakeBrowser):
+        @asynccontextmanager
+        async def page_lease(self, **kwargs):
+            _ = kwargs
+            yield SimpleNamespace(evaluate=AsyncMock())
+
+    scheduler.browser = _EvalBrowser()
+
+    open_at = datetime.fromisoformat("2026-12-19T08:45:00+03:30")
+    wall = {"now": open_at - timedelta(seconds=30)}
+
+    async def fake_wait(dt: datetime) -> None:
+        if wall["now"] < dt:
+            wall["now"] = dt
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    probe_calls: list[dict] = []
+    exec_clicks: list[tuple[int, str, datetime | None]] = []
+
+    class OmsStubAdapter(FakeAdapter):
+        def __init__(self, fail: bool = False) -> None:
+            super().__init__()
+            self.fail = fail
+
+        async def probe_in_page_oms_clock(
+            self, page, server_time_url, *, probe_count, warmup, interval_ms, timeout_s
+        ):
+            _ = page
+            probe_calls.append(
+                {
+                    "url": server_time_url,
+                    "probe_count": probe_count,
+                    "warmup": warmup,
+                    "interval_ms": interval_ms,
+                    "timeout_s": timeout_s,
+                }
+            )
+            if self.fail:
+                return OmsClockProbeResult(
+                    ok=False,
+                    keepalive_only=not warmup and probe_count <= 1,
+                    probes_attempted=probe_count,
+                    reason="http_401",
+                )
+            if not warmup and probe_count <= 1:
+                return OmsClockProbeResult(
+                    ok=True,
+                    keepalive_only=True,
+                    offset_ms=144.0,
+                    rtt_ms=7.5,
+                    probes_attempted=1,
+                    probes_valid=1,
+                    samples=({"index": 0, "status": 200, "rtt_ms": 7.5, "offset_ms": 144.0},),
+                )
+            return OmsClockProbeResult(
+                ok=True,
+                keepalive_only=False,
+                offset_ms=145.0,
+                rtt_ms=8.0,
+                probes_attempted=5,
+                probes_valid=4,
+                probes_kept=4,
+                probes_dropped=0,
+                samples=({"index": 1, "status": 200, "rtt_ms": 8.0, "offset_ms": 145.0},),
+            )
+
+        async def execute_prepared_order(self, page, order_rec, **kwargs):
+            exec_clicks.append(
+                (order_rec.user_id, order_rec.order_key, kwargs.get("initial_click_at"))
+            )
+            return await super().execute_prepared_order(page, order_rec, **kwargs)
+
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=120),
+        offset_ms=10.0,
+        rtt_ms=12.0,
+        source="http-date-edge",
+    )
+    scheduler.adapter = OmsStubAdapter(fail=False)
+    for uid, key in ((uid1, "oms-u1"), (uid2, "oms-u2")):
+        scheduler.ledger.import_orders(
+            uid,
+            [
+                OrderInput(
+                    order_id=key,
+                    symbol="فولاد",
+                    side="buy",
+                    quantity=10,
+                    price=5000,
+                    execute_at=open_at,
+                    dry_run=False,
+                )
+            ],
+            default_max_order_value=1_000_000,
+        )
+
+    o1 = scheduler.ledger.get_order(uid1, "oms-u1")
+    o2 = scheduler.ledger.get_order(uid2, "oms-u2")
+    assert o1 is not None and o2 is not None
+    await scheduler._execute_order_lifecycle(o1)
+    assert scheduler._open_edges[open_at.isoformat()].source == "oms-server-time"
+    assert scheduler._open_edges[open_at.isoformat()].offset_ms == 145.0
+    assert scheduler._open_edges[open_at.isoformat()].rtt_ms == 8.0
+    assert scheduler.ledger.get_broker_clock_status().source == "oms-server-time"
+    assert any(a.event == "open_oms_clock_ready" for a in scheduler.ledger.list_audit_logs())
+    assert exec_clicks[-1] == (uid1, "oms-u1", open_at - timedelta(milliseconds=145.0))
+
+    wall["now"] = open_at - timedelta(seconds=30)
+    await scheduler._execute_order_lifecycle(o2)
+    assert len(probe_calls) == 2
+    assert probe_calls[0]["warmup"] is True
+    assert probe_calls[0]["probe_count"] == 4
+    assert probe_calls[1]["warmup"] is False
+    assert probe_calls[1]["probe_count"] == 1
+    assert any(a.event == "open_oms_keepalive_ok" for a in scheduler.ledger.list_audit_logs())
+
+    # Unavailable probe preserves existing http-date-edge fallback cleanly
+    open_at2 = datetime.fromisoformat("2026-12-20T08:45:00+03:30")
+    wall["now"] = open_at2 - timedelta(seconds=30)
+    scheduler._open_edges[open_at2.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at2 - timedelta(seconds=120),
+        offset_ms=12.0,
+        rtt_ms=14.0,
+        source="http-date-edge",
+    )
+    scheduler.adapter = OmsStubAdapter(fail=True)
+    scheduler.ledger.import_orders(
+        uid1,
+        [
+            OrderInput(
+                order_id="oms-fail",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at2,
+                dry_run=False,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    ofail = scheduler.ledger.get_order(uid1, "oms-fail")
+    assert ofail is not None
+    await scheduler._execute_order_lifecycle(ofail)
+    edge2 = scheduler._open_edges[open_at2.isoformat()]
+    assert edge2.source == "http-date-edge"
+    assert edge2.offset_ms == 12.0
+    assert any(a.event == "open_oms_clock_unavailable" for a in scheduler.ledger.list_audit_logs())
+    assert exec_clicks[-1] == (uid1, "oms-fail", open_at2 - timedelta(milliseconds=12.0))
+
+
+async def test_scheduler_click_lead_delayed_window_median_and_one_way_cap(tmp_path, monkeypatch):
+    """Pre-open lead sampling waits until sample_start_dt and applies median + capped one-way."""
+    from lithium_easytrader.adapter import ClickToSendMeasurement
+
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid = 1
+    open_at = datetime.fromisoformat("2026-12-19T08:45:00+03:30")
+    wall = {"now": open_at - timedelta(seconds=55)}
+
+    scheduler.settings.open_click_lead_enabled = True
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.open_click_lead_estimator = "median"
+    scheduler.settings.open_click_lead_safety_margin_ms = 5
+    scheduler.settings.open_click_lead_include_one_way = True
+    scheduler.settings.open_click_lead_guard_s = 15
+    scheduler.settings.open_click_lead_probes = 3
+    scheduler.settings.compensate_broker_clock_offset = False
+    scheduler.settings.broker_clock_sync_enabled = True
+
+    async def fake_wait(dt: datetime) -> None:
+        if wall["now"] < dt:
+            wall["now"] = dt
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    probe_times: list[datetime] = []
+    exec_clicks: list[tuple[str, datetime | None]] = []
+
+    class DelayedProbeAdapter(FakeAdapter):
+        async def measure_click_to_send(self, page, order_rec, prepared, *, probe_price, **kwargs):
+            _ = (page, order_rec, prepared, kwargs)
+            probe_times.append(wall["now"])
+            return ClickToSendMeasurement(
+                warmup_ms=31.23,
+                warm_samples_ms=(27.61, 43.49, 34.02),
+                probe_price=probe_price,
+                touched_form=True,
+                restored_ok=True,
+                refreshed_screenshot="refreshed.png",
+            )
+
+        async def execute_prepared_order(self, page, order_rec, **kwargs):
+            exec_clicks.append((order_rec.order_key, kwargs.get("initial_click_at")))
+            return await super().execute_prepared_order(page, order_rec, **kwargs)
+
+    scheduler.adapter = DelayedProbeAdapter()
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=0.0,
+        rtt_ms=12.0,
+        source="oms-server-time",
+    )
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="med-one-way",
+                symbol="ختوسعه",
+                side="buy",
+                quantity=10,
+                price=6810,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    ord1 = scheduler.ledger.get_order(uid, "med-one-way")
+    assert ord1 is not None
+    await scheduler._execute_order_lifecycle(ord1)
+
+    # cutoff = 08:44:45, batch_window_s = max(10, (3+1)*1.5+5) = 11s -> sample_start = 08:44:34
+    assert probe_times == [datetime.fromisoformat("2026-12-19T08:44:34+03:30")]
+    # median=34.02, one_way=6.0, margin=5.0 -> lead_ms = 35.02ms
+    assert exec_clicks[-1] == ("med-one-way", open_at - timedelta(milliseconds=35.02))
+    summary = _summary(scheduler, uid, "med-one-way")
+    assert summary["open_click_lead_estimator"] == "median"
+    assert summary["open_click_lead_one_way_ms"] == 6.0
+    assert summary["open_click_lead_ms"] == 35.02
+
+    # High RTT (200ms -> 100ms one-way) is capped at 50.0ms -> 34.02 + 50.0 - 5.0 = 79.02ms
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=0.0,
+        rtt_ms=200.0,
+        source="oms-server-time",
+    )
+    capped_plan = scheduler._plan_open_clicks(open_at, user_id=uid)
+    assert capped_plan.lead_estimator == "median"
+    assert capped_plan.lead_one_way_ms == 50.0
+    assert capped_plan.lead_ms == 79.02
+    assert capped_plan.click_at == (open_at - timedelta(milliseconds=79.02),)
+
 
 

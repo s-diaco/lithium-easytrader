@@ -114,9 +114,45 @@
       </form>
       <p id="click-lead-margin-hint" class="hint">{{ t.diag_click_lead_margin_hint }}</p>
     </div>
+    <div class="safety-mode{% if not lead_mode_ok %} is-disabled{% endif %}">
+      <p class="field-label" id="click-lead-estimator-label">{{ t.safety_click_lead_estimator }}</p>
+      <form id="click-lead-estimator-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <fieldset class="seg seg-wide" aria-labelledby="click-lead-estimator-label"{% if not lead_mode_ok %} disabled{% endif %}>
+          <label>
+            <input type="radio" name="open_click_lead_estimator" value="min"{% if settings.open_click_lead_estimator == 'min' %} checked{% endif %}>
+            <span><bdi>{{ t.click_lead_est_min }}</bdi></span>
+          </label>
+          <label>
+            <input type="radio" name="open_click_lead_estimator" value="median"{% if settings.open_click_lead_estimator == 'median' %} checked{% endif %}>
+            <span class="is-warn"><bdi>{{ t.click_lead_est_median }}</bdi></span>
+          </label>
+        </fieldset>
+      </form>
+      <p class="hint">{{ t.diag_click_lead_estimator_hint }}</p>
+    </div>
+    <div class="safety-mode{% if not lead_mode_ok %} is-disabled{% endif %}">
+      <p class="field-label" id="click-lead-one-way-label">{{ t.safety_click_lead_one_way }}</p>
+      <form id="click-lead-one-way-form" method="post" action="/diagnostics/execution-settings" hx-post="/diagnostics/execution-settings" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <fieldset class="seg seg-wide" aria-labelledby="click-lead-one-way-label"{% if not lead_mode_ok %} disabled{% endif %}>
+          <label>
+            <input type="radio" name="open_click_lead_include_one_way" value="false"{% if not settings.open_click_lead_include_one_way %} checked{% endif %}>
+            <span><bdi>{{ t.off }}</bdi></span>
+          </label>
+          <label>
+            <input type="radio" name="open_click_lead_include_one_way" value="true"{% if settings.open_click_lead_include_one_way %} checked{% endif %}>
+            <span class="is-warn"><bdi>{{ t.on }}</bdi></span>
+          </label>
+        </fieldset>
+      </form>
+      <p class="hint">{{ t.diag_click_lead_one_way_hint }}</p>
+    </div>
     {% else %}
     {{ row(t.safety_click_lead, t.on if effective_lead_on else t.off, 'warn' if effective_lead_on else '') }}
     {{ row(t.safety_click_lead_margin, (settings.open_click_lead_safety_margin_ms | string) ~ ' ' ~ t.ms) }}
+    {{ row(t.safety_click_lead_estimator, t['click_lead_est_' ~ settings.open_click_lead_estimator]) }}
+    {{ row(t.safety_click_lead_one_way, t.on if settings.open_click_lead_include_one_way else t.off, 'warn' if settings.open_click_lead_include_one_way else '') }}
     {% endif %}
     {{ row(t.safety_cap, (settings.default_max_order_value | num) ~ ' ' ~ t.irr) }}
     {{ row(t.safety_pacing, (settings.min_symbol_order_interval_ms | string) ~ ' ' ~ t.ms) }}

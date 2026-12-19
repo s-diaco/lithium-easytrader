@@ -235,7 +235,25 @@ def test_compute_click_to_send_lead_estimator_and_rejections() -> None:
     assert est.kept_ms == (68.0, 62.0, 70.0)
     assert est.dropped_ms == (220.0,)
     assert est.min_warm_ms == 62.0
+    assert est.median_warm_ms == 68.0
+    assert est.base_warm_ms == 62.0
+    assert est.estimator == "min"
     assert est.lead_ms == 47.0
+
+    # Median estimator uses median(kept) - margin
+    est_med = compute_click_to_send_lead(
+        [27.61, 43.49, 34.02],
+        warmup_ms=31.23,
+        safety_margin_ms=5.0,
+        max_ms=500.0,
+        estimator="median",
+    )
+    assert est_med.reason == "ok"
+    assert est_med.estimator == "median"
+    assert est_med.min_warm_ms == 27.61
+    assert est_med.median_warm_ms == 34.02
+    assert est_med.base_warm_ms == 34.02
+    assert est_med.lead_ms == 29.02
 
     # Lower bound floors at 0.0 when min(kept) <= safety_margin_ms
     floored = compute_click_to_send_lead([10.0, 12.0], safety_margin_ms=15.0, max_ms=500.0)
@@ -243,15 +261,32 @@ def test_compute_click_to_send_lead_estimator_and_rejections() -> None:
     assert floored.lead_ms == 0.0
 
     # Filters non-finite / <= 0 values and rejects < 2 kept
-    too_few = compute_click_to_send_lead([0.0, -5.0, float("nan"), 65.0])
+    too_few = compute_click_to_send_lead([0.0, -5.0, float("nan"), 65.0], estimator="median")
     assert too_few.reason == "insufficient_samples"
+    assert too_few.estimator == "median"
+    assert too_few.median_warm_ms is None
+    assert too_few.base_warm_ms is None
     assert too_few.lead_ms is None
 
-    # Rejects when min(kept) exceeds max_ms instead of clamping
+    # Rejects when base_warm_ms exceeds max_ms instead of clamping
     too_high = compute_click_to_send_lead([540.0, 560.0, 550.0], max_ms=500.0)
     assert too_high.reason == "exceeds_max_ms"
     assert too_high.min_warm_ms == 540.0
+    assert too_high.base_warm_ms == 540.0
     assert too_high.lead_ms is None
+
+    # Median exceeds max_ms even when min is <= max_ms
+    med_too_high = compute_click_to_send_lead(
+        [450.0, 520.0, 530.0], max_ms=500.0, estimator="median"
+    )
+    assert med_too_high.reason == "exceeds_max_ms"
+    assert med_too_high.min_warm_ms == 450.0
+    assert med_too_high.median_warm_ms == 520.0
+    assert med_too_high.base_warm_ms == 520.0
+    assert med_too_high.lead_ms is None
+
+    with pytest.raises(ValueError, match="Unsupported click-to-send estimator"):
+        compute_click_to_send_lead([30.0, 40.0], estimator="mean")  # type: ignore[arg-type]
 
 
 def test_derive_probe_price_respects_side_and_tick_alignment() -> None:

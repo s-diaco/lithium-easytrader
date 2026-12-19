@@ -1952,6 +1952,9 @@ async def test_measure_click_to_send_chromium_restore_monitor_and_safety(tmp_pat
                             orig.set.call(this, v);
                         }
                     });
+                    el.addEventListener('input', () => {
+                        if (orig.get.call(el) === '6800') orig.set.call(el, '3400');
+                    });
                 }"""
             )
             bad_restore = await adapter.measure_click_to_send(
@@ -1981,6 +1984,351 @@ async def test_measure_click_to_send_chromium_restore_monitor_and_safety(tmp_pat
         assert skip_res.touched_form is False
         assert skip_res.restored_ok is True
         assert skip_res.abort_reason == "confirm_button_configured"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_in_page_click_js_spin_precision_and_past_target(tmp_path):
+    """IN_PAGE_CLICK_JS wakes early and spins cleanly to hit target_epoch_ms tightly."""
+    import time as py_time
+
+    from lithium_easytrader.adapter import IN_PAGE_CLICK_JS
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    try:
+        async with browser.page_lease() as page:
+            await page.set_content("<button id='send'>send</button>")
+            await page.evaluate("() => 1")
+            drifts: list[float] = []
+            for _ in range(3):
+                target_epoch_ms = py_time.time() * 1000.0 + 80.0
+                payload = await page.locator("#send").evaluate(IN_PAGE_CLICK_JS, target_epoch_ms)
+                ev = payload["event"]
+                assert ev["dispatched"] is True
+                drift = float(ev["started_epoch_ms"]) - target_epoch_ms
+                assert drift >= -1.0
+                drifts.append(drift)
+            assert min(drifts) <= 10.0
+            assert max(drifts) <= 25.0
+
+            past_target = py_time.time() * 1000.0 - 25.0
+            t0 = py_time.perf_counter()
+            payload_past = await page.locator("#send").evaluate(IN_PAGE_CLICK_JS, past_target)
+            elapsed_ms = (py_time.perf_counter() - t0) * 1000.0
+            assert payload_past["event"]["dispatched"] is True
+            assert elapsed_ms < 50.0
+    finally:
+        await browser.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_probe_in_page_oms_clock_chromium(tmp_path):
+    """probe_in_page_oms_clock runs warm RTT-compensated fetches, keepalive, 401, and timeout."""
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html = b"<!doctype html><html><body>ready</body></html>"
+    state = {"mode": "ok", "calls": 0, "headers": [], "paths": []}
+    lock = threading.Lock()
+
+    class _ClockHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/easy/api/account/server-time/"):
+                with lock:
+                    state["calls"] += 1
+                    idx = state["calls"]
+                    state["headers"].append({k.lower(): v for k, v in self.headers.items()})
+                    state["paths"].append(self.path)
+                    mode = state["mode"]
+                if mode == "slow":
+                    time.sleep(0.5)
+                elif mode == "ok" and idx == 1:
+                    time.sleep(0.03)
+                elif mode == "ok":
+                    time.sleep(0.004)
+                if mode == "unauth":
+                    body = b'{"error":"unauthorized"}'
+                    self.send_response(401)
+                else:
+                    server_ts = int(time.time() * 1000) + 120
+                    body = json.dumps({"diff": 120, "serverTimestamp": server_ts}).encode()
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ClockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(SelectorsConfig(), tmp_path / "shots")
+    st_url = f"http://127.0.0.1:{port}/easy/api/account/server-time"
+    try:
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            await page.context.add_cookies(
+                [
+                    {
+                        "name": "session_secret",
+                        "value": "top-secret-cookie",
+                        "url": f"http://127.0.0.1:{port}/",
+                    }
+                ]
+            )
+
+            # 1) Full warmup + 4 warm probes -> accurate RTT-compensated offset & no cache headers
+            res = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=4, warmup=True, interval_ms=10, timeout_s=2.5
+            )
+            assert res.ok is True
+            assert res.keepalive_only is False
+            assert res.probes_attempted == 5
+            assert res.probes_valid == 4
+            assert res.probes_kept >= 2
+            assert res.offset_ms is not None and abs(res.offset_ms - 120.0) < 40.0
+            assert res.rtt_ms is not None and res.rtt_ms > 0
+            assert all(
+                "cache-control" not in hdrs and "pragma" not in hdrs for hdrs in state["headers"]
+            )
+            serialized = json.dumps(list(res.samples))
+            assert "top-secret-cookie" not in serialized
+            assert "session_secret" not in serialized
+            assert set(res.samples[0].keys()) <= {"index", "status", "rtt_ms", "offset_ms", "error"}
+
+            # 2) Keep-alive only -> single probe
+            state["calls"] = 0
+            ka = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=1, warmup=False, interval_ms=0, timeout_s=2.0
+            )
+            assert ka.ok is True
+            assert ka.keepalive_only is True
+            assert ka.probes_attempted == 1
+            assert ka.probes_valid == 1
+            assert state["calls"] == 1
+
+            # 3) HTTP 401 -> stops immediately after 1 request
+            state["calls"] = 0
+            state["mode"] = "unauth"
+            unauth = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=4, warmup=True, interval_ms=10, timeout_s=2.0
+            )
+            assert unauth.ok is False
+            assert unauth.reason == "http_401"
+            assert state["calls"] == 1
+
+            # 4) Timeout -> returns ok=False, reason="timeout"
+            state["mode"] = "slow"
+            timed_out = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=2, warmup=True, interval_ms=10, timeout_s=0.25
+            )
+            assert timed_out.ok is False
+            assert timed_out.reason == "timeout"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_and_ambiguous_order_post_retry_guard_chromium(tmp_path):
+    """Retries wait for in-flight POSTs, retry on 8701, and halt on 500/requestfailed/timeout."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    html = b"""<!doctype html><html><body>
+    <button id="send" type="button">Send</button>
+    <script>
+      let hits = 0;
+      document.querySelector('#send').addEventListener('click', () => {
+        hits += 1;
+        fetch('/core/api/v2/order', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({attempt: hits}),
+        }).catch(() => {});
+      });
+    </script></body></html>"""
+
+    scenario = {"name": "slow_accept", "posts": 0}
+    lock = threading.Lock()
+
+    class _GuardHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            with lock:
+                scenario["posts"] += 1
+                num = scenario["posts"]
+                name = scenario["name"]
+            if name == "slow_accept":
+                time.sleep(0.55)
+                code, payload = 200, {"isSuccessful": True}
+            elif name == "slow_8701_then_ok":
+                if num == 1:
+                    time.sleep(0.40)
+                    code, payload = 200, {
+                        "isSuccessful": False,
+                        "omsError": [{"code": 8701, "name": "OmsCustomError"}],
+                        "message": "8701: outside hours",
+                    }
+                else:
+                    code, payload = 200, {"isSuccessful": True}
+            elif name == "http_500":
+                code, payload = 500, {"error": "internal"}
+            elif name == "short_window_accept":
+                time.sleep(0.50)
+                code, payload = 200, {"isSuccessful": True}
+            else:
+                code, payload = 200, {"isSuccessful": True}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GuardHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(
+        SelectorsConfig(
+            submit_button=["#send"],
+            success_indicators=[".ok"],
+            error_indicators=[".err"],
+            confirm_wait_ms=1200,
+            confirm_poll_ms=25,
+        ),
+        tmp_path / "shots",
+    )
+    try:
+        # 1) Slow accepted POST #1 (550ms > retry_interval_ms=250ms) suppresses Attempt 2
+        scenario.update({"name": "slow_accept", "posts": 0})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            out1 = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="guard-slow-accept"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=10),
+            )
+            assert out1.status == "SUBMITTED"
+            assert out1.attempts == 1
+            assert scenario["posts"] == 1
+            assert len(out1.http_responses) == 1
+
+        # 2) Slow 8701 POST #1 (400ms > 250ms) waits for 8701, then retries Attempt 2 -> SUBMITTED
+        scenario.update({"name": "slow_8701_then_ok", "posts": 0})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            out2 = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="guard-slow-8701"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=10),
+            )
+            assert out2.status == "SUBMITTED"
+            assert out2.attempts == 2
+            assert scenario["posts"] == 2
+
+        # 3a) HTTP 500 on POST #1 halts retries safely as UNKNOWN
+        scenario.update({"name": "http_500", "posts": 0})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            out3a = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="guard-http-500"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=10),
+            )
+            assert out3a.status == "UNKNOWN"
+            assert out3a.attempts == 1
+            assert scenario["posts"] == 1
+            assert out3a.attempt_timings[-1].retry_stop_reason == "ambiguous_order_post_response"
+
+        # 3b) Aborted requestfailed on POST #1 halts retries safely as UNKNOWN
+        scenario.update({"name": "http_500", "posts": 0})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            await page.route("**/core/api/v2/order", lambda route: route.abort("failed"))
+            out3b = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="guard-req-failed"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=10),
+            )
+            assert out3b.status == "UNKNOWN"
+            assert out3b.attempts == 1
+            assert out3b.attempt_timings[-1].retry_stop_reason == "ambiguous_order_post_response"
+            assert out3b.http_responses[0].get("request_failed")
+
+        # 4) Short retry_window_ms (250ms) stops retry without clicking Attempt 2 and catches OK
+        scenario.update({"name": "short_window_accept", "posts": 0})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            out4 = await adapter.execute_prepared_order(
+                page,
+                SimpleNamespace(user_id=1, order_key="guard-short-window"),
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=250,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=10),
+            )
+            assert out4.status == "SUBMITTED"
+            assert out4.attempts == 1
+            assert scenario["posts"] == 1
+            assert out4.attempt_timings[-1].retry_stop_reason == "inflight_order_post_unresolved"
     finally:
         await browser.shutdown()
         server.shutdown()

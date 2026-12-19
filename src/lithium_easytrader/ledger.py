@@ -911,10 +911,14 @@ class Ledger:
                     'compensate_broker_clock_offset',
                     'open_click_lead_enabled',
                     'open_click_lead_safety_margin_ms',
+                    'open_click_lead_estimator',
+                    'open_click_lead_include_one_way',
                     'runtime_open_click_mode',
                     'runtime_compensate_broker_clock_offset',
                     'runtime_open_click_lead_enabled',
-                    'runtime_open_click_lead_safety_margin_ms'
+                    'runtime_open_click_lead_safety_margin_ms',
+                    'runtime_open_click_lead_estimator',
+                    'runtime_open_click_lead_include_one_way'
                 )
                 """
             ).fetchall()
@@ -952,6 +956,16 @@ class Ledger:
                 margin_val = -1
             if 0 <= margin_val <= 200:
                 out["open_click_lead_safety_margin_ms"] = margin_val
+        estimator_raw = data.get("open_click_lead_estimator", "")
+        if estimator_raw not in ("min", "median"):
+            estimator_raw = data.get("runtime_open_click_lead_estimator", "")
+        if estimator_raw in ("min", "median"):
+            out["open_click_lead_estimator"] = estimator_raw
+        include_one_way = data.get("open_click_lead_include_one_way", "")
+        if include_one_way not in ("true", "false"):
+            include_one_way = data.get("runtime_open_click_lead_include_one_way", "")
+        if include_one_way in ("true", "false"):
+            out["open_click_lead_include_one_way"] = include_one_way == "true"
         return out
 
     def set_runtime_execution_settings(
@@ -961,6 +975,8 @@ class Ledger:
         compensate_broker_clock_offset: bool,
         open_click_lead_enabled: bool | None = None,
         open_click_lead_safety_margin_ms: int | None = None,
+        open_click_lead_estimator: str | None = None,
+        open_click_lead_include_one_way: bool | None = None,
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
@@ -974,6 +990,13 @@ class Ledger:
             raise ValueError(
                 "open_click_lead_safety_margin_ms must be an integer between 0 and 200"
             )
+        estimator_clean: str | None = None
+        if open_click_lead_estimator is not None:
+            estimator_clean = open_click_lead_estimator.strip().lower()
+            if estimator_clean not in ("min", "median"):
+                raise ValueError(
+                    f"Unsupported open_click_lead_estimator: {open_click_lead_estimator!r}"
+                )
         now_iso = now_tehran().isoformat()
         pairs: list[tuple[str, str]] = [
             ("open_click_mode", mode),
@@ -995,6 +1018,15 @@ class Ledger:
                 (
                     "open_click_lead_safety_margin_ms",
                     str(open_click_lead_safety_margin_ms),
+                )
+            )
+        if estimator_clean is not None:
+            pairs.append(("open_click_lead_estimator", estimator_clean))
+        if open_click_lead_include_one_way is not None:
+            pairs.append(
+                (
+                    "open_click_lead_include_one_way",
+                    "true" if open_click_lead_include_one_way else "false",
                 )
             )
         with self._connect() as conn:
