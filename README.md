@@ -204,16 +204,18 @@ click latency is not subtracted.
 orders (`in_page` by default):
 
 - `in_page` (default): one click pre-armed inside the page (`OPEN_CLICK_ARM_LEAD_MS` =
-  80 ms early) using an absolute wall-epoch target (`targetEpochMs - Date.now()`
+  200 ms early) using an absolute wall-epoch target (`targetEpochMs - Date.now()`
   plus a `performance.now()` rearm loop and a bounded final short spin) so claim,
   policy checks, Playwright IPC latency, and timer coalescing do not delay dispatch.
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
 Right before live opening dispatch (`T - 5s`), the scheduler runs a warm authenticated
-in-page `GET /easy/api/account/server-time/<epoch_ms>` probe (upgrading `http-date-edge`
-to `oms-server-time` when RTT-compensated samples succeed, or issuing a single keep-alive
-for subsequent users sharing the open) to keep the browser connection hot into `08:45:00`.
+in-page `GET /easy/api/account/server-time/<epoch_ms>` probe (reusing EasyTrader's
+same-origin `Authorization` header passively captured in memory during prewarm — never
+logged or persisted — to upgrade `http-date-edge` to `oms-server-time` when
+RTT-compensated samples succeed, or issuing a single keep-alive for subsequent users
+sharing the open) to keep the browser connection hot into `08:45:00`.
 
 An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`,
 `OPEN_CLICK_LEAD_ENABLED`, `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS`,

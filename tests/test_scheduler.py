@@ -307,7 +307,7 @@ async def test_scheduler_paces_same_user_same_symbol_orders_over_350ms(tmp_path:
     alice = ledger.create_user("alice", hash_password("AlicePass123!"))
     bob = ledger.create_user("bob", hash_password("BobPass1234!"))
 
-    target = now_tehran() + timedelta(seconds=0.3)
+    target = now_tehran() + timedelta(seconds=0.6)
     # Alice has two live orders on 'فولاد' (one with Arabic Yeh/Kaf variant or space) + one 'شستا'
     ledger.import_orders(
         alice.id,
@@ -1784,6 +1784,7 @@ async def test_open_click_mode_in_page_arms_single_click_and_respects_compensati
     """in_page mode arms a single in-page click and still respects compensation."""
     from lithium_easytrader.scheduler import OPEN_CLICK_ARM_LEAD_MS
 
+    assert OPEN_CLICK_ARM_LEAD_MS == 200
     scheduler, order = first_submit_fixture(tmp_path)
     scheduler.settings.open_click_mode = "in_page"
     scheduler.settings.broker_clock_sync_enabled = True
@@ -2486,6 +2487,7 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
                 return OmsClockProbeResult(
                     ok=False,
                     keepalive_only=not warmup and probe_count <= 1,
+                    auth_header_used=False,
                     probes_attempted=probe_count,
                     reason="http_401",
                 )
@@ -2493,6 +2495,7 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
                 return OmsClockProbeResult(
                     ok=True,
                     keepalive_only=True,
+                    auth_header_used=True,
                     offset_ms=144.0,
                     rtt_ms=7.5,
                     probes_attempted=1,
@@ -2502,6 +2505,7 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
             return OmsClockProbeResult(
                 ok=True,
                 keepalive_only=False,
+                auth_header_used=True,
                 offset_ms=145.0,
                 rtt_ms=8.0,
                 probes_attempted=5,
@@ -2549,7 +2553,11 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
     assert scheduler._open_edges[open_at.isoformat()].offset_ms == 145.0
     assert scheduler._open_edges[open_at.isoformat()].rtt_ms == 8.0
     assert scheduler.ledger.get_broker_clock_status().source == "oms-server-time"
-    assert any(a.event == "open_oms_clock_ready" for a in scheduler.ledger.list_audit_logs())
+    ready_logs = [
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "open_oms_clock_ready"
+    ]
+    assert len(ready_logs) == 1
+    assert json.loads(ready_logs[0].details_json)["auth_header_used"] is True
     assert exec_clicks[-1] == (uid1, "oms-u1", open_at - timedelta(milliseconds=145.0))
 
     wall["now"] = open_at - timedelta(seconds=30)
@@ -2559,7 +2567,11 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
     assert probe_calls[0]["probe_count"] == 4
     assert probe_calls[1]["warmup"] is False
     assert probe_calls[1]["probe_count"] == 1
-    assert any(a.event == "open_oms_keepalive_ok" for a in scheduler.ledger.list_audit_logs())
+    ka_logs = [
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "open_oms_keepalive_ok"
+    ]
+    assert len(ka_logs) == 1
+    assert json.loads(ka_logs[0].details_json)["auth_header_used"] is True
 
     # Unavailable probe preserves existing http-date-edge fallback cleanly
     open_at2 = datetime.fromisoformat("2026-12-20T08:45:00+03:30")
@@ -2592,7 +2604,11 @@ async def test_scheduler_in_page_oms_clock_probe_upgrade_keepalive_and_fallback(
     edge2 = scheduler._open_edges[open_at2.isoformat()]
     assert edge2.source == "http-date-edge"
     assert edge2.offset_ms == 12.0
-    assert any(a.event == "open_oms_clock_unavailable" for a in scheduler.ledger.list_audit_logs())
+    unavail_logs = [
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "open_oms_clock_unavailable"
+    ]
+    assert len(unavail_logs) == 1
+    assert json.loads(unavail_logs[0].details_json)["auth_header_used"] is False
     assert exec_clicks[-1] == (uid1, "oms-fail", open_at2 - timedelta(milliseconds=12.0))
 
 

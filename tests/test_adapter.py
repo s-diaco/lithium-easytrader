@@ -2335,3 +2335,209 @@ async def test_inflight_and_ambiguous_order_post_retry_guard_chromium(tmp_path):
         server.server_close()
 
 
+@pytest.mark.asyncio
+async def test_probe_in_page_oms_clock_auth_header_capture_and_privacy_chromium(tmp_path):
+    """prewarm_order captures same-origin Authorization in memory for probe_in_page_oms_clock."""
+    from types import SimpleNamespace
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    token_1 = "Bearer secret-oms-token-xyz"
+    token_2 = "Bearer refreshed-oms-token-2"
+    html = b"""<!doctype html><html><body>
+    <div id="auth-ok">ok</div>
+    <button id="buy" type="button">Buy</button>
+    <button id="sell" type="button">Sell</button>
+    <input id="qty" value="" />
+    <input id="price" value="" />
+    <button id="submit" type="button">Submit</button>
+    <script>
+      fetch('/easy/api/account/server-time/1', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer secret-oms-token-xyz', Accept: 'application/json' },
+      });
+    </script>
+    </body></html>"""
+    seen: list[tuple[str, str, dict[str, str]]] = []
+    lock = threading.Lock()
+
+    class _AuthClockHandler(http.server.BaseHTTPRequestHandler):
+        def _write_cors(self):
+            origin = self.headers.get("Origin")
+            if origin:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._write_cors()
+            self.end_headers()
+
+        def do_GET(self):
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            if self.path.startswith("/easy/api/account/server-time/"):
+                with lock:
+                    seen.append((self.headers.get("Host", ""), self.path, hdrs))
+                auth = hdrs.get("authorization", "")
+                if auth in (token_1, token_2):
+                    server_ts = int(time.time() * 1000) + 95
+                    body = json.dumps({"diff": 95, "serverTimestamp": server_ts}).encode()
+                    self.send_response(200)
+                else:
+                    body = b'{"error":"unauthorized"}'
+                    self.send_response(401)
+                self._write_cors()
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthClockHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    base = f"http://127.0.0.1:{port}/"
+    st_url = f"http://127.0.0.1:{port}/easy/api/account/server-time"
+    cross_url = f"http://localhost:{port}/easy/api/account/server-time"
+    selectors = SelectorsConfig(
+        base_url=base,
+        trade_url=base,
+        authenticated_indicators=["#auth-ok"],
+        login_indicators=[],
+        buy_tab=["#buy"],
+        sell_tab=["#sell"],
+        quantity_input=["#qty"],
+        price_input=["#price"],
+        submit_button=["#submit"],
+    )
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(selectors, tmp_path / "shots")
+    order = SimpleNamespace(
+        user_id=1,
+        order_key="auth-probe-test",
+        symbol="فولاد",
+        side="buy",
+        quantity=10,
+        price=5000,
+    )
+    try:
+        async with browser.page_lease() as page:
+            # 1) Before any capture, probe has no header and hits 401
+            await page.set_content("<!doctype html><html><body>blank</body></html>")
+            before = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=2, warmup=True, interval_ms=10, timeout_s=2.0
+            )
+            assert before.ok is False
+            assert before.auth_header_used is False
+
+            # 2) prewarm_order passively captures same-origin Authorization header
+            seen.clear()
+            prepared = await adapter.prewarm_order(page, order)
+            res = await adapter.probe_in_page_oms_clock(
+                page, st_url, probe_count=3, warmup=True, interval_ms=10, timeout_s=2.5
+            )
+            assert res.ok is True
+            assert res.auth_header_used is True
+            assert res.offset_ms is not None and abs(res.offset_ms - 95.0) < 60.0
+            probe_hdrs = [h for _host, path, h in seen if path != "/easy/api/account/server-time/1"]
+            assert probe_hdrs
+            assert all(h.get("authorization") == token_1 for h in probe_hdrs)
+            assert all("cache-control" not in h and "pragma" not in h for h in probe_hdrs)
+
+            # 3) Privacy: token never appears in PrewarmResult, OmsClockProbeResult, or samples
+            leaked_targets = (
+                repr(prepared) + repr(res) + json.dumps(list(res.samples))
+            )
+            assert "secret-oms-token-xyz" not in leaked_targets
+            assert "Bearer" not in leaked_targets
+
+            # 4) Origin scoping: different origin does NOT receive cached Authorization
+            seen.clear()
+            cross = await adapter.probe_in_page_oms_clock(
+                page, cross_url, probe_count=1, warmup=False, interval_ms=0, timeout_s=2.0
+            )
+            assert cross.ok is False
+            assert cross.auth_header_used is False
+            assert cross.reason == "http_401"
+            assert all("authorization" not in h for _host, _path, h in seen)
+
+            # 5) Explicit auth_header works even without a cache entry for that origin
+            seen.clear()
+            explicit = await adapter.probe_in_page_oms_clock(
+                page,
+                cross_url,
+                probe_count=1,
+                warmup=False,
+                interval_ms=0,
+                timeout_s=2.0,
+                auth_header=token_2,
+            )
+            assert explicit.ok is True
+            assert explicit.auth_header_used is True
+            assert seen and seen[-1][2].get("authorization") == token_2
+            assert "refreshed-oms-token-2" not in repr(explicit)
+
+            # 6) Page reference is cached now and cleared on close
+            assert page in adapter._page_auth_headers
+            closed_page = page
+        await asyncio.sleep(0.05)
+        assert closed_page not in adapter._page_auth_headers
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_capture_request_auth_async_all_headers_fallback(tmp_path):
+    """_capture_request_auth_async falls back to req.all_headers() when sync headers lack auth."""
+
+    class _StubPage:
+        def __init__(self):
+            self.on_close = None
+
+        def once(self, event, cb):
+            if event == "close":
+                self.on_close = cb
+
+    class _StubReq:
+        headers: dict[str, str] = {}
+
+        async def all_headers(self):
+            return {"Authorization": "Bearer sw-header-token"}
+
+    adapter = EasyTraderAdapter(SelectorsConfig(), tmp_path / "shots")
+    page = _StubPage()
+    await adapter._capture_request_auth_async(
+        page,
+        _StubReq(),
+        "https://api-mts.orbis.easytrader.ir/easy/api/account/server-time/123",
+    )
+    assert (
+        adapter._get_page_auth_header(
+            page,
+            "https://api-mts.orbis.easytrader.ir/easy/api/account/server-time",
+        )
+        == "Bearer sw-header-token"
+    )
+    assert (
+        adapter._get_page_auth_header(page, "https://d.easytrader.ir/api/other")
+        is None
+    )
+    assert page.on_close is not None
+    page.on_close(page)
+    assert page not in adapter._page_auth_headers

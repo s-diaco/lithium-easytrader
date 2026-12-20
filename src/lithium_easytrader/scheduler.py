@@ -53,9 +53,10 @@ OPEN_EDGE_LEAD_S = 180
 OPEN_EDGE_PROBES = 5
 # Leave the last seconds for prewarm and the precision wait.
 OPEN_EDGE_MIN_REMAINING_S = 20
-# Claim is about 5–21ms, the dispatch gate about 1–10ms, and CDP IPC ~15–35ms.
-# Arm the page timer early enough that all of that completes before the target.
-OPEN_CLICK_ARM_LEAD_MS = 80
+# Claim is about 5–21ms, the dispatch gate about 1–17ms, and CDP IPC ~15–35ms.
+# On contended vCPUs, 80ms still overshot planned_click_at by +19ms; arm 200ms
+# early so SQLite claim, policy checks, and CDP IPC always finish first.
+OPEN_CLICK_ARM_LEAD_MS = 200
 # Minimum spacing between pre-open click-to-send probe clicks (seconds).
 OPEN_CLICK_LEAD_INTERVAL_S = 1.5
 # Warm authenticated in-page OMS server-time probe + keep-alive lead before open.
@@ -1470,6 +1471,7 @@ class OrderScheduler:
                                                 "offset_ms": oms_res.offset_ms,
                                                 "rtt_ms": oms_res.rtt_ms,
                                                 "one_way_ms": round(oms_res.rtt_ms / 2.0, 2),
+                                                "auth_header_used": oms_res.auth_header_used,
                                                 "probes_attempted": oms_res.probes_attempted,
                                                 "probes_valid": oms_res.probes_valid,
                                                 "probes_kept": oms_res.probes_kept,
@@ -1487,6 +1489,7 @@ class OrderScheduler:
                                                 "open_at": open_key,
                                                 "offset_ms": oms_res.offset_ms,
                                                 "rtt_ms": oms_res.rtt_ms,
+                                                "auth_header_used": oms_res.auth_header_used,
                                                 "samples": list(oms_res.samples),
                                             },
                                         )
@@ -1500,6 +1503,7 @@ class OrderScheduler:
                                                 "open_at": open_key,
                                                 "keepalive_only": not need_clock_sync,
                                                 "reason": oms_res.reason,
+                                                "auth_header_used": oms_res.auth_header_used,
                                                 "probes_attempted": oms_res.probes_attempted,
                                                 "probes_valid": oms_res.probes_valid,
                                                 "probes_kept": oms_res.probes_kept,
