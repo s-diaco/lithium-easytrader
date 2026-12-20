@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.10.0...v0.10.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* reuse same-origin Authorization header for OMS clock probe and raise arm lead to 200ms ([dad51b4](https://github.com/s-diaco/lithium-easytrader/commit/dad51b43a55cd1e3a9fbcdc6b78e52e6c02e6d24))
+* reuse same-origin Authorization header for OMS clock probe and raise arm lead to 200ms ([3c386ec](https://github.com/s-diaco/lithium-easytrader/commit/3c386ec6332c6728bed4f5a4f4e5968ff4faeaef))
+
 ## [0.10.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.9.1...v0.10.0) (2026-12-19)
 
 
