@@ -107,10 +107,14 @@ IN_PAGE_CLICK_JS = """(btn, targetEpochMs) => new Promise((resolve) => {
 
 # Warm authenticated OMS server-time probe + HTTP/2/SW keep-alive executed in-page.
 # Avoid cache-control/pragma headers so CORS preflights are not re-triggered.
-IN_PAGE_OMS_CLOCK_PROBE_JS = """async ({ baseUrl, count, intervalMs }) => {
+IN_PAGE_OMS_CLOCK_PROBE_JS = """async ({ baseUrl, count, intervalMs, authHeader }) => {
     const cleanBase = String(baseUrl || '').replace(/\\/+$/, '');
     const total = Math.max(1, Number(count) || 1);
     const spacing = Math.max(0, Number(intervalMs) || 0);
+    const headers = { Accept: 'application/json' };
+    if (typeof authHeader === 'string' && authHeader.trim()) {
+        headers.Authorization = authHeader.trim();
+    }
     const samples = [];
     for (let i = 0; i < total; i++) {
         if (i > 0 && spacing > 0) {
@@ -127,7 +131,7 @@ IN_PAGE_OMS_CLOCK_PROBE_JS = """async ({ baseUrl, count, intervalMs }) => {
             const resp = await fetch(`${cleanBase}/${t0Wall}`, {
                 method: 'GET',
                 credentials: 'include',
-                headers: { Accept: 'application/json' },
+                headers,
             });
             rttMs = performance.now() - t0Perf;
             status = resp.status;
@@ -203,6 +207,28 @@ def is_login_redirect_url(url: str) -> bool:
     parsed = urlparse(url)
     target = f"{parsed.netloc}{parsed.path}".lower()
     return bool(LOGIN_PATH_RE.search(target))
+
+
+def _origin_key(url: str) -> str | None:
+    """Return normalized scheme://host[:port] origin key for http(s) URLs."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if scheme not in ("http", "https") or not netloc:
+        return None
+    return f"{scheme}://{netloc}"
+
+
+def _extract_auth_header(headers: object) -> str | None:
+    """Extract stripped Authorization header value from a mapping, case-insensitively."""
+    if not isinstance(headers, dict):
+        return None
+    for key, val in headers.items():
+        if isinstance(key, str) and key.lower() == "authorization" and isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                return cleaned
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +355,7 @@ class OmsClockProbeResult:
 
     ok: bool
     keepalive_only: bool = False
+    auth_header_used: bool = False
     offset_ms: float | None = None
     rtt_ms: float | None = None
     probes_attempted: int = 0
@@ -690,6 +717,52 @@ class EasyTraderAdapter:
         self.artifacts_dir = artifacts_dir
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self._monitors: dict[Page, OutcomeMonitor] = {}
+        # Ephemeral per-page, per-origin Authorization headers kept only in memory
+        # so the T-5s in-page OMS server-time probe stays authenticated without
+        # ever logging or persisting token values.
+        self._page_auth_headers: dict[Page, dict[str, str]] = {}
+
+    def _remember_page_auth_header(self, page: Page, url: str, auth_header: str) -> None:
+        origin = _origin_key(url)
+        cleaned = auth_header.strip()
+        if not origin or not cleaned:
+            return
+        if page not in self._page_auth_headers:
+            self._page_auth_headers[page] = {}
+            if callable(getattr(page, "once", None)):
+                with suppress(Exception):
+                    page.once("close", lambda _: self._page_auth_headers.pop(page, None))
+        self._page_auth_headers[page][origin] = cleaned
+
+    def _get_page_auth_header(self, page: Page, url: str) -> str | None:
+        origin = _origin_key(url)
+        if not origin:
+            return None
+        return self._page_auth_headers.get(page, {}).get(origin)
+
+    def _capture_request_auth_sync(self, page: Page, req: object, url: str) -> bool:
+        auth = _extract_auth_header(getattr(req, "headers", None))
+        if auth is None:
+            return False
+        self._remember_page_auth_header(page, url, auth)
+        return True
+
+    async def _capture_request_auth_async(self, page: Page, req: object, url: str) -> None:
+        if self._capture_request_auth_sync(page, req, url):
+            return
+        all_headers_fn = getattr(req, "all_headers", None)
+        if not callable(all_headers_fn):
+            return
+        with suppress(Exception):
+            raw_coro = all_headers_fn()
+            headers = (
+                await asyncio.wait_for(raw_coro, timeout=0.2)
+                if inspect.isawaitable(raw_coro)
+                else raw_coro
+            )
+            auth = _extract_auth_header(headers)
+            if auth is not None:
+                self._remember_page_auth_header(page, url, auth)
 
     async def _find_first(
         self,
@@ -1058,6 +1131,9 @@ class EasyTraderAdapter:
         oms_state: dict[str, dict[str, object] | None] = {"server_time": None}
         server_time_tasks: set[asyncio.Task[None]] = set()
         server_time_listener = False
+        request_listener = False
+        ctx_request_listener = False
+        ctx = getattr(page, "context", None)
 
         async def _capture_server_time(resp: object, status_val: int | None) -> None:
             json_fn = getattr(resp, "json", None)
@@ -1076,16 +1152,42 @@ class EasyTraderAdapter:
             if parsed is not None:
                 oms_state["server_time"] = parsed
 
+        def _spawn_prewarm_task(coro: object) -> None:
+            task = asyncio.create_task(coro)  # type: ignore[arg-type]
+            server_time_tasks.add(task)
+            task.add_done_callback(server_time_tasks.discard)
+
+        def _on_prewarm_request(req: object) -> None:
+            with suppress(Exception):
+                req_url = str(getattr(req, "url", "") or "")
+                if self._capture_request_auth_sync(page, req, req_url):
+                    return
+                req_path = urlparse(req_url).path
+                if SERVER_TIME_PATH_RE.search(req_path) or ORDER_API_PATH_RE.search(req_path):
+                    _spawn_prewarm_task(self._capture_request_auth_async(page, req, req_url))
+
         def _on_prewarm_response(resp: object) -> None:
             with suppress(Exception):
                 resp_url = str(getattr(resp, "url", "") or "")
-                if not SERVER_TIME_PATH_RE.search(urlparse(resp_url).path):
-                    return
+                resp_path = urlparse(resp_url).path
                 raw_status = getattr(resp, "status", None)
                 status_val = int(raw_status) if raw_status is not None else None
-                task = asyncio.create_task(_capture_server_time(resp, status_val))
-                server_time_tasks.add(task)
-                task.add_done_callback(server_time_tasks.discard)
+                if status_val is not None and 200 <= status_val < 300:
+                    req = getattr(resp, "request", None)
+                    if (
+                        req is not None
+                        and not self._capture_request_auth_sync(page, req, resp_url)
+                        and (
+                            SERVER_TIME_PATH_RE.search(resp_path)
+                            or self._get_page_auth_header(page, resp_url) is None
+                        )
+                    ):
+                        _spawn_prewarm_task(
+                            self._capture_request_auth_async(page, req, resp_url)
+                        )
+                if not SERVER_TIME_PATH_RE.search(resp_path):
+                    return
+                _spawn_prewarm_task(_capture_server_time(resp, status_val))
 
         if callable(getattr(page, "on", None)) and callable(
             getattr(page, "remove_listener", None)
@@ -1093,6 +1195,17 @@ class EasyTraderAdapter:
             with suppress(Exception):
                 page.on("response", _on_prewarm_response)
                 server_time_listener = True
+            with suppress(Exception):
+                page.on("request", _on_prewarm_request)
+                request_listener = True
+        if (
+            ctx is not None
+            and callable(getattr(ctx, "on", None))
+            and callable(getattr(ctx, "remove_listener", None))
+        ):
+            with suppress(Exception):
+                ctx.on("request", _on_prewarm_request)
+                ctx_request_listener = True
 
         try:
             result = await self._prewarm_order_body(page, order)
@@ -1109,6 +1222,12 @@ class EasyTraderAdapter:
             if server_time_listener:
                 with suppress(Exception):
                     page.remove_listener("response", _on_prewarm_response)
+            if request_listener:
+                with suppress(Exception):
+                    page.remove_listener("request", _on_prewarm_request)
+            if ctx_request_listener and ctx is not None:
+                with suppress(Exception):
+                    ctx.remove_listener("request", _on_prewarm_request)
             for task in list(server_time_tasks):
                 if not task.done():
                     task.cancel()
@@ -1232,6 +1351,7 @@ class EasyTraderAdapter:
         warmup: bool = True,
         interval_ms: int = 60,
         timeout_s: float = 2.5,
+        auth_header: str | None = None,
     ) -> OmsClockProbeResult:
         """Run warm authenticated in-page GET /server-time probes and keep the connection hot."""
         if not callable(getattr(page, "evaluate", None)):
@@ -1240,6 +1360,12 @@ class EasyTraderAdapter:
         if not clean_url:
             return OmsClockProbeResult(ok=False, reason="server_time_url_empty")
 
+        effective_auth = (
+            auth_header.strip()
+            if isinstance(auth_header, str) and auth_header.strip()
+            else self._get_page_auth_header(page, clean_url)
+        )
+        auth_used = bool(effective_auth)
         keepalive_only = (not warmup) and probe_count <= 1
         total_count = 1 if keepalive_only else (1 if warmup else 0) + max(2, probe_count)
         try:
@@ -1250,12 +1376,14 @@ class EasyTraderAdapter:
                         "baseUrl": clean_url,
                         "count": total_count,
                         "intervalMs": max(0, interval_ms),
+                        "authHeader": effective_auth,
                     },
                 )
         except TimeoutError:
             return OmsClockProbeResult(
                 ok=False,
                 keepalive_only=keepalive_only,
+                auth_header_used=auth_used,
                 probes_attempted=total_count,
                 reason="timeout",
             )
@@ -1263,6 +1391,7 @@ class EasyTraderAdapter:
             return OmsClockProbeResult(
                 ok=False,
                 keepalive_only=keepalive_only,
+                auth_header_used=auth_used,
                 probes_attempted=total_count,
                 reason=f"evaluate_error:{type(exc).__name__}",
             )
@@ -1271,6 +1400,7 @@ class EasyTraderAdapter:
             return OmsClockProbeResult(
                 ok=False,
                 keepalive_only=keepalive_only,
+                auth_header_used=auth_used,
                 probes_attempted=total_count,
                 reason="invalid_payload",
             )
@@ -1335,6 +1465,7 @@ class EasyTraderAdapter:
                 return OmsClockProbeResult(
                     ok=True,
                     keepalive_only=True,
+                    auth_header_used=auth_used,
                     offset_ms=off_num,
                     rtt_ms=float(first["rtt_ms"]),
                     probes_attempted=1,
@@ -1344,6 +1475,7 @@ class EasyTraderAdapter:
             return OmsClockProbeResult(
                 ok=False,
                 keepalive_only=True,
+                auth_header_used=auth_used,
                 probes_attempted=1,
                 probes_valid=0,
                 samples=tuple(sanitized),
@@ -1370,6 +1502,7 @@ class EasyTraderAdapter:
             return OmsClockProbeResult(
                 ok=False,
                 keepalive_only=False,
+                auth_header_used=auth_used,
                 probes_attempted=len(sanitized) or total_count,
                 probes_valid=len(readings),
                 probes_kept=len(kept),
@@ -1380,6 +1513,7 @@ class EasyTraderAdapter:
         return OmsClockProbeResult(
             ok=True,
             keepalive_only=False,
+            auth_header_used=auth_used,
             offset_ms=round(averaged[0], 2),
             rtt_ms=round(averaged[1], 2),
             probes_attempted=len(sanitized) or total_count,
@@ -1482,16 +1616,34 @@ class EasyTraderAdapter:
 
         def _on_probe_request(req: object) -> None:
             with suppress(Exception):
+                req_url = str(getattr(req, "url", "") or "")
+                parsed_url = urlparse(req_url)
+                if not ORDER_API_PATH_RE.search(parsed_url.path):
+                    return
+                if not self._capture_request_auth_sync(page, req, req_url):
+                    task = asyncio.create_task(self._capture_request_auth_async(page, req, req_url))
+                    pending_tasks.add(task)
+                    task.add_done_callback(pending_tasks.discard)
                 method = str(getattr(req, "method", "") or "").upper()
                 if method != "POST":
-                    return
-                parsed_url = urlparse(str(getattr(req, "url", "") or ""))
-                if not ORDER_API_PATH_RE.search(parsed_url.path):
                     return
                 done_ev = active_done[0]
                 if done_ev is not None and not done_ev.is_set() and active_req_mono[0] is None:
                     active_req_mono[0] = time.perf_counter()
                     active_req_id[0] = id(req)
+
+        def _on_ctx_auth_request(req: object) -> None:
+            with suppress(Exception):
+                req_url = str(getattr(req, "url", "") or "")
+                req_path = urlparse(req_url).path
+                if not (
+                    ORDER_API_PATH_RE.search(req_path) or SERVER_TIME_PATH_RE.search(req_path)
+                ):
+                    return
+                if not self._capture_request_auth_sync(page, req, req_url):
+                    task = asyncio.create_task(self._capture_request_auth_async(page, req, req_url))
+                    pending_tasks.add(task)
+                    task.add_done_callback(pending_tasks.discard)
 
         def _on_probe_response(resp: object) -> None:
             with suppress(Exception):
@@ -1510,11 +1662,21 @@ class EasyTraderAdapter:
                 pending_tasks.add(task)
                 task.add_done_callback(pending_tasks.discard)
 
+        ctx = getattr(page, "context", None)
+        ctx_auth_listener = False
         try:
             with suppress(Exception):
                 page.on("request", _on_probe_request)
                 page.on("response", _on_probe_response)
                 listeners_attached = True
+            if (
+                ctx is not None
+                and callable(getattr(ctx, "on", None))
+                and callable(getattr(ctx, "remove_listener", None))
+            ):
+                with suppress(Exception):
+                    ctx.on("request", _on_ctx_auth_request)
+                    ctx_auth_listener = True
 
             touched_form = True
             await price_loc.fill(str(probe_price), timeout=fill_timeout_ms)
@@ -1640,6 +1802,9 @@ class EasyTraderAdapter:
                     page.remove_listener("request", _on_probe_request)
                 with suppress(Exception):
                     page.remove_listener("response", _on_probe_response)
+            if ctx_auth_listener and ctx is not None:
+                with suppress(Exception):
+                    ctx.remove_listener("request", _on_ctx_auth_request)
             for task in list(pending_tasks):
                 if not task.done():
                     task.cancel()
