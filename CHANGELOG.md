@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.11.0...v0.11.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* preserve open_click_lead_enabled across restarts in in_page_fetch mode ([0765f5c](https://github.com/s-diaco/lithium-easytrader/commit/0765f5c4d1df06bf37a9fa42cabe1ae2d5d04789))
+* preserve open_click_lead_enabled across restarts in in_page_fetch mode ([f0556cd](https://github.com/s-diaco/lithium-easytrader/commit/f0556cd4406890f08da9bb3062e5d920442b422e))
+
 ## [0.11.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.10.1...v0.11.0) (2026-12-21)
 
 
