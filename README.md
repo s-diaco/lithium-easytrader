@@ -12,13 +12,15 @@ Low-memory scheduled stock order executor and FastAPI + HTMX + Jinja2 control da
 - **Legitimate Human-in-the-Loop Auth**: No CAPTCHA bypassing. Each user signs in directly from the **EasyTrader Session** card inside the Web Dashboard (**Log in to EasyTrader**, streaming an isolated per-user Chromium window over WebSocket where they enter credentials, CAPTCHA, and OTP), or can optionally run `lithium-easytrader login` locally and upload `storage_state.json` under **Advanced**.
 - **Multi-Stage `Asia/Tehran` Precision Execution**:
   - `T - 10m`: Session health verification + alert if expired.
-  - `T - 3m`: Several `http-date-edge` round-trips, averaged with a stalled sample dropped, for the opening clicks.
-  - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot.
-  - `T`: Cooperative not-before wait with a wall-clock recheck, durable claim, and pre-bound submit click; log claim and click lateness separately.
+  - `T - 3m`: Background pre-open `oms-server-time` / `http-date-edge` round-trips, averaged with outliers dropped, for opening dispatch.
+  - `T - 60s`: Pre-warm page, select symbol/side, populate quantity & price, verify readback values, capture pre-warm screenshot, and (in `in_page_fetch` mode) capture the order `POST` template locally pre-network.
+  - Pre-`08:45:00` (optional, `OPEN_CLICK_LEAD_ENABLED=true`): Warm CORS `OPTIONS /core/api/v2/order` and sample click-to-send lead shortly before `08:45:00 - OPEN_CLICK_LEAD_GUARD_S`.
+  - `T - 5s`: Warm authenticated in-page `oms-server-time` probe (or keep-alive for shared opens) to refine OMS clock offset and keep the connection hot.
+  - `T`: Cooperative not-before wait with wall-clock recheck, durable claim, and pre-armed in-page click (`in_page`), direct `fetch` (`in_page_fetch`), or Playwright fallback (`single`); log claim and dispatch lateness separately.
 - **SEO 300 ms Rule & Fast-Open Execution**:
   - Enforces a strict `>= 300 ms` click-to-click minimum interval (`MIN_SYMBOL_ORDER_INTERVAL_MS=350` default with 50 ms jitter buffer) per `(user_id, symbol)` across bounded early-rejection retries and concurrent same-symbol orders.
-  - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) on the retry interval only (does not wait for broker poll/confirm between clicks). `UNKNOWN` no longer stops the click loop; after the budget ends, `UNKNOWN` is recorded only if no success/failure was confirmed. Non-retryable explicit rejections still stop further clicks.
-  - Probes `d.easytrader.ir` HTTP `Date` headers diagnostically (fast and second-edge modes). A few minutes before the open the scheduler averages its own edge round-trips in the background and drops outliers. `COMPENSATE_BROKER_CLOCK_OFFSET` (default `false`) is always respected across all modes. Live opening dispatch defaults to `OPEN_CLICK_MODE=in_page` (pre-armed single absolute-epoch in-page timer), with `single` (Playwright `loc.click()`) available as a fallback. A dashboard **Probe Broker Clock** stays a check and does not shift live orders.
+  - Supports bounded retries (`retry_max_attempts`, `retry_window_ms`, `retry_interval_ms`) respecting the minimum retry spacing and waiting while a prior `POST /core/api/v2/order` is still in flight (up to `retry_window_ms`), retrying only after an explicit retryable rejection (e.g., `8701`) and halting safely on unresolved timeouts, network failures, or ambiguous `HTTP 5xx`/unparseable responses so duplicates are never sent. Non-retryable explicit rejections and `UNKNOWN` final outcomes stop blind retries.
+  - Measures broker clock offset via `oms-server-time` (with a `T - 5s` warm authenticated in-page probe) and falls back to `d.easytrader.ir` HTTP `Date` (`http-date-edge` / `http-date`). `COMPENSATE_BROKER_CLOCK_OFFSET` (default `false`) is always respected across all modes. Live opening dispatch supports `OPEN_CLICK_MODE=in_page` (default pre-armed absolute-epoch in-page timer click), `in_page_fetch` (opt-in direct in-page `POST` dispatch using a pre-network captured template), and `single` (Playwright `loc.click()` fallback). A dashboard **Probe Broker Clock** stays a check and does not shift live orders.
 - **Financial Safety & Idempotency**:
   - `FORCE_DRY_RUN=true` default global safeguard + per-order `dry_run` flag.
   - `max_total_value` order value sanity cap.
@@ -217,8 +219,9 @@ orders (`in_page` by default):
   `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY=true`). Keep `OPEN_CLICK_LEAD_ENABLED=true` to warm
   CORS `OPTIONS /core/api/v2/order` and populate fallback click lead. Automatically
   falls back to `in_page` if template/auth capture is unavailable; fails closed as
-  `UNKNOWN` if a capture request ever escapes to the network. Templates stay strictly
-  in memory and are cleared on page close.
+  `UNKNOWN` if a capture request ever escapes to the network or as `FAILED`
+  (`order_fetch_template_restore_failed`) if ticket inputs cannot be verified/restored
+  after capture. Templates stay strictly in memory and are cleared on page close.
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
@@ -243,10 +246,14 @@ scheduled on or after `08:45:00` Tehran time, the scheduler waits until shortly 
 `08:45:00 - OPEN_CLICK_LEAD_GUARD_S`, runs `1` warmup click plus `OPEN_CLICK_LEAD_PROBES`
 (default `3`) pre-open clicks using a tick-aligned out-of-band `probe_price`, verifies
 `isSuccessful=false` and full ticket restoration (failing closed if restore fails or a
-probe is ever accepted), and shifts the planned click earlier by
+probe is ever accepted), and for `in_page` (or `in_page_fetch` fallback) shifts the
+planned click earlier by
 `max(0, estimator(kept_warm) + one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`
 (where `estimator` is `min` or `median`, and optional `one_way_lead` is half of measured
-pre-open RTT capped at `50 ms`).
+pre-open RTT capped at `50 ms`). When `in_page_fetch` is active, sampling still warms
+CORS `OPTIONS /core/api/v2/order` and populates fallback lead, while dispatch skips
+`estimator(kept_warm)` and applies only `0 ms` or optional
+`max(0, one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`.
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker
@@ -305,7 +312,10 @@ A message with no observable DOM change can still be missed. Selectors must stil
 be verified against the actual broker UI; this is not broker response/history
 reconciliation. `SUBMITTED` means observed submission acceptance, **not a fill**.
 
-Inspect structured `open_edge_average_ready`, `broker_clock_probed`,
+Inspect structured `open_edge_average_ready`, `open_oms_clock_ready`,
+`open_oms_clock_unavailable`, `click_to_send_ready`, `order_fetch_template_ready`,
+`order_fetch_template_unavailable`, `order_fetch_template_escaped`,
+`order_fetch_template_restore_failed`, `broker_clock_probed`,
 `order_attempt_timing`, and `order_execution_summary` audit events through
 the dashboard **Activity** panel or admin CSV export (`/activity/export`).
 They distinguish scheduler claim drift from first click-call drift and include
@@ -314,11 +324,12 @@ matched selector and truncated matched text, up to 8 observed DOM/API signals wi
 post-click elapsed times, retry-window remaining, non-sensitive mutating HTTP
 request/response metadata (host, path without query strings, status, `Date`
 header, response RTT, `isSuccessful`, `oms_errors`, and truncated `message`),
-and reason codes. Examples include
+and reason/retry-stop codes. Examples include
 `fresh_indicator`, `broker_api_accepted`, `broker_api_rejected`,
 `no_fresh_signal`, `weak_error_indicator`,
 `conflicting_or_overflowed_evidence`, `observer_unavailable`,
-`click_call_exception`, `retry_aborted`, and `retry_window_expired`.
+`click_call_exception`, `inflight_order_post_unresolved`,
+`ambiguous_order_post_response`, `retry_aborted`, and `retry_window_expired`.
 
 Python wall-clock timestamps label application calls; monotonic offsets measure
 elapsed durations. Browser `performance.now()` values label DOM events in a
