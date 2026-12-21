@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.10.1...v0.11.0) (2026-12-21)
+
+
+### Features
+
+* add opt-in direct in-page fetch order dispatch ([1f93039](https://github.com/s-diaco/lithium-easytrader/commit/1f93039f624d2fd2202a88d4bb8aab5de24a07f6))
+* add opt-in direct in-page fetch order dispatch ([e619668](https://github.com/s-diaco/lithium-easytrader/commit/e61966802c092d9fbfa93bf831bc28cfdbf251ee))
+
 ## [0.10.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.10.0...v0.10.1) (2026-12-20)
 
 
