@@ -204,3 +204,21 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 ### Follow-up fixes
 1. **In-memory same-origin `Authorization` capture for `probe_in_page_oms_clock`:** `EasyTraderAdapter._page_auth_headers` passively captures same-origin `Authorization` headers in memory from EasyTrader's own requests/responses (including `ctx.on("request")` for Service Worker fetches and `req.all_headers()` fallback) during `prewarm_order` and `measure_click_to_send`, clears entries on page close, forwards the matching-origin header into `IN_PAGE_OMS_CLOCK_PROBE_JS` (never adding `cache-control`/`pragma`), and exposes only the boolean `auth_header_used` in `OmsClockProbeResult` and audit logs — never persisting or logging token values.
 2. **`OPEN_CLICK_ARM_LEAD_MS` raised from `80` to `200` ms:** Absorbs slower-vCPU SQLite claim, dispatch gate, and CDP IPC stalls so the in-page timer is reliably armed before `planned_click_at`.
+
+---
+
+## 10. `2026-12-21` Open Telemetry & Opt-In `in_page_fetch` Dispatch
+
+### Sanitized `2026-12-21` `08:45:00` observations (`oms-server-time` + `200 ms` arm lead)
+- **Both PR #54 fixes succeeded cleanly:**
+  - `open_oms_clock_ready` returned `5/5` `HTTP 200` with `auth_header_used: true` on both hosts (PaaS: `offset: +2.03 ms`, `rtt: 17.45 ms`; Production VPS: `offset: +6.09 ms`, `rtt: 20.82 ms`).
+  - `planned_click_drift_ms` dropped to **`+0.22 ms`** (PaaS) and **`+0.44 ms`** (VPS).
+- **Remaining client-side bottleneck:** With timer drift and OMS clock offset both sub-millisecond/low-ms, Angular's `button.click()` handler remained `40–124 ms` (`40.5 ms` single-order PaaS on `2026-12-20`; `95.2–123.9 ms` with two concurrent orders on `2026-12-21`).
+
+### Opt-in `OPEN_CLICK_MODE=in_page_fetch`
+- Installs a pre-network `fetch`/`XMLHttpRequest` capture hook (`ORDER_CAPTURE_HOOK_INIT_JS`) via `page.add_init_script` before navigation.
+- During prewarm, clicks submit once with `window.__leCaptureActive = true` to capture EasyTrader's exact `POST /core/api/v2/order` JSON template and safe headers locally (returning a synthetic `8701` response without touching the network). If any real order `POST` escapes during capture, the scheduler fails closed (`UNKNOWN`, never submitted).
+- Dispatches the live order (and retries) via `IN_PAGE_FETCH_JS` using the same bounded `performance.now()` spin-timer (`SPIN_LEAD_MS = 5`, `MAX_SPIN_MS = 12`), refreshing UTC `createDateTime` and any fresher in-memory `Authorization` header, without adding `cache-control`/`pragma`.
+- Never subtracts Angular click-to-send lead in `in_page_fetch` mode (uses `0 ms` or optional `max(0, min(rtt/2, 50) - safety_margin_ms)` when `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY=true`). Keeping `OPEN_CLICK_LEAD_ENABLED=true` still warms CORS `OPTIONS /core/api/v2/order` and populates fallback `in_page` click lead.
+- Falls back automatically to `in_page` click (`fallback_reason: "fetch_template_unavailable"`) if capture fails, template/order fields mismatch, or cross-origin auth is missing. All template payloads and headers stay strictly in memory and are cleared on page close.
+

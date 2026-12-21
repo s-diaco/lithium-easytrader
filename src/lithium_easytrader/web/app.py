@@ -1488,7 +1488,7 @@ def create_app(
             status_code = 422
         else:
             lead_enabled = (
-                False if mode != "in_page" else services.settings.open_click_lead_enabled
+                False if mode == "single" else services.settings.open_click_lead_enabled
             )
             services.ledger.set_runtime_execution_settings(
                 open_click_mode=mode,
@@ -1571,7 +1571,7 @@ def create_app(
             )
             lead_enabled = explicit_lead_requested
 
-        if explicit_lead_requested is True and chosen_mode != "in_page":
+        if explicit_lead_requested is True and chosen_mode == "single":
             services.settings.open_click_lead_enabled = False
             flash = ("error", format_text(lang, "flash_click_lead_requires_in_page"))
             if _is_htmx(request):
@@ -1583,7 +1583,7 @@ def create_app(
                 )
             return RedirectResponse(url="/#diag", status_code=303)
 
-        if chosen_mode != "in_page":
+        if chosen_mode == "single":
             lead_enabled = False
 
         if open_click_lead_safety_margin_ms is None:

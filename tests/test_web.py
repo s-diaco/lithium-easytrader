@@ -1728,6 +1728,32 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert admin_client.app.state.services.settings.open_click_lead_enabled is True
         assert ledger.get_state("open_click_lead_enabled") == "true"
 
+        # Switching to in_page_fetch preserves open_click_lead_enabled=True and renders option
+        fetch_mode = admin_client.post(
+            "/diagnostics/open-click-mode",
+            data={"csrf_token": admin_csrf, "open_click_mode": "in_page_fetch"},
+            headers={"HX-Request": "true"},
+        )
+        assert fetch_mode.status_code == 200
+        assert UI_TEXT["open_click_in_page_fetch"][0] in fetch_mode.text
+        assert admin_client.app.state.services.settings.open_click_mode == "in_page_fetch"
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+        assert ledger.get_state("open_click_mode") == "in_page_fetch"
+        assert ledger.get_state("open_click_lead_enabled") == "true"
+
+        fetch_exec = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={
+                "csrf_token": admin_csrf,
+                "open_click_mode": "in_page_fetch",
+                "open_click_lead_enabled": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert fetch_exec.status_code == 200
+        assert admin_client.app.state.services.settings.open_click_mode == "in_page_fetch"
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+
         # Explicit update of all fields (including margin, estimator, one-way)
         saved = admin_client.post(
             "/diagnostics/execution-settings",

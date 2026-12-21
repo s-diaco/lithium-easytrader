@@ -46,7 +46,7 @@
       <form method="post" action="/diagnostics/open-click-mode" hx-post="/diagnostics/open-click-mode" hx-trigger="change, submit" hx-target="#status-strip" hx-disabled-elt="find fieldset">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <fieldset class="seg seg-stack" aria-labelledby="open-click-label">
-          {% for mode in ('in_page', 'single') %}
+          {% for mode in ('in_page', 'in_page_fetch', 'single') %}
           <label>
             <input type="radio" name="open_click_mode" value="{{ mode }}"{% if settings.open_click_mode == mode %} checked{% endif %}>
             <span><bdi>{{ t['open_click_' ~ mode] }}</bdi></span>
@@ -80,7 +80,7 @@
     {% else %}
     {{ row(t.safety_clock_comp, t.on if settings.compensate_broker_clock_offset else t.off, 'warn' if settings.compensate_broker_clock_offset else '') }}
     {% endif %}
-    {% set lead_mode_ok = settings.open_click_mode == 'in_page' %}
+    {% set lead_mode_ok = settings.open_click_mode in ('in_page', 'in_page_fetch') %}
     {% set effective_lead_on = settings.open_click_lead_enabled and lead_mode_ok %}
     {% if user.is_admin %}
     <div class="safety-mode{% if not lead_mode_ok %} is-disabled{% endif %}">

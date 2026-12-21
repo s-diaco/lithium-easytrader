@@ -925,14 +925,14 @@ class Ledger:
         data = {str(r["key"]): str(r["value"]).strip().lower() for r in rows}
         out: dict[str, Any] = {}
         mode = data.get("open_click_mode", "")
-        if mode not in ("in_page", "single", "pair"):
+        if mode not in ("in_page_fetch", "in_page", "single", "pair"):
             mode = data.get("runtime_open_click_mode", "")
         if mode == "pair":
             logger.warning(
                 "Stored open_click_mode='pair' has been removed; coercing to 'in_page'."
             )
             out["open_click_mode"] = "in_page"
-        elif mode in ("in_page", "single"):
+        elif mode in ("in_page_fetch", "in_page", "single"):
             out["open_click_mode"] = mode
         comp = data.get("compensate_broker_clock_offset", "")
         if comp not in ("true", "false"):
@@ -980,7 +980,7 @@ class Ledger:
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
-        if mode not in ("in_page", "single"):
+        if mode not in ("in_page_fetch", "in_page", "single"):
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
         if open_click_lead_safety_margin_ms is not None and (
             isinstance(open_click_lead_safety_margin_ms, bool)
@@ -1006,7 +1006,7 @@ class Ledger:
             ),
         ]
         if open_click_lead_enabled is not None:
-            effective_lead = False if mode != "in_page" else bool(open_click_lead_enabled)
+            effective_lead = False if mode == "single" else bool(open_click_lead_enabled)
             pairs.append(
                 (
                     "open_click_lead_enabled",

@@ -216,6 +216,7 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "safety_open_click": ("Open click mode", "حالت کلیک گشایش"),
     "open_click_single": ("Single click (Playwright)", "تک‌کلیک (Playwright)"),
     "open_click_in_page": ("Single in-page timer", "تک‌کلیک زمان‌سنج درون‌صفحه"),
+    "open_click_in_page_fetch": ("Direct in-page fetch (API)", "ارسال مستقیم درون‌صفحه (API)"),
     "safety_open_click_hint": (
         "Saved for the next open. No restart.",
         "برای گشایش بعدی ذخیره می‌شود. نیازی به راه‌اندازی دوباره نیست.",
@@ -231,8 +232,8 @@ UI_TEXT: dict[str, tuple[str, str]] = {
         "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه/میانه منهای حاشیه جلو می‌اندازد.",
     ),
     "diag_click_lead_requires_in_page": (
-        "Disabled — requires Single in-page timer mode.",
-        "غیرفعال — نیازمند حالت تک‌کلیک زمان‌سنج درون‌صفحه است.",
+        "Disabled — requires an in-page mode (in_page or in_page_fetch).",
+        "غیرفعال — نیازمند یکی از حالت‌های درون‌صفحه (in_page یا in_page_fetch) است.",
     ),
     "safety_click_lead_margin": ("Click lead safety margin", "حاشیه ایمنی پیش‌اندازی کلیک"),
     "diag_click_lead_margin_hint": (

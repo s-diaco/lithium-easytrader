@@ -173,12 +173,265 @@ IN_PAGE_OMS_CLOCK_PROBE_JS = """async ({ baseUrl, count, intervalMs, authHeader 
     return samples;
 }"""
 
+# Pre-network capture hook installed via page.add_init_script before navigating in
+# in_page_fetch mode. Intercepts EasyTrader's own POST /core/api/v2/order request
+# (fetch or XHR) strictly when window.__leCaptureActive === true and returns a
+# synthetic 8701 rejection locally WITHOUT transmitting anything to the network.
+ORDER_CAPTURE_HOOK_INIT_JS = """(() => {
+    if (window.__leOrderHookInstalled) return;
+    window.__leOrderHookInstalled = true;
+    window.__leCaptureActive = false;
+    window.__leCapturedOrder = null;
+
+    const ORDER_PATH_RE = /\\/core\\/api\\/v2\\/order(?:\\/|$)/i;
+    const SYNTHETIC_JSON = JSON.stringify({
+        isSuccessful: false,
+        message: 'local_template_capture',
+        omsError: [{
+            code: 8701,
+            name: 'OmsCustomError',
+            error: 'local_template_capture',
+        }],
+    });
+
+    const resolveAbsUrl = (rawUrl) => {
+        try {
+            return new URL(String(rawUrl || ''), location.href).href;
+        } catch (_) {
+            return String(rawUrl || '');
+        }
+    };
+
+    const isOrderPost = (method, rawUrl) => {
+        if (String(method || 'GET').toUpperCase() !== 'POST') return false;
+        try {
+            const parsed = new URL(String(rawUrl || ''), location.href);
+            return ORDER_PATH_RE.test(parsed.pathname);
+        } catch (_) {
+            return false;
+        }
+    };
+
+    const headersToDict = (hdrs) => {
+        const out = {};
+        if (!hdrs) return out;
+        try {
+            if (typeof Headers !== 'undefined' && hdrs instanceof Headers) {
+                hdrs.forEach((v, k) => { out[String(k)] = String(v); });
+            } else if (Array.isArray(hdrs)) {
+                for (const pair of hdrs) {
+                    if (Array.isArray(pair) && pair.length >= 2) {
+                        out[String(pair[0])] = String(pair[1]);
+                    }
+                }
+            } else if (typeof hdrs === 'object') {
+                for (const [k, v] of Object.entries(hdrs)) {
+                    if (v !== undefined && v !== null) {
+                        out[String(k)] = String(v);
+                    }
+                }
+            }
+        } catch (_) {}
+        return out;
+    };
+
+    const origFetch = typeof window.fetch === 'function' ? window.fetch : null;
+    if (origFetch) {
+        window.fetch = async function(input, init) {
+            try {
+                if (window.__leCaptureActive) {
+                    const isReq = typeof Request !== 'undefined' && input instanceof Request;
+                    const rawUrl = isReq ? input.url : String(input || '');
+                    const method = (init && init.method) || (isReq ? input.method : 'GET');
+                    if (isOrderPost(method, rawUrl)) {
+                        const headers = Object.assign(
+                            {},
+                            isReq ? headersToDict(input.headers) : {},
+                            init && init.headers ? headersToDict(init.headers) : {},
+                        );
+                        let bodyStr = '';
+                        if (init && typeof init.body === 'string') {
+                            bodyStr = init.body;
+                        } else if (isReq) {
+                            try { bodyStr = await input.clone().text(); } catch (_) {}
+                        }
+                        window.__leCapturedOrder = {
+                            url: resolveAbsUrl(rawUrl),
+                            method: 'POST',
+                            headers,
+                            body: bodyStr,
+                            transport: 'fetch',
+                        };
+                        window.__leCaptureActive = false;
+                        return new Response(SYNTHETIC_JSON, {
+                            status: 200,
+                            headers: { 'Content-Type': 'application/json' },
+                        });
+                    }
+                }
+            } catch (_) {}
+            return origFetch.apply(this, arguments);
+        };
+    }
+
+    if (typeof XMLHttpRequest !== 'undefined') {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+        const origSend = XMLHttpRequest.prototype.send;
+
+        XMLHttpRequest.prototype.open = function(method, url) {
+            this.__leMethod = method;
+            this.__leUrl = url;
+            this.__leHeaders = {};
+            return origOpen.apply(this, arguments);
+        };
+
+        XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+            if (this.__leHeaders && k !== undefined && v !== undefined) {
+                this.__leHeaders[String(k)] = String(v);
+            }
+            return origSetHeader.apply(this, arguments);
+        };
+
+        XMLHttpRequest.prototype.send = function(body) {
+            if (window.__leCaptureActive && isOrderPost(this.__leMethod, this.__leUrl)) {
+                const absUrl = resolveAbsUrl(this.__leUrl);
+                const bodyStr = typeof body === 'string' ? body : '';
+                window.__leCapturedOrder = {
+                    url: absUrl,
+                    method: 'POST',
+                    headers: Object.assign({}, this.__leHeaders || {}),
+                    body: bodyStr,
+                    transport: 'xhr',
+                };
+                window.__leCaptureActive = false;
+                const xhr = this;
+                const respVal = (() => {
+                    if (xhr.responseType === 'json') {
+                        try { return JSON.parse(SYNTHETIC_JSON); } catch (_) { return null; }
+                    }
+                    return SYNTHETIC_JSON;
+                })();
+                const defineRO = (prop, value) => {
+                    try {
+                        Object.defineProperty(xhr, prop, {
+                            configurable: true,
+                            get: () => value,
+                        });
+                    } catch (_) {}
+                };
+                defineRO('readyState', 4);
+                defineRO('status', 200);
+                defineRO('statusText', 'OK');
+                defineRO('responseURL', absUrl);
+                defineRO('responseText', SYNTHETIC_JSON);
+                defineRO('response', respVal);
+                xhr.getResponseHeader = (name) => (
+                    String(name || '').toLowerCase() === 'content-type'
+                        ? 'application/json'
+                        : null
+                );
+                xhr.getAllResponseHeaders = () => 'content-type: application/json\\r\\n';
+                setTimeout(() => {
+                    try {
+                        xhr.dispatchEvent(new Event('readystatechange'));
+                    } catch (_) {}
+                    try {
+                        xhr.dispatchEvent(new ProgressEvent('load'));
+                    } catch (_) {}
+                    try {
+                        xhr.dispatchEvent(new ProgressEvent('loadend'));
+                    } catch (_) {}
+                }, 0);
+                return;
+            }
+            return origSend.apply(this, arguments);
+        };
+    }
+})();"""
+
+# Direct in-page POST /core/api/v2/order dispatch using the exact same bounded
+# spin-timer as IN_PAGE_CLICK_JS. Does not await the fetch Promise so Playwright's
+# request/response listeners track the in-flight POST immediately.
+IN_PAGE_FETCH_JS = """({ url, headers, body, targetEpochMs, createDateTimeLiteral }) =>
+    new Promise((resolve) => {
+        const SPIN_LEAD_MS = 5;
+        const MAX_SPIN_MS = 12;
+        const origin = performance.now();
+        const targetNum = Number(targetEpochMs);
+        const delay = Number.isFinite(targetNum) ? Math.max(0, targetNum - Date.now()) : 0;
+        const target = origin + delay;
+        let finalBody = String(body || '');
+        let rearm = 0;
+        const fire = () => {
+            const rem = target - performance.now();
+            if (rem > SPIN_LEAD_MS && rearm < 10) {
+                rearm += 1;
+                setTimeout(fire, Math.max(0, rem - SPIN_LEAD_MS));
+                return;
+            }
+            const wallRem = Number.isFinite(targetNum) ? targetNum - Date.now() : 0;
+            if (wallRem > SPIN_LEAD_MS && rearm < 10) {
+                rearm += 1;
+                setTimeout(fire, Math.max(0, wallRem - SPIN_LEAD_MS));
+                return;
+            }
+            if (
+                typeof createDateTimeLiteral === 'string'
+                && createDateTimeLiteral
+                && finalBody.includes(createDateTimeLiteral)
+            ) {
+                finalBody = finalBody.replace(createDateTimeLiteral, new Date().toISOString());
+            }
+            if (rem > 0 || wallRem > 0) {
+                const spinDeadline = performance.now() + MAX_SPIN_MS;
+                while (performance.now() < spinDeadline) {
+                    const monoDone = performance.now() >= target;
+                    const wallDone = !Number.isFinite(targetNum) || Date.now() >= targetNum;
+                    if (monoDone && wallDone) break;
+                }
+            }
+            const started = performance.now();
+            const started_epoch_ms = Date.now();
+            let dispatched = false;
+            let error = null;
+            try {
+                const p = window.fetch(url, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: headers || {},
+                    body: finalBody,
+                });
+                if (p && typeof p.then === 'function') {
+                    p.then(() => {}, () => {});
+                }
+                dispatched = true;
+            } catch (err) {
+                error = err && err.name ? String(err.name) : 'fetch_error';
+            }
+            const completed = performance.now();
+            resolve({
+                origin,
+                resolved_at: performance.now(),
+                event: {
+                    started,
+                    started_epoch_ms,
+                    completed,
+                    dispatched,
+                    error,
+                },
+            });
+        };
+        setTimeout(fire, Math.max(0, delay - SPIN_LEAD_MS));
+    })"""
+
 
 PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 AUTH_CALLBACK_PATHS = ("auth-callback", "oidc-callback", "signin-oidc", "/auth/callback")
 LOGIN_PATH_RE = re.compile(r"(^|[./_-])(login|signin|sso|auth)([./_-]|$)")
 ORDER_API_PATH_RE = re.compile(r"/core/api/v2/order(?:/|$)", re.IGNORECASE)
 SERVER_TIME_PATH_RE = re.compile(r"/easy/api/account/server-time/", re.IGNORECASE)
+ISO_UTC_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$", re.IGNORECASE)
 
 
 def normalize_numeric_text(text: str) -> str:
@@ -229,6 +482,62 @@ def _extract_auth_header(headers: object) -> str | None:
             if cleaned:
                 return cleaned
     return None
+
+
+_ALLOWED_FETCH_HEADERS = frozenset({"content-type", "accept", "authorization"})
+_BLOCKED_FETCH_HEADERS = frozenset(
+    {
+        "cache-control",
+        "pragma",
+        "cookie",
+        "host",
+        "origin",
+        "referer",
+        "content-length",
+        "user-agent",
+    }
+)
+
+
+def _sanitize_fetch_headers(raw_headers: object) -> dict[str, str]:
+    """Filter captured order request headers to safe values without cache/cookie/hop headers."""
+    out: dict[str, str] = {}
+    has_accept = False
+    has_content_type = False
+    if isinstance(raw_headers, dict):
+        for key, val in raw_headers.items():
+            if not isinstance(key, str) or not isinstance(val, str):
+                continue
+            low = key.strip().lower()
+            cleaned_val = val.strip()
+            if not low or not cleaned_val:
+                continue
+            if (
+                low in _BLOCKED_FETCH_HEADERS
+                or low.startswith("sec-")
+                or low.startswith("proxy-")
+            ):
+                continue
+            if low in _ALLOWED_FETCH_HEADERS or low.startswith("x-"):
+                canonical = (
+                    "Authorization"
+                    if low == "authorization"
+                    else "Content-Type"
+                    if low == "content-type"
+                    else "Accept"
+                    if low == "accept"
+                    else key.strip()
+                )
+                out[canonical] = cleaned_val
+                if low == "accept":
+                    has_accept = True
+                elif low == "content-type":
+                    has_content_type = True
+    if not has_accept:
+        out["Accept"] = "application/json"
+    if not has_content_type:
+        out["Content-Type"] = "application/json"
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,6 +673,32 @@ class OmsClockProbeResult:
     probes_dropped: int = 0
     samples: tuple[dict[str, object], ...] = ()
     reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _OrderFetchTemplate:
+    """Ephemeral in-memory order POST template captured pre-network for one page."""
+
+    url: str
+    body_json: str = field(repr=False)
+    headers: tuple[tuple[str, str], ...] = field(repr=False)
+    symbol: str
+    side: str
+    quantity: int
+    price: int
+    create_datetime_iso_utc: str | None = None
+    transport: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFetchTemplateCapture:
+    """Sanitized status of pre-network order POST template capture (never holds tokens/payload)."""
+
+    ok: bool
+    escaped_network: bool = False
+    restored_ok: bool = True
+    reason: str | None = None
+    details: dict[str, object] = field(default_factory=dict)
 
 
 def _reconstruct_in_page_click_timing(
@@ -721,6 +1056,286 @@ class EasyTraderAdapter:
         # so the T-5s in-page OMS server-time probe stays authenticated without
         # ever logging or persisting token values.
         self._page_auth_headers: dict[Page, dict[str, str]] = {}
+        # Ephemeral per-page order POST templates captured pre-network for
+        # in_page_fetch mode; cleared automatically on page close.
+        self._page_order_templates: dict[Page, _OrderFetchTemplate] = {}
+
+    def _remember_order_template(self, page: Page, template: _OrderFetchTemplate) -> None:
+        if page not in self._page_order_templates and callable(getattr(page, "once", None)):
+            with suppress(Exception):
+                page.once("close", lambda _: self._page_order_templates.pop(page, None))
+        self._page_order_templates[page] = template
+
+    def _build_order_fetch_request(
+        self, page: Page, order: OrderRecord
+    ) -> dict[str, object] | None:
+        tpl = self._page_order_templates.get(page)
+        if tpl is None:
+            return None
+        if (
+            tpl.symbol != order.symbol
+            or tpl.side != order.side
+            or tpl.quantity != order.quantity
+            or tpl.price != order.price
+        ):
+            return None
+        headers = dict(tpl.headers)
+        fresher_auth = self._get_page_auth_header(page, tpl.url)
+        if fresher_auth:
+            headers["Authorization"] = fresher_auth
+        page_origin = _origin_key(str(getattr(page, "url", "") or ""))
+        target_origin = _origin_key(tpl.url)
+        if (
+            page_origin is not None
+            and target_origin is not None
+            and page_origin != target_origin
+            and not headers.get("Authorization")
+        ):
+            return None
+        return {
+            "url": tpl.url,
+            "headers": headers,
+            "body": tpl.body_json,
+            "createDateTimeLiteral": tpl.create_datetime_iso_utc,
+        }
+
+    def has_order_fetch_template(self, page: Page, order: OrderRecord) -> bool:
+        """Return True when a verified, matching in-memory direct-fetch template is ready."""
+        return self._build_order_fetch_request(page, order) is not None
+
+    async def install_order_capture_hook(self, page: Page) -> bool:
+        """Install pre-network fetch/XHR template capture hook before navigating."""
+        add_init = getattr(page, "add_init_script", None)
+        if not callable(add_init):
+            return False
+        try:
+            await add_init(ORDER_CAPTURE_HOOK_INIT_JS)
+            return True
+        except Exception:
+            return False
+
+    async def capture_order_fetch_template(
+        self,
+        page: Page,
+        order: OrderRecord,
+        prepared: PrewarmResult | None,
+    ) -> OrderFetchTemplateCapture:
+        """Click submit once with pre-network hook armed to capture an exact order POST template."""
+        if self.selectors.confirm_button:
+            return OrderFetchTemplateCapture(ok=False, reason="confirm_button_configured")
+        if not callable(getattr(page, "evaluate", None)):
+            return OrderFetchTemplateCapture(ok=False, reason="page_evaluate_unavailable")
+        try:
+            hook_ok = bool(await page.evaluate("() => Boolean(window.__leOrderHookInstalled)"))
+        except Exception:
+            hook_ok = False
+        if not hook_ok:
+            return OrderFetchTemplateCapture(ok=False, reason="capture_hook_not_installed")
+
+        submit_loc = await self._resolve_submit_locator(page, prepared, prefer_prebound=True)
+        if submit_loc is None:
+            return OrderFetchTemplateCapture(ok=False, reason="submit_button_missing")
+
+        escaped_network = False
+        page_listener = False
+        ctx_listener = False
+        ctx = getattr(page, "context", None)
+
+        def _watch_escape(req: object) -> None:
+            nonlocal escaped_network
+            with suppress(Exception):
+                method = str(getattr(req, "method", "") or "").upper()
+                if method != "POST":
+                    return
+                req_url = str(getattr(req, "url", "") or "")
+                if ORDER_API_PATH_RE.search(urlparse(req_url).path):
+                    escaped_network = True
+
+        if callable(getattr(page, "on", None)) and callable(
+            getattr(page, "remove_listener", None)
+        ):
+            with suppress(Exception):
+                page.on("request", _watch_escape)
+                page_listener = True
+        if (
+            ctx is not None
+            and callable(getattr(ctx, "on", None))
+            and callable(getattr(ctx, "remove_listener", None))
+        ):
+            with suppress(Exception):
+                ctx.on("request", _watch_escape)
+                ctx_listener = True
+
+        async def _rebaseline_outcome_monitor() -> None:
+            old_monitor = self._monitors.pop(page, None)
+            if old_monitor is not None:
+                with suppress(Exception):
+                    await old_monitor.close()
+            await asyncio.sleep(0.05)
+            await self._prepare_outcome_monitor(page)
+
+        captured: object = None
+        capture_exc: Exception | None = None
+        try:
+            await page.evaluate(
+                "() => { window.__leCapturedOrder = null; window.__leCaptureActive = true; }"
+            )
+            await submit_loc.evaluate(
+                "(btn) => { if (btn && btn.isConnected && !btn.disabled) btn.click(); }"
+            )
+            deadline = time.perf_counter() + 1.5
+            while time.perf_counter() < deadline:
+                if escaped_network:
+                    break
+                captured = await page.evaluate("() => window.__leCapturedOrder")
+                if captured is not None:
+                    break
+                await asyncio.sleep(0.02)
+        except Exception as exc:
+            capture_exc = exc
+        finally:
+            with suppress(Exception):
+                val = await page.evaluate(
+                    """() => {
+                        window.__leCaptureActive = false;
+                        const out = window.__leCapturedOrder;
+                        window.__leCapturedOrder = null;
+                        return out;
+                    }"""
+                )
+                if captured is None and val is not None:
+                    captured = val
+            if page_listener:
+                with suppress(Exception):
+                    page.remove_listener("request", _watch_escape)
+            if ctx_listener and ctx is not None:
+                with suppress(Exception):
+                    ctx.remove_listener("request", _watch_escape)
+
+        if escaped_network:
+            self._page_order_templates.pop(page, None)
+            return OrderFetchTemplateCapture(
+                ok=False, escaped_network=True, reason="capture_network_escaped"
+            )
+        if capture_exc is not None:
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(
+                ok=False, reason=f"capture_error:{type(capture_exc).__name__}"
+            )
+        if not isinstance(captured, dict):
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_timeout_or_empty")
+
+        raw_url = str(captured.get("url") or "").strip()
+        parsed_url = urlparse(raw_url)
+        if (
+            parsed_url.scheme.lower() not in ("http", "https")
+            or not parsed_url.netloc
+            or not ORDER_API_PATH_RE.search(parsed_url.path)
+        ):
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_invalid_url")
+
+        body_str = captured.get("body")
+        if not isinstance(body_str, str) or not body_str.strip():
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_empty_body")
+        try:
+            body_obj = json.loads(body_str)
+        except Exception:
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_invalid_json")
+        if not isinstance(body_obj, dict):
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_invalid_json")
+        order_obj = body_obj.get("order") if isinstance(body_obj.get("order"), dict) else body_obj
+        if isinstance(order_obj.get("price"), bool) or isinstance(order_obj.get("quantity"), bool):
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_missing_price_or_qty")
+        try:
+            cap_price = int(order_obj["price"])
+            cap_qty = int(order_obj["quantity"])
+        except Exception:
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_missing_price_or_qty")
+        if cap_price != order.price or cap_qty != order.quantity:
+            await _rebaseline_outcome_monitor()
+            return OrderFetchTemplateCapture(ok=False, reason="capture_ticket_mismatch")
+
+        raw_dt = order_obj.get("createDateTime")
+        create_dt_literal = (
+            raw_dt
+            if isinstance(raw_dt, str) and ISO_UTC_DATETIME_RE.match(raw_dt)
+            else None
+        )
+        sanitized_headers = _sanitize_fetch_headers(captured.get("headers"))
+        auth_val = sanitized_headers.get("Authorization")
+        if auth_val:
+            self._remember_page_auth_header(page, raw_url, auth_val)
+        else:
+            fresher_auth = self._get_page_auth_header(page, raw_url)
+            if fresher_auth:
+                sanitized_headers["Authorization"] = fresher_auth
+
+        # Verify ticket form stayed intact (refill if EasyTrader cleared inputs on synthetic 8701)
+        # and reinstall OutcomeMonitor so any synthetic 8701 toast is cleanly baselined.
+        fill_timeout_ms = min(self.selectors.action_timeout_ms, 2000)
+        try:
+            _, qty_loc = await self._find_first(
+                page, self.selectors.quantity_input, timeout_ms=1000
+            )
+            _, price_loc = await self._find_first(page, self.selectors.price_input, timeout_ms=1000)
+            if qty_loc is not None and normalize_numeric_text(await qty_loc.input_value()) != str(
+                order.quantity
+            ):
+                await qty_loc.fill(str(order.quantity), timeout=fill_timeout_ms)
+            if price_loc is not None and normalize_numeric_text(
+                await price_loc.input_value()
+            ) != str(order.price):
+                await price_loc.fill(str(order.price), timeout=fill_timeout_ms)
+            if qty_loc is not None and normalize_numeric_text(await qty_loc.input_value()) != str(
+                order.quantity
+            ):
+                return OrderFetchTemplateCapture(
+                    ok=False, restored_ok=False, reason="capture_restore_mismatch"
+                )
+            if price_loc is not None and normalize_numeric_text(
+                await price_loc.input_value()
+            ) != str(order.price):
+                return OrderFetchTemplateCapture(
+                    ok=False, restored_ok=False, reason="capture_restore_mismatch"
+                )
+        except Exception:
+            return OrderFetchTemplateCapture(
+                ok=False, restored_ok=False, reason="capture_restore_error"
+            )
+
+        await _rebaseline_outcome_monitor()
+
+        transport = str(captured.get("transport") or "")[:16]
+        template = _OrderFetchTemplate(
+            url=raw_url,
+            body_json=body_str,
+            headers=tuple(sanitized_headers.items()),
+            symbol=order.symbol,
+            side=order.side,
+            quantity=order.quantity,
+            price=order.price,
+            create_datetime_iso_utc=create_dt_literal,
+            transport=transport,
+        )
+        self._remember_order_template(page, template)
+        return OrderFetchTemplateCapture(
+            ok=True,
+            details={
+                "host": parsed_url.netloc,
+                "path": parsed_url.path,
+                "transport": transport,
+                "has_auth_header": bool(sanitized_headers.get("Authorization")),
+                "has_create_datetime": create_dt_literal is not None,
+                "order_keys": sorted(str(k) for k in order_obj),
+            },
+        )
 
     def _remember_page_auth_header(self, page: Page, url: str, auth_header: str) -> None:
         origin = _origin_key(url)
@@ -1879,6 +2494,69 @@ class EasyTraderAdapter:
             },
         )
 
+    async def _dispatch_direct_fetch_attempt(
+        self,
+        page: Page,
+        order: OrderRecord,
+        *,
+        acquire_slot: Callable[[], AbstractAsyncContextManager[None]],
+        timing: AttemptTiming,
+        trace: _ExecutionTrace,
+        before_click: Callable[[], Awaitable[bool]] | None = None,
+    ) -> bool:
+        """Acquire pacing slot and dispatch POST /core/api/v2/order immediately via fetch."""
+        fetch_req = self._build_order_fetch_request(page, order)
+        if fetch_req is None:
+            timing.reason = "fetch_template_unavailable"
+            return False
+
+        slot_started = time.perf_counter()
+        async with acquire_slot():
+            timing.phase_ms["pacing_wait"] = timing.phase_ms.get("pacing_wait", 0.0) + round(
+                (time.perf_counter() - slot_started) * 1000.0, 3
+            )
+            if before_click is not None and not await before_click():
+                return False
+            refreshed_req = self._build_order_fetch_request(page, order)
+            if refreshed_req is None:
+                timing.reason = "fetch_template_unavailable"
+                return False
+            wall_started = now_tehran().isoformat()
+            started = time.perf_counter()
+            call = ClickTiming(
+                started_at=wall_started,
+                started_offset_ms=round((started - trace.started_mono) * 1000.0, 3),
+                gap_ms=(
+                    round((started - trace.previous_click_mono) * 1000.0, 3)
+                    if trace.previous_click_mono is not None
+                    else None
+                ),
+                dispatch_method="in_page_fetch",
+            )
+            trace.previous_click_mono = started
+            timing.click_calls.append(call)
+            try:
+                async with asyncio.timeout(self.selectors.action_timeout_ms / 1000.0):
+                    payload = await page.evaluate(
+                        IN_PAGE_FETCH_JS,
+                        {**refreshed_req, "targetEpochMs": 0},
+                    )
+                ev = payload.get("event") if isinstance(payload, dict) else None
+                if not isinstance(payload, dict) or not isinstance(ev, dict):
+                    call.result = "RAISED"
+                    raise RuntimeError("Invalid in_page_fetch payload")
+                if ev.get("error") or not ev.get("dispatched"):
+                    call.result = "RAISED"
+                    raise RuntimeError(str(ev.get("error") or "in_page_fetch_not_dispatched"))
+                call.result = "RETURNED"
+            except BaseException:
+                call.result = "RAISED"
+                raise
+            finally:
+                call.duration_ms = round((time.perf_counter() - started) * 1000.0, 3)
+                call.completed_at = now_tehran().isoformat()
+        return bool(timing.click_calls)
+
     async def _click_submit_attempt(
         self,
         page: Page,
@@ -2121,6 +2799,7 @@ class EasyTraderAdapter:
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
         initial_click_at: datetime | None = None,
+        use_direct_fetch: bool = False,
     ) -> SubmitOutcome:
         """Execute with buffered diagnostics.
 
@@ -2128,7 +2807,8 @@ class EasyTraderAdapter:
         then revalidate its time boundary last. Direct callers without a guard
         retain the ordinary should_continue check immediately before dispatch.
         ``initial_click_at`` schedules one opening click inside the page via
-        ``IN_PAGE_CLICK_JS``.
+        ``IN_PAGE_CLICK_JS`` (or ``IN_PAGE_FETCH_JS`` when ``use_direct_fetch=True``
+        and a verified template is cached for the page).
         """
         trace = _ExecutionTrace()
         http_events: list[dict[str, object]] = []
@@ -2305,6 +2985,7 @@ class EasyTraderAdapter:
                 on_retry_rejection=on_retry_rejection,
                 first_dispatch_guard=first_dispatch_guard,
                 initial_click_at=initial_click_at,
+                use_direct_fetch=use_direct_fetch,
                 trace=trace,
             )
             if pending_api_tasks:
@@ -2372,6 +3053,7 @@ class EasyTraderAdapter:
         on_retry_rejection: Callable[[int, str], Awaitable[None]] | None = None,
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
         initial_click_at: datetime | None = None,
+        use_direct_fetch: bool = False,
     ) -> SubmitOutcome:
         """Execute final submit (or bounded SEO-compliant retries) on an already-prewarmed page.
 
@@ -2411,6 +3093,12 @@ class EasyTraderAdapter:
         slot_factory = acquire_submit_slot or _noop_slot
         max_attempts = max(1, retry_max_attempts)
         use_in_page = initial_click_at is not None
+        direct_fetch_req = (
+            self._build_order_fetch_request(page, order)
+            if use_direct_fetch
+            else None
+        )
+        direct_fetch_active = direct_fetch_req is not None
         loop_start_mono = time.perf_counter()
         retry_deadline = loop_start_mono + retry_window_ms / 1000.0
         last_click_mono: float | None = None
@@ -2577,11 +3265,13 @@ class EasyTraderAdapter:
                 )
                 trace.attempts.append(timing)
 
-                with _timed_phase(timing, "resolve_submit"):
-                    submit_loc = await self._resolve_submit_locator(
-                        page, prepared, prefer_prebound=True
-                    )
-                if submit_loc is None:
+                submit_loc = None
+                if not direct_fetch_active:
+                    with _timed_phase(timing, "resolve_submit"):
+                        submit_loc = await self._resolve_submit_locator(
+                            page, prepared, prefer_prebound=True
+                        )
+                if not direct_fetch_active and submit_loc is None:
                     timing.reason = "Submit button disappeared before trigger"
                 else:
                     slot_started = time.perf_counter()
@@ -2602,41 +3292,69 @@ class EasyTraderAdapter:
                         if not allowed:
                             timing.reason = "first_dispatch_aborted"
                         else:
-                            click_api_cursor = api_buf.mark() if api_buf is not None else 0
-                            if api_buf is not None and api_buf.first_click_cursor is None:
-                                api_buf.first_click_cursor = click_api_cursor
-                            wall_before = now_tehran()
-                            mono_before = time.perf_counter()
-                            target_epoch_ms = initial_click_at.timestamp() * 1000.0
-                            remaining_s = max(
-                                0.0, (initial_click_at - wall_before).total_seconds()
+                            refreshed_fetch_req = (
+                                self._build_order_fetch_request(page, order)
+                                if direct_fetch_active
+                                else None
                             )
-                            placeholder = ClickTiming(
-                                started_at=wall_before.isoformat(),
-                                started_offset_ms=round(
-                                    (mono_before - trace.started_mono) * 1000.0, 3
-                                ),
-                                gap_ms=None,
-                            )
-                            timing.click_calls.append(placeholder)
-                            eval_timeout_s = max(
-                                self.selectors.action_timeout_ms / 1000.0,
-                                remaining_s + 5.0,
-                            )
-                            try:
-                                async with asyncio.timeout(eval_timeout_s):
-                                    payload = await submit_loc.evaluate(
-                                        IN_PAGE_CLICK_JS, target_epoch_ms
+                            if direct_fetch_active and refreshed_fetch_req is None:
+                                direct_fetch_active = False
+                                with _timed_phase(timing, "resolve_submit"):
+                                    submit_loc = await self._resolve_submit_locator(
+                                        page, prepared, prefer_prebound=True
                                     )
-                            except BaseException as exc:
-                                placeholder.result = "RAISED"
-                                placeholder.completed_at = now_tehran().isoformat()
-                                placeholder.duration_ms = round(
-                                    (time.perf_counter() - mono_before) * 1000.0, 3
+                                if submit_loc is None:
+                                    allowed = False
+                                    timing.reason = "fetch_template_unavailable"
+                            if allowed:
+                                click_api_cursor = api_buf.mark() if api_buf is not None else 0
+                                if api_buf is not None and api_buf.first_click_cursor is None:
+                                    api_buf.first_click_cursor = click_api_cursor
+                                wall_before = now_tehran()
+                                mono_before = time.perf_counter()
+                                target_epoch_ms = initial_click_at.timestamp() * 1000.0
+                                remaining_s = max(
+                                    0.0, (initial_click_at - wall_before).total_seconds()
                                 )
-                                if isinstance(exc, asyncio.CancelledError):
-                                    raise
-                                eval_exc = exc
+                                placeholder = ClickTiming(
+                                    started_at=wall_before.isoformat(),
+                                    started_offset_ms=round(
+                                        (mono_before - trace.started_mono) * 1000.0, 3
+                                    ),
+                                    gap_ms=None,
+                                    dispatch_method=(
+                                        "in_page_fetch" if direct_fetch_active else "in_page_js"
+                                    ),
+                                )
+                                timing.click_calls.append(placeholder)
+                                eval_timeout_s = max(
+                                    self.selectors.action_timeout_ms / 1000.0,
+                                    remaining_s + 5.0,
+                                )
+                                try:
+                                    async with asyncio.timeout(eval_timeout_s):
+                                        if direct_fetch_active and refreshed_fetch_req is not None:
+                                            payload = await page.evaluate(
+                                                IN_PAGE_FETCH_JS,
+                                                {
+                                                    **refreshed_fetch_req,
+                                                    "targetEpochMs": target_epoch_ms,
+                                                },
+                                            )
+                                        else:
+                                            assert submit_loc is not None
+                                            payload = await submit_loc.evaluate(
+                                                IN_PAGE_CLICK_JS, target_epoch_ms
+                                            )
+                                except BaseException as exc:
+                                    placeholder.result = "RAISED"
+                                    placeholder.completed_at = now_tehran().isoformat()
+                                    placeholder.duration_ms = round(
+                                        (time.perf_counter() - mono_before) * 1000.0, 3
+                                    )
+                                    if isinstance(exc, asyncio.CancelledError):
+                                        raise
+                                    eval_exc = exc
 
                     if eval_exc is not None:
                         timing.reason = "click_call_exception"
@@ -2696,12 +3414,20 @@ class EasyTraderAdapter:
                             completed_at=completed.isoformat(),
                             duration_ms=round(max(0.0, ev_completed - ev_started), 3),
                             result="RAISED" if ev.get("error") else "RETURNED",
-                            dispatch_method="in_page_js",
+                            dispatch_method=(
+                                "in_page_fetch" if direct_fetch_active else "in_page_js"
+                            ),
                             button_disabled_before=(
-                                bool(ev["disabled"]) if "disabled" in ev else None
+                                None
+                                if direct_fetch_active
+                                else (bool(ev["disabled"]) if "disabled" in ev else None)
                             ),
                             button_disabled_after=(
-                                bool(ev["disabled_after"]) if "disabled_after" in ev else None
+                                None
+                                if direct_fetch_active
+                                else (
+                                    bool(ev["disabled_after"]) if "disabled_after" in ev else None
+                                )
                             ),
                         )
 
@@ -2724,9 +3450,13 @@ class EasyTraderAdapter:
 
                         if not ev.get("dispatched"):
                             timing.reason = (
-                                "submit_button_disconnected"
-                                if not ev.get("connected", True)
-                                else "submit_button_disabled"
+                                "in_page_fetch_not_dispatched"
+                                if direct_fetch_active
+                                else (
+                                    "submit_button_disconnected"
+                                    if not ev.get("connected", True)
+                                    else "submit_button_disabled"
+                                )
                             )
                         else:
                             try:
@@ -2989,15 +3719,25 @@ class EasyTraderAdapter:
 
                 clicked_now = False
                 try:
-                    clicked_now = await self._click_submit_attempt(
-                        page,
-                        prepared,
-                        prefer_prebound=(attempt == 1),
-                        acquire_slot=slot_factory,
-                        timing=timing,
-                        trace=trace,
-                        before_click=before_click,
-                    )
+                    if direct_fetch_active:
+                        clicked_now = await self._dispatch_direct_fetch_attempt(
+                            page,
+                            order,
+                            acquire_slot=slot_factory,
+                            timing=timing,
+                            trace=trace,
+                            before_click=before_click,
+                        )
+                    else:
+                        clicked_now = await self._click_submit_attempt(
+                            page,
+                            prepared,
+                            prefer_prebound=(attempt == 1),
+                            acquire_slot=slot_factory,
+                            timing=timing,
+                            trace=trace,
+                            before_click=before_click,
+                        )
                     if not clicked_now:
                         if decided_status is not None:
                             if not timing.click_calls:

@@ -620,8 +620,9 @@ class OrderScheduler:
         *,
         retry_max_attempts: int = 1,
         user_id: int | None = None,
+        fetch_template_ready: bool = False,
     ) -> OpenClickPlan:
-        """Plan the single opening click while respecting clock comp and click-to-send lead.
+        """Plan the opening dispatch while respecting clock comp, lead, and direct-fetch mode.
 
         A dashboard Probe is only a check and never places these clicks.
         """
@@ -630,15 +631,39 @@ class OrderScheduler:
         center_reason = "applied" if applied_ms else "host_clock"
         configured_mode = self.settings.open_click_mode
 
+        effective_mode = configured_mode
+        fallback_reason: str | None = None
+        if configured_mode == "in_page_fetch" and not fetch_template_ready:
+            effective_mode = "in_page"
+            fallback_reason = "fetch_template_unavailable"
+
         edge = self._fresh_open_edge(open_at)
         lead_ms = 0.0
         lead_sample_at: str | None = None
         lead_fresh = False
         lead_estimator = "min"
         lead_one_way_ms = 0.0
-        if not self.settings.open_click_lead_enabled:
+        if effective_mode == "in_page_fetch":
+            # Direct fetch bypasses Angular's click handler, so never subtract click-to-send lead.
+            lead_estimator = "direct_fetch"
+            if (
+                self.settings.open_click_lead_include_one_way
+                and edge is not None
+                and edge.rtt_ms > 0
+            ):
+                lead_one_way_ms = round(
+                    min(edge.rtt_ms / 2.0, OPEN_CLICK_ONE_WAY_LEAD_CAP_MS), 2
+                )
+                margin_ms = float(self.settings.open_click_lead_safety_margin_ms)
+                lead_ms = round(max(0.0, lead_one_way_ms - margin_ms), 2)
+                lead_sample_at = edge.sampled_at.isoformat()
+                lead_fresh = lead_ms > 0
+                lead_reason = "fetch_one_way" if lead_ms > 0 else "fetch_one_way_margin_zero"
+            else:
+                lead_reason = "fetch_direct"
+        elif not self.settings.open_click_lead_enabled:
             lead_reason = "disabled"
-        elif configured_mode != "in_page":
+        elif effective_mode != "in_page":
             lead_reason = "mode_not_in_page"
         else:
             lead = self._fresh_open_click_lead(open_at, user_id) if user_id is not None else None
@@ -683,8 +708,8 @@ class OrderScheduler:
                 applied_offset_ms=applied_ms,
                 center_reason=center_reason,
                 host_error_exceeds_one_way=False,
-                mode=configured_mode,
-                fallback_reason=None,
+                mode=effective_mode,
+                fallback_reason=fallback_reason,
                 lead_ms=lead_ms,
                 lead_sample_at=lead_sample_at,
                 lead_fresh=lead_fresh,
@@ -707,8 +732,8 @@ class OrderScheduler:
             applied_offset_ms=applied_ms,
             center_reason=center_reason,
             host_error_exceeds_one_way=host_error_exceeds_one_way,
-            mode=configured_mode,
-            fallback_reason=None,
+            mode=effective_mode,
+            fallback_reason=fallback_reason,
             lead_ms=lead_ms,
             lead_sample_at=lead_sample_at,
             lead_fresh=lead_fresh,
@@ -937,6 +962,12 @@ class OrderScheduler:
                     async with self._user_nav_lock(uid):
                         if self._stop_event.is_set():
                             return
+                        if (
+                            self.settings.open_click_mode == "in_page_fetch"
+                            and not effective_dry_run
+                            and callable(getattr(self.adapter, "install_order_capture_hook", None))
+                        ):
+                            await self.adapter.install_order_capture_hook(page)
                         prewarm_res = await self.adapter.prewarm_order(page, order)
                         await self._maybe_persist_user_state(state_path)
                 except Exception as exc:
@@ -978,13 +1009,88 @@ class OrderScheduler:
                     )
                     return
 
+                if (
+                    not effective_dry_run
+                    and self.settings.open_click_mode == "in_page_fetch"
+                    and callable(getattr(self.adapter, "capture_order_fetch_template", None))
+                ):
+                    cap = await self.adapter.capture_order_fetch_template(page, order, prepared)
+                    if cap.escaped_network:
+                        self.ledger.add_audit_log(
+                            "order_fetch_template_escaped",
+                            user_id=uid,
+                            order_key=okey,
+                            level="ERROR",
+                            details={"reason": cap.reason},
+                        )
+                        self.ledger.finalize_execution(
+                            uid,
+                            okey,
+                            status="UNKNOWN",
+                            scheduled_trigger_at=format_tehran(target_dt),
+                            last_error=(
+                                "fetch_template_capture_network_escaped: "
+                                "aborted live order to prevent duplicates"
+                            ),
+                        )
+                        await self._notify_user(
+                            uid,
+                            f"Template Capture Escaped ({okey})",
+                            "A pre-network template capture reached the network; "
+                            "aborted live order and marked UNKNOWN. Check EasyTrader manually.",
+                            level="ERROR",
+                        )
+                        return
+                    if not cap.restored_ok:
+                        self.ledger.add_audit_log(
+                            "order_fetch_template_restore_failed",
+                            user_id=uid,
+                            order_key=okey,
+                            level="ERROR",
+                            details={"reason": cap.reason},
+                        )
+                        self.ledger.finalize_execution(
+                            uid,
+                            okey,
+                            status="FAILED",
+                            scheduled_trigger_at=format_tehran(target_dt),
+                            last_error=(
+                                "fetch_template_restore_failed: could not verify restored "
+                                "ticket after template capture; live order aborted"
+                            ),
+                        )
+                        await self._notify_user(
+                            uid,
+                            f"Ticket Restore Failed ({okey})",
+                            "Could not verify restored ticket after template capture; "
+                            "live order aborted.",
+                            level="ERROR",
+                        )
+                        return
+                    if cap.ok:
+                        self.ledger.add_audit_log(
+                            "order_fetch_template_ready",
+                            user_id=uid,
+                            order_key=okey,
+                            level="INFO",
+                            details=dict(cap.details),
+                        )
+                    else:
+                        self.ledger.add_audit_log(
+                            "order_fetch_template_unavailable",
+                            user_id=uid,
+                            order_key=okey,
+                            level="WARNING",
+                            details={"reason": cap.reason},
+                        )
+
                 effective_interval_ms = max(
                     order.retry_interval_ms, self.settings.min_symbol_order_interval_ms
                 )
                 if (
                     self.settings.open_click_lead_enabled
                     and not effective_dry_run
-                    and self.settings.open_click_mode == "in_page"
+                    and self.settings.open_click_mode in ("in_page", "in_page_fetch")
                     and prepared is not None
                     and prepared.outcome_ready
                     and callable(getattr(self.adapter, "measure_click_to_send", None))
@@ -1516,12 +1622,22 @@ class OrderScheduler:
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
                 )
+                fetch_ready = (
+                    not effective_dry_run
+                    and self.settings.open_click_mode == "in_page_fetch"
+                    and callable(getattr(self.adapter, "has_order_fetch_template", None))
+                    and bool(self.adapter.has_order_fetch_template(page, order))
+                )
                 click_plan = self._plan_open_clicks(
                     target_dt,
                     retry_max_attempts=order.retry_max_attempts,
                     user_id=uid,
+                    fetch_template_ready=fetch_ready,
                 )
-                arm_in_page = (not effective_dry_run) and click_plan.mode == "in_page"
+                arm_in_page = (not effective_dry_run) and click_plan.mode in (
+                    "in_page",
+                    "in_page_fetch",
+                )
                 # Claim and the gate run before the click so they do not delay
                 # in-page dispatch.
                 dispatch_at = (
@@ -1611,23 +1727,28 @@ class OrderScheduler:
                 t0 = time.perf_counter()
                 drift_ms = round((trigger_dt - effective_target_dt).total_seconds() * 1000.0, 2)
 
-                outcome = await self.adapter.execute_prepared_order(
-                    page,
-                    latest,
-                    effective_dry_run=effective_dry_run,
-                    prepared=prepared,
-                    retry_max_attempts=latest.retry_max_attempts,
-                    retry_window_ms=latest.retry_window_ms,
-                    retry_interval_ms=effective_interval_ms,
-                    acquire_submit_slot=_acquire_live_slot,
-                    should_continue=_should_continue_retry,
-                    on_retry_rejection=_on_retry_rejection,
-                    first_dispatch_guard=_first_dispatch_guard,
-                    initial_click_at=(
+                exec_kwargs: dict[str, object] = {
+                    "effective_dry_run": effective_dry_run,
+                    "prepared": prepared,
+                    "retry_max_attempts": latest.retry_max_attempts,
+                    "retry_window_ms": latest.retry_window_ms,
+                    "retry_interval_ms": effective_interval_ms,
+                    "acquire_submit_slot": _acquire_live_slot,
+                    "should_continue": _should_continue_retry,
+                    "on_retry_rejection": _on_retry_rejection,
+                    "first_dispatch_guard": _first_dispatch_guard,
+                    "initial_click_at": (
                         click_plan.click_at[0]
                         if (not effective_dry_run and arm_in_page)
                         else None
                     ),
+                }
+                if not effective_dry_run and click_plan.mode == "in_page_fetch":
+                    exec_kwargs["use_direct_fetch"] = True
+                outcome = await self.adapter.execute_prepared_order(
+                    page,
+                    latest,
+                    **exec_kwargs,
                 )
                 completed_dt = now_tehran()
                 duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
