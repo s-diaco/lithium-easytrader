@@ -1911,6 +1911,30 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert restarted_client.app.state.services.settings.open_click_lead_estimator == "median"
         assert restarted_client.app.state.services.settings.open_click_lead_include_one_way is True
 
+        restart_csrf = _login_client(restarted_client, "admin", "TestPass1234!")
+        saved_fetch = restarted_client.post(
+            "/diagnostics/execution-settings",
+            data={
+                "csrf_token": restart_csrf,
+                "open_click_mode": "in_page_fetch",
+                "open_click_lead_enabled": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert saved_fetch.status_code == 200
+
+    restarted_fetch_client, _ = _make_client(tmp_path)
+    with restarted_fetch_client:
+        assert restarted_fetch_client.app.state.services.settings.open_click_mode == "in_page_fetch"
+        assert restarted_fetch_client.app.state.services.settings.open_click_lead_enabled is True
+        assert (
+            restarted_fetch_client.app.state.services.settings.open_click_lead_estimator == "median"
+        )
+        assert (
+            restarted_fetch_client.app.state.services.settings.open_click_lead_include_one_way
+            is True
+        )
+
 
 def test_admin_activity_all_users_visibility_filters_and_filtered_export(tmp_path: Path) -> None:
     import csv

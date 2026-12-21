@@ -23,7 +23,7 @@ from .adapter import (
     SessionCheckResult,
 )
 from .browser import BrowserManager
-from .config import Settings
+from .config import OpenClickMode, Settings
 from .ledger import Ledger, OrderRecord
 from .notifier import Notifier
 from .timeutil import (
@@ -104,7 +104,7 @@ class OpenClickPlan:
     applied_offset_ms: float
     center_reason: str
     host_error_exceeds_one_way: bool = False
-    mode: Literal["in_page", "single"] = "in_page"
+    mode: OpenClickMode = "in_page"
     fallback_reason: str | None = None
     lead_ms: float = 0.0
     lead_sample_at: str | None = None
