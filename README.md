@@ -207,6 +207,18 @@ orders (`in_page` by default):
   200 ms early) using an absolute wall-epoch target (`targetEpochMs - Date.now()`
   plus a `performance.now()` rearm loop and a bounded final short spin) so claim,
   policy checks, Playwright IPC latency, and timer coalescing do not delay dispatch.
+- `in_page_fetch` (opt-in): installs a pre-network `fetch`/`XMLHttpRequest` capture
+  hook via `page.add_init_script`, clicks submit once during prewarm (returning a
+  synthetic `8701` locally without touching the network) to capture EasyTrader's
+  exact `POST /core/api/v2/order` template and safe headers in memory, and dispatches
+  directly via `window.fetch` from the same bounded spin-timer (refreshing UTC
+  `createDateTime` and any fresher in-memory `Authorization` header). Never subtracts
+  Angular click-to-send lead (only optional `min(rtt/2, 50) - safety_margin_ms` when
+  `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY=true`). Keep `OPEN_CLICK_LEAD_ENABLED=true` to warm
+  CORS `OPTIONS /core/api/v2/order` and populate fallback click lead. Automatically
+  falls back to `in_page` if template/auth capture is unavailable; fails closed as
+  `UNKNOWN` if a capture request ever escapes to the network. Templates stay strictly
+  in memory and are cleared on page close.
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
@@ -221,12 +233,12 @@ An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`,
 `OPEN_CLICK_LEAD_ENABLED`, `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS`,
 `OPEN_CLICK_LEAD_ESTIMATOR` (`min` or `median`), and `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY`
 from Diagnostics → Safety settings (`OPEN_CLICK_LEAD_ENABLED` is automatically
-turned off and disabled unless `OPEN_CLICK_MODE` is `in_page`). Choices are
+turned off and disabled when `OPEN_CLICK_MODE` is `single`). Choices are
 stored in the ledger and override `.env` until changed again, including after a
 process restart. The running scheduler reads them when it plans the next open,
 so no restart is required for changes to take effect.
 
-When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` orders
+When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` / `in_page_fetch` orders
 scheduled on or after `08:45:00` Tehran time, the scheduler waits until shortly before
 `08:45:00 - OPEN_CLICK_LEAD_GUARD_S`, runs `1` warmup click plus `OPEN_CLICK_LEAD_PROBES`
 (default `3`) pre-open clicks using a tick-aligned out-of-band `probe_price`, verifies

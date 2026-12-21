@@ -114,6 +114,7 @@ class FakeAdapter:
         on_retry_rejection=None,
         first_dispatch_guard=None,
         initial_click_at=None,
+        use_direct_fetch: bool = False,
     ) -> SubmitOutcome:
         _ = (
             page,
@@ -124,6 +125,7 @@ class FakeAdapter:
             should_continue,
             on_retry_rejection,
             initial_click_at,
+            use_direct_fetch,
         )
         if not effective_dry_run and acquire_submit_slot is not None:
             async with acquire_submit_slot():
@@ -2710,4 +2712,212 @@ async def test_scheduler_click_lead_delayed_window_median_and_one_way_cap(tmp_pa
     assert capped_plan.click_at == (open_at - timedelta(milliseconds=79.02),)
 
 
+async def test_scheduler_in_page_fetch_planning_fallback_and_escape_fail_closed(
+    tmp_path, monkeypatch
+):
+    """in_page_fetch installs hook pre-prewarm, skips click lead, falls back, and fails closed."""
+    from lithium_easytrader.adapter import OrderFetchTemplateCapture
+    from lithium_easytrader.scheduler import OpenClickLead
 
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid = 1
+    open_at = datetime.fromisoformat("2026-12-22T08:45:00+03:30")
+    wall = {"now": open_at - timedelta(seconds=30)}
+
+    scheduler.settings.open_click_mode = "in_page_fetch"
+    scheduler.settings.open_click_lead_enabled = True
+    scheduler.settings.open_click_lead_safety_margin_ms = 5
+    scheduler.settings.open_click_lead_include_one_way = False
+    scheduler.settings.compensate_broker_clock_offset = False
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.max_broker_clock_compensation_ms = 500
+
+    async def fake_wait(dt: datetime) -> None:
+        if wall["now"] < dt:
+            wall["now"] = dt
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    events: list[str] = []
+    seen_exec: list[tuple[str, datetime | None, bool]] = []
+
+    class FetchStubAdapter(FakeAdapter):
+        def __init__(self, cap_mode: str = "ok") -> None:
+            super().__init__()
+            self.cap_mode = cap_mode
+            self.template_ready = False
+
+        async def install_order_capture_hook(self, page) -> bool:
+            _ = page
+            events.append("install_hook")
+            return True
+
+        async def prewarm_order(self, page, order_rec):
+            events.append("prewarm")
+            return await super().prewarm_order(page, order_rec)
+
+        async def capture_order_fetch_template(self, page, order_rec, prepared):
+            _ = (page, order_rec, prepared)
+            events.append("capture_template")
+            if self.cap_mode == "ok":
+                self.template_ready = True
+                return OrderFetchTemplateCapture(
+                    ok=True,
+                    details={
+                        "host": "api-mts.orbis.easytrader.ir",
+                        "path": "/core/api/v2/order",
+                        "transport": "xhr",
+                        "has_auth_header": True,
+                        "has_create_datetime": True,
+                        "order_keys": ["price", "quantity"],
+                    },
+                )
+            if self.cap_mode == "escaped":
+                self.template_ready = False
+                return OrderFetchTemplateCapture(
+                    ok=False,
+                    escaped_network=True,
+                    reason="capture_network_escaped",
+                )
+            self.template_ready = False
+            return OrderFetchTemplateCapture(ok=False, reason="capture_timeout_or_empty")
+
+        def has_order_fetch_template(self, page, order_rec) -> bool:
+            _ = (page, order_rec)
+            return self.template_ready
+
+        async def execute_prepared_order(self, page, order_rec, **kwargs):
+            seen_exec.append(
+                (
+                    order_rec.order_key,
+                    kwargs.get("initial_click_at"),
+                    bool(kwargs.get("use_direct_fetch", False)),
+                )
+            )
+            return await super().execute_prepared_order(page, order_rec, **kwargs)
+
+    # Pre-seed both an edge sample (rtt=24 -> 12ms one-way) and a warm click lead (35ms).
+    scheduler._open_edges[open_at.isoformat()] = OpenEdgeAverage(
+        sampled_at=open_at - timedelta(seconds=60),
+        offset_ms=0.0,
+        rtt_ms=24.0,
+        source="oms-server-time",
+    )
+    scheduler._open_click_leads[(open_at.isoformat(), uid)] = OpenClickLead(
+        sampled_at=open_at - timedelta(seconds=20),
+        lead_ms=35.0,
+        min_warm_ms=40.0,
+        safety_margin_ms=5.0,
+        base_warm_ms=40.0,
+        estimator="min",
+    )
+
+    # 1) Active in_page_fetch (include_one_way=False): 0ms lead, ignores 35ms click lead
+    scheduler.adapter = FetchStubAdapter("ok")
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="fetch-ok",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o1 = scheduler.ledger.get_order(uid, "fetch-ok")
+    assert o1 is not None
+    await scheduler._execute_order_lifecycle(o1)
+    assert events == ["install_hook", "prewarm", "capture_template"]
+    assert seen_exec[-1] == ("fetch-ok", open_at, True)
+    sum1 = _summary(scheduler, uid, "fetch-ok")
+    assert sum1["open_click_mode"] == "in_page_fetch"
+    assert sum1["open_click_configured_mode"] == "in_page_fetch"
+    assert sum1["open_click_fallback_reason"] is None
+    assert sum1["open_click_lead_ms"] == 0.0
+    assert sum1["open_click_lead_estimator"] == "direct_fetch"
+    assert any(
+        a.event == "order_fetch_template_ready" and a.order_key == "fetch-ok"
+        for a in scheduler.ledger.list_audit_logs()
+    )
+
+    # 2) Direct fetch planning with include_one_way=True adds max(0, min(rtt/2, 50) - margin)
+    scheduler.settings.open_click_lead_include_one_way = True
+    plan_ow = scheduler._plan_open_clicks(open_at, user_id=uid, fetch_template_ready=True)
+    assert plan_ow.mode == "in_page_fetch"
+    assert plan_ow.lead_one_way_ms == 12.0
+    assert plan_ow.lead_ms == 7.0
+    assert plan_ow.lead_reason == "fetch_one_way"
+    assert plan_ow.click_at == (open_at - timedelta(milliseconds=7.0),)
+
+    # 3) Capture unavailable -> clean fallback to in_page click with click lead applied
+    scheduler.settings.open_click_lead_include_one_way = False
+    wall["now"] = open_at - timedelta(seconds=30)
+    scheduler.adapter = FetchStubAdapter("unavailable")
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="fetch-fallback",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o2 = scheduler.ledger.get_order(uid, "fetch-fallback")
+    assert o2 is not None
+    await scheduler._execute_order_lifecycle(o2)
+    assert seen_exec[-1] == ("fetch-fallback", open_at - timedelta(milliseconds=35.0), False)
+    sum2 = _summary(scheduler, uid, "fetch-fallback")
+    assert sum2["open_click_mode"] == "in_page"
+    assert sum2["open_click_configured_mode"] == "in_page_fetch"
+    assert sum2["open_click_fallback_reason"] == "fetch_template_unavailable"
+    assert any(
+        a.event == "order_fetch_template_unavailable" and a.order_key == "fetch-fallback"
+        for a in scheduler.ledger.list_audit_logs()
+    )
+
+    # 4) Escaped capture request -> fail closed UNKNOWN and never execute order
+    wall["now"] = open_at - timedelta(seconds=30)
+    exec_count_before = len(seen_exec)
+    scheduler.adapter = FetchStubAdapter("escaped")
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="fetch-escaped",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o3 = scheduler.ledger.get_order(uid, "fetch-escaped")
+    assert o3 is not None
+    await scheduler._execute_order_lifecycle(o3)
+    assert len(seen_exec) == exec_count_before
+    o3_after = scheduler.ledger.get_order(uid, "fetch-escaped")
+    assert o3_after is not None and o3_after.status == "UNKNOWN"
+    assert any(
+        a.event == "order_fetch_template_escaped" and a.order_key == "fetch-escaped"
+        for a in scheduler.ledger.list_audit_logs()
+    )

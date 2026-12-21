@@ -219,6 +219,7 @@ def test_settings_open_click_mode_defaults_and_normalization(
     monkeypatch.delenv("OPEN_CLICK_MODE", raising=False)
     assert Settings().open_click_mode == "in_page"
     assert Settings(open_click_mode="  SINGLE ").open_click_mode == "single"
+    assert Settings(open_click_mode="  IN_PAGE_FETCH ").open_click_mode == "in_page_fetch"
     assert Settings(open_click_mode="   ").open_click_mode == "in_page"
     assert Settings.model_validate({"open_click_mode": None}).open_click_mode == "in_page"
     with caplog.at_level("WARNING"):

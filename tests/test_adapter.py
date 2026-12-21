@@ -2541,3 +2541,282 @@ async def test_capture_request_auth_async_all_headers_fallback(tmp_path):
     assert page.on_close is not None
     page.on_close(page)
     assert page not in adapter._page_auth_headers
+
+
+@pytest.mark.asyncio
+async def test_in_page_direct_fetch_capture_dispatch_retry_and_privacy_chromium(tmp_path):
+    """in_page_fetch captures XHR/fetch pre-network, dispatches via fetch, and retries 8701."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    token = "Bearer secret-fetch-token-999"
+    isin = "IRO1FOLD0001"
+    old_dt = "2026-12-21T05:14:00.000Z"
+    page_html_template = b"""<!doctype html><html><body>
+    <input id="qty" value="10" />
+    <input id="price" value="7220" />
+    <button id="submit" type="button">Send</button>
+    <div id="status"></div>
+    <script>
+      const origFetchRef = window.fetch.bind(window);
+      document.querySelector('#submit').addEventListener('click', () => {
+        const body = JSON.stringify({
+          order: {
+            price: Number(document.querySelector('#price').value),
+            quantity: Number(document.querySelector('#qty').value),
+            side: 0,
+            validityType: 74,
+            createDateTime: '__OLD_DT__',
+            commission: 0.003712,
+            symbolIsin: '__ISIN__',
+            symbolName: 'test-sym',
+            orderModelType: 0,
+            totalValue: 72200,
+            orderFrom: 34,
+          }
+        });
+        if ('__TRANSPORT__' === 'xhr') {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', '/core/api/v2/order', true);
+          xhr.setRequestHeader('Content-Type', 'application/json');
+          xhr.setRequestHeader('Authorization', '__TOKEN__');
+          xhr.setRequestHeader('X-Custom-Trace', 'safe-x-hdr');
+          xhr.setRequestHeader('Cache-Control', 'no-cache');
+          xhr.onload = () => {
+            window.__xhrLoadCount = (window.__xhrLoadCount || 0) + 1;
+            try {
+              const obj = JSON.parse(xhr.responseText);
+              document.querySelector('#status').textContent = String(obj.message || '');
+            } catch (_) {}
+          };
+          xhr.send(body);
+        } else {
+          // Simulate cached window.fetch captured before hook; page calls window.fetch directly
+          // here to verify the wrapped window.fetch path intercepts cleanly.
+          window.fetch('/core/api/v2/order', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': '__TOKEN__',
+              'Pragma': 'no-cache',
+            },
+            body,
+          }).then((r) => r.json()).then((obj) => {
+            document.querySelector('#status').textContent = String(obj.message || '');
+          });
+        }
+      });
+    </script>
+    </body></html>"""
+
+    scenario = {"mode": "ok", "posts": []}
+    lock = threading.Lock()
+
+    class _OrderHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path.startswith("/core/api/v2/order"):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with lock:
+                    idx = len(scenario["posts"]) + 1
+                    scenario["posts"].append((idx, hdrs, raw))
+                    mode = scenario["mode"]
+                if mode == "slow_ok":
+                    time.sleep(0.55)
+                    resp = {"isSuccessful": True, "id": "ord-secret-1"}
+                elif mode == "retry_8701" and idx == 1:
+                    resp = {
+                        "isSuccessful": False,
+                        "message": "8701: outside hours",
+                        "omsError": [{"code": 8701, "name": "OmsCustomError", "error": "8701"}],
+                    }
+                else:
+                    resp = {"isSuccessful": True, "id": "ord-secret-2"}
+                body = json.dumps(resp).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            transport = "xhr" if self.path.startswith("/xhr") else "fetch"
+            html = (
+                page_html_template.replace(b"__TRANSPORT__", transport.encode())
+                .replace(b"__TOKEN__", token.encode())
+                .replace(b"__ISIN__", isin.encode())
+                .replace(b"__OLD_DT__", old_dt.encode())
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OrderHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    selectors = SelectorsConfig(
+        quantity_input=["#qty"],
+        price_input=["#price"],
+        submit_button=["#submit"],
+    )
+    browser = BrowserManager(tmp_path / "state.json", executable_path=executable)
+    adapter = EasyTraderAdapter(selectors, tmp_path / "shots")
+    order = SimpleNamespace(
+        user_id=1,
+        order_key="direct-fetch-test",
+        symbol="فولاد",
+        side="buy",
+        quantity=10,
+        price=7220,
+    )
+    prepared = PrewarmResult(None, "#submit", None, outcome_ready=True)
+    try:
+        # 1) XHR capture -> ZERO network hits, privacy, refreshed createDateTime, SUBMITTED
+        scenario.update({"mode": "ok", "posts": []})
+        async with browser.page_lease() as page:
+            assert await adapter.install_order_capture_hook(page) is True
+            await page.goto(f"http://127.0.0.1:{port}/xhr", wait_until="domcontentloaded")
+            cap = await adapter.capture_order_fetch_template(page, order, prepared)
+            assert cap.ok is True
+            assert cap.escaped_network is False
+            assert cap.details["transport"] == "xhr"
+            assert await page.evaluate("() => window.__xhrLoadCount") == 1
+            assert cap.details["has_auth_header"] is True
+            assert cap.details["has_create_datetime"] is True
+            assert "symbolIsin" in cap.details["order_keys"]
+            assert scenario["posts"] == []
+            assert await page.evaluate("() => window.__leCapturedOrder") is None
+            assert await page.evaluate("() => window.__leCaptureActive") is False
+            assert adapter.has_order_fetch_template(page, order) is True
+
+            # Privacy: token, ISIN, and raw JSON must never appear in capture result
+            cap_text = repr(cap) + json.dumps(cap.details)
+            assert "secret-fetch-token-999" not in cap_text
+            assert isin not in cap_text
+            assert "Bearer" not in cap_text
+
+            # Mismatched price falls back cleanly to in_page_js
+            mismatch_order = SimpleNamespace(
+                user_id=1,
+                order_key="direct-fetch-mismatch",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=7000,
+            )
+            assert adapter.has_order_fetch_template(page, mismatch_order) is False
+
+            # Dispatch scheduled Attempt 1 via direct fetch
+            out = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                prepared=prepared,
+                initial_click_at=now_tehran() + timedelta(milliseconds=30),
+                use_direct_fetch=True,
+            )
+            assert out.status == "SUBMITTED"
+            assert out.attempts == 1
+            assert out.attempt_timings[0].click_calls[0].dispatch_method == "in_page_fetch"
+            assert out.attempt_timings[0].click_calls[0].button_disabled_before is None
+            assert len(scenario["posts"]) == 1
+            _idx, sent_hdrs, sent_raw = scenario["posts"][0]
+            assert sent_hdrs.get("authorization") == token
+            assert sent_hdrs.get("x-custom-trace") == "safe-x-hdr"
+            assert "cache-control" not in sent_hdrs and "pragma" not in sent_hdrs
+            sent_obj = json.loads(sent_raw)["order"]
+            assert sent_obj["price"] == 7220
+            assert sent_obj["quantity"] == 10
+            assert sent_obj["symbolIsin"] == isin
+            assert sent_obj["createDateTime"] != old_dt
+            assert sent_obj["createDateTime"].endswith("Z")
+            assert "secret-fetch-token-999" not in repr(out)
+            closed_page = page
+        await asyncio.sleep(0.05)
+        assert closed_page not in adapter._page_order_templates
+
+        # 2) fetch transport capture + 8701 retry dispatches Attempt 2 via in_page_fetch
+        scenario.update({"mode": "retry_8701", "posts": []})
+        async with browser.page_lease() as page:
+            assert await adapter.install_order_capture_hook(page) is True
+            await page.goto(f"http://127.0.0.1:{port}/fetch", wait_until="domcontentloaded")
+            cap_f = await adapter.capture_order_fetch_template(page, order, prepared)
+            assert cap_f.ok is True
+            assert cap_f.details["transport"] == "fetch"
+            assert scenario["posts"] == []
+            out_r = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                prepared=prepared,
+                retry_max_attempts=2,
+                retry_window_ms=2000,
+                retry_interval_ms=300,
+                initial_click_at=now_tehran() + timedelta(milliseconds=15),
+                use_direct_fetch=True,
+            )
+            assert out_r.status == "SUBMITTED"
+            assert out_r.attempts == 2
+            assert len(scenario["posts"]) == 2
+            assert out_r.attempt_timings[0].click_calls[0].dispatch_method == "in_page_fetch"
+            assert out_r.attempt_timings[1].click_calls[0].dispatch_method == "in_page_fetch"
+
+        # 3) In-flight retry guard still blocks Attempt 2 when direct-fetch Attempt 1 is slow
+        scenario.update({"mode": "slow_ok", "posts": []})
+        async with browser.page_lease() as page:
+            assert await adapter.install_order_capture_hook(page) is True
+            await page.goto(f"http://127.0.0.1:{port}/xhr", wait_until="domcontentloaded")
+            cap_s = await adapter.capture_order_fetch_template(page, order, prepared)
+            assert cap_s.ok is True
+            out_s = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                prepared=prepared,
+                retry_max_attempts=2,
+                retry_window_ms=250,
+                retry_interval_ms=250,
+                initial_click_at=now_tehran() + timedelta(milliseconds=15),
+                use_direct_fetch=True,
+            )
+            assert out_s.status == "SUBMITTED"
+            assert out_s.attempts == 1
+            assert len(scenario["posts"]) == 1
+            assert out_s.attempt_timings[-1].retry_stop_reason == "inflight_order_post_unresolved"
+
+        # 4) Fallback to in_page_js when no template is captured
+        scenario.update({"mode": "ok", "posts": []})
+        async with browser.page_lease() as page:
+            await page.goto(f"http://127.0.0.1:{port}/xhr", wait_until="domcontentloaded")
+            out_fb = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                prepared=prepared,
+                initial_click_at=now_tehran() + timedelta(milliseconds=15),
+                use_direct_fetch=True,
+            )
+            assert out_fb.status == "SUBMITTED"
+            assert out_fb.attempt_timings[0].click_calls[0].dispatch_method == "in_page_js"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+

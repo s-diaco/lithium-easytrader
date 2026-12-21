@@ -18,7 +18,7 @@ from .timeutil import now_tehran, parse_execute_at
 logger = logging.getLogger(__name__)
 
 OrderSide = Literal["buy", "sell"]
-OpenClickMode = Literal["in_page", "single"]
+OpenClickMode = Literal["in_page_fetch", "in_page", "single"]
 ClickLeadEstimator = Literal["min", "median"]
 ORDER_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 DEFAULT_INSECURE_SECRET = "change-me-generate-a-long-random-secret"
