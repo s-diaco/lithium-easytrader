@@ -209,7 +209,7 @@ class AppServices:
             self.settings.open_click_lead_include_one_way = runtime_exec[
                 "open_click_lead_include_one_way"
             ]
-        if self.settings.open_click_mode != "in_page":
+        if self.settings.open_click_mode == "single":
             self.settings.open_click_lead_enabled = False
         bootstrap_user = self.ledger.bootstrap_env_admin(
             self.settings.dashboard_username,
