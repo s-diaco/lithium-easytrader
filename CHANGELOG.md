@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.12.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.11.1...v0.12.0) (2026-12-26)
+
+
+### Features
+
+* add read-only EasyTrader order status and queue check ([263700a](https://github.com/s-diaco/lithium-easytrader/commit/263700a10ed057bed2704927ee96cecc0f0dde39))
+* add read-only EasyTrader order status and queue check ([b6dc575](https://github.com/s-diaco/lithium-easytrader/commit/b6dc57595a5ebb78aef6faadc9667ddf9ef624c9))
+
 ## [0.11.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.11.0...v0.11.1) (2026-12-21)
 
 
