@@ -86,9 +86,11 @@
         </form>
         <a class="ib ib-outline" href="/orders/export" data-tip="{{ t.export_yaml }}" aria-label="{{ t.export_yaml }}">{{ icon('download') }}</a>
         <button type="button" class="ib ib-outline" data-refresh="#orders-region" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh') }}</button>
+        <button type="button" class="btn btn-soft" id="broker-orders-btn" hx-post="/orders/broker-status" hx-target="#broker-orders-region" hx-disabled-elt="this" data-tip="{{ t.broker_orders_tip }}">{{ icon('bank') }}<span>{{ t.broker_orders_btn }}</span></button>
         <a class="btn btn-primary" href="#new" data-new-order>{{ icon('plus') }}<span>{{ t.nav_new }}</span></a>
       </div>
     </div>
+    <div id="broker-orders-region"></div>
     <div id="orders-region" hx-get="/partials/orders" hx-trigger="refresh" hx-swap="innerHTML">
       {% include "partials/orders.html" %}
     </div>

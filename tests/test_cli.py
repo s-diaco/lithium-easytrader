@@ -78,3 +78,97 @@ orders:
         app, ["set-password", "--username", "trader1", "--password", "NewTraderPass9!"]
     )
     assert res_pw.exit_code == 0
+
+
+def test_cli_broker_orders_output_json_and_missing_session(tmp_path: Path, monkeypatch) -> None:
+    import json
+    from contextlib import asynccontextmanager
+
+    from lithium_easytrader.adapter import BrokerOrdersSnapshot, BrokerOrderStatus
+
+    data_dir = tmp_path / "data"
+    artifacts_dir = tmp_path / "artifacts"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("ARTIFACTS_DIR", str(artifacts_dir))
+    monkeypatch.setenv("DASHBOARD_USERNAME", "admin")
+    monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", hash_password("AdminPass123!"))
+
+    # 1) Missing session exits 1
+    res_missing = runner.invoke(app, ["broker-orders", "--user", "admin"])
+    assert res_missing.exit_code == 1
+    assert "Session missing" in res_missing.output
+
+    # Create dummy session file for user 1
+    sess_file = data_dir / "sessions" / "user_1.json"
+    sess_file.parent.mkdir(parents=True, exist_ok=True)
+    sess_file.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+
+    @asynccontextmanager
+    async def _fake_lease(self, **kwargs):
+        _ = kwargs
+        yield object()
+
+    async def _fake_shutdown(self):
+        return None
+
+    snap_box: dict[str, BrokerOrdersSnapshot] = {
+        "snap": BrokerOrdersSnapshot(
+            authenticated=True,
+            checked_at="2026-12-26T09:08:17+03:30",
+            orders=(
+                BrokerOrderStatus(
+                    symbol="سلیمان",
+                    side="buy",
+                    quantity=7000,
+                    executed_quantity=0,
+                    price=18980,
+                    order_state="OnBoard",
+                    created_at="2026-12-26T08:45:00.8180433+03:30",
+                    queue_place=6795,
+                    volume_ahead=496507602,
+                ),
+            ),
+            detail="Loaded 1 active order(s) from EasyTrader.",
+            queue_checked=True,
+        )
+    }
+
+    async def _fake_fetch(self, page, *, symbol=None, include_queue=True):
+        _ = (page, symbol, include_queue)
+        return snap_box["snap"]
+
+    monkeypatch.setattr("lithium_easytrader.browser.BrowserManager.page_lease", _fake_lease)
+    monkeypatch.setattr("lithium_easytrader.browser.BrowserManager.shutdown", _fake_shutdown)
+    monkeypatch.setattr(
+        "lithium_easytrader.adapter.EasyTraderAdapter.fetch_broker_orders", _fake_fetch
+    )
+
+    # 2) Human-readable output
+    res_ok = runner.invoke(app, ["broker-orders", "--user", "admin"])
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "سلیمان" in res_ok.output
+    assert "BUY 7,000" in res_ok.output
+    assert "18,980" in res_ok.output
+    assert "OnBoard" in res_ok.output
+    assert "#6,795" in res_ok.output
+    assert "496,507,602" in res_ok.output
+
+    # 3) JSON output
+    res_json = runner.invoke(app, ["broker-orders", "--user", "admin", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    parsed = json.loads(res_json.output)
+    assert parsed["authenticated"] is True
+    assert parsed["orders"][0]["queue_place"] == 6795
+    assert parsed["orders"][0]["volume_ahead"] == 496507602
+
+    # 4) Unauthenticated snapshot exits 1
+    snap_box["snap"] = BrokerOrdersSnapshot(
+        authenticated=False,
+        checked_at="2026-12-26T09:08:17+03:30",
+        orders=(),
+        detail="Session expired",
+    )
+    res_exp = runner.invoke(app, ["broker-orders", "--user", "admin"])
+    assert res_exp.exit_code == 1
+    assert "Session invalid" in res_exp.output
+

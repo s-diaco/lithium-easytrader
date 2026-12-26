@@ -1,0 +1,71 @@
+{% from "_macros.html" import icon, toast %}
+<div data-partial="broker-orders">
+{% if broker_orders and broker_orders.authenticated %}
+<div class="card card-flush">
+  <div class="card-head pad">
+    <span class="badge-ic tone-info">{{ icon('bank') }}</span>
+    <h2>{{ t.broker_orders_title }}</h2>
+    <span class="pill tone-mute mono push" dir="ltr">{{ broker_orders.checked_at | ts_time }}</span>
+    <button type="button" class="ib ib-sm" hx-post="/orders/broker-status" hx-target="#broker-orders-region" hx-disabled-elt="this" data-tip="{{ t.refresh }}" aria-label="{{ t.refresh }}">{{ icon('refresh', 'spin-busy') }}</button>
+  </div>
+  {% if broker_orders.orders %}
+  <div class="scroll-x">
+    <table class="table broker-orders">
+      <thead>
+        <tr>
+          <th scope="col">{{ t.col_symbol }}</th>
+          <th scope="col">{{ t.col_side }}</th>
+          <th scope="col" class="num">{{ t.col_qty }}</th>
+          <th scope="col" class="num">{{ t.col_price }}</th>
+          <th scope="col">{{ t.col_status }}</th>
+          <th scope="col">{{ t.col_registered }}</th>
+          <th scope="col" class="num">{{ t.col_queue }}</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for bo in broker_orders.orders %}
+        <tr>
+          <td><strong><bdi>{{ bo.symbol or '—' }}</bdi></strong></td>
+          <td>
+            {% if bo.side in ('buy', 'sell') %}
+            <span class="side-tag side-tag--{{ bo.side }}">{{ icon('up' if bo.side == 'buy' else 'down') }}{{ t.side_buy if bo.side == 'buy' else t.side_sell }}</span>
+            {% else %}
+            <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="num">
+            <div class="when" dir="ltr">
+              <b class="mono">{{ bo.quantity | num }}</b>
+              <small class="mono muted">{{ t.broker_filled }}: {{ bo.executed_quantity | num }}</small>
+            </div>
+          </td>
+          <td class="num mono">{{ bo.price | num }}</td>
+          <td><span class="pill tone-info"><bdi>{{ bo.order_state or '—' }}</bdi></span></td>
+          <td>
+            <div class="when" dir="ltr">
+              <b class="mono">{{ bo.created_at | ts_time }}</b>
+              <small class="mono muted">{{ bo.created_at | ts_date }}</small>
+            </div>
+          </td>
+          <td class="num">
+            {% if bo.queue_place is not none %}
+            <div class="when" dir="ltr">
+              <b class="mono">#{{ bo.queue_place | num }}</b>
+              {% if bo.volume_ahead is not none %}<small class="mono muted">{{ bo.volume_ahead | num }} {{ t.broker_ahead }}</small>{% endif %}
+            </div>
+            {% else %}
+            <span class="muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted broker-empty">{{ t.broker_orders_empty }}</p>
+  {% endif %}
+</div>
+{% endif %}
+</div>
+{% if request.headers.get('hx-request') %}{{ toast(flash) }}{% endif %}

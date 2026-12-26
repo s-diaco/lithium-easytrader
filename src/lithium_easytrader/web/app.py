@@ -33,7 +33,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 
 from .. import __version__
-from ..adapter import EasyTraderAdapter
+from ..adapter import BrokerOrdersSnapshot, EasyTraderAdapter
 from ..auth import (
     SESSION_TTL_SECONDS,
     LoginRateLimiter,
@@ -56,7 +56,7 @@ from ..config import (
 from ..interactive_login import InteractiveLoginConflictError, InteractiveLoginManager
 from ..ledger import Ledger, UserRecord, UserRole
 from ..notifier import build_notifier
-from ..scheduler import OrderScheduler
+from ..scheduler import BrokerOrdersBusyError, OrderScheduler
 from ..timeutil import check_clock_sync, format_tehran, now_tehran, now_utc, to_epoch_ms
 from .i18n import (
     SUPPORTED_LANGS,
@@ -452,6 +452,7 @@ def create_app(
         *,
         flash: tuple[str, str] | None = None,
         probe_results: list[dict[str, Any]] | None = None,
+        broker_orders: BrokerOrdersSnapshot | None = None,
         admin_flash: tuple[str, str] | None = None,
         account_flash: tuple[str, str] | None = None,
         activity_filters: ActivityFilterParams | None = None,
@@ -581,6 +582,7 @@ def create_app(
             ).isoformat(timespec="seconds"),
             "flash": flash,
             "probe_results": probe_results,
+            "broker_orders": broker_orders,
             "admin_flash": admin_flash,
             "account_flash": account_flash,
             "users_list": users_list,
@@ -1708,6 +1710,46 @@ def create_app(
                 dashboard_context(request, user, flash=flash, probe_results=probes),
             )
         return RedirectResponse(url="/", status_code=303)
+
+    @app.post("/orders/broker-status")
+    async def broker_orders_route(
+        request: Request,
+        user: CsrfUser,
+        symbol: str = Form(""),
+        include_queue: bool = Form(True),
+    ) -> Response:
+        lang = _request_lang(request)
+        state_path = services.settings.user_storage_state_path(user.id)
+        snapshot: BrokerOrdersSnapshot | None = None
+        if not services.browser.has_storage_state(state_path):
+            flash = ("warning", format_text(lang, "flash_broker_orders_need_state"))
+        else:
+            try:
+                snapshot = await services.scheduler.fetch_broker_orders_now(
+                    user.id,
+                    symbol=symbol.strip() or None,
+                    include_queue=include_queue,
+                )
+            except BrokerOrdersBusyError:
+                flash = ("warning", format_text(lang, "flash_broker_orders_busy"))
+            except Exception as exc:
+                flash = ("error", format_text(lang, "flash_broker_orders_failed", exc=exc))
+            else:
+                if not snapshot.authenticated:
+                    flash = ("warning", format_text(lang, "flash_broker_orders_expired"))
+                else:
+                    flash = (
+                        "success",
+                        format_text(lang, "flash_broker_orders_ok", count=len(snapshot.orders)),
+                    )
+
+        if _is_htmx(request):
+            return templates.TemplateResponse(
+                request,
+                "partials/broker_orders.html",
+                dashboard_context(request, user, flash=flash, broker_orders=snapshot),
+            )
+        return RedirectResponse(url="/#orders", status_code=303)
 
     @app.get("/artifacts/{filename}")
     async def get_artifact(filename: str, user: CurrentUser) -> Response:

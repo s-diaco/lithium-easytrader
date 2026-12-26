@@ -222,3 +222,38 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 - Never subtracts Angular click-to-send lead in `in_page_fetch` mode (uses `0 ms` or optional `max(0, min(rtt/2, 50) - safety_margin_ms)` when `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY=true`). Keeping `OPEN_CLICK_LEAD_ENABLED=true` still warms CORS `OPTIONS /core/api/v2/order` and populates fallback `in_page` click lead.
 - Falls back automatically to `in_page` click (`fallback_reason: "fetch_template_unavailable"`) if capture fails, template/order fields mismatch, or cross-origin auth is missing. All template payloads and headers stay strictly in memory and are cleared on page close.
 
+---
+
+## 11. `2026-12-26` Live `in_page_fetch` Open & Read-Only Queue Endpoint Findings
+
+### Sanitized `2026-12-26` `08:45:00` open observations (`in_page_fetch`, `estimator=median`, `margin=0`, `one_way=on`)
+- **Pre-open timing:**
+  - `T - 3m` `open_edge_average_ready`: `http-date-edge`, `rtt: 6.66 ms`, `offset: -3.46 ms` (dropped 1 `124.33 ms` stall).
+  - `order_fetch_template_ready`: `transport: "fetch"`, `has_auth_header: true`, `has_create_datetime: false` (harmless; OMS stamps `createDateTime` server-side).
+  - `click_to_send_ready`: warmed CORS `OPTIONS /core/api/v2/order` (`warm_samples_ms: [57.93, 46.71, 41.94]`, median `46.71 ms`).
+  - `T - 5s` `open_oms_clock_ready`: `5/5` `HTTP 200`, `auth_header_used: true`, `offset: +5.40 ms`, `rtt: 25.70 ms`, `one_way: 12.85 ms`.
+- **Dispatch & OMS registration:**
+  - `planned_click_drift_ms: +0.25 ms`, JS dispatch `1.6 ms`, `observed_click_to_send_ms: 9.27 ms` (`POST` initiated at `08:44:59.991285`).
+  - `HTTP 200` `{"isSuccessful": true}` received at `08:45:00.847510` (`response_rtt_ms: 856.16 ms`), Attempt 1 `SUBMITTED` (in-flight retry guard prevented a duplicate).
+  - OMS `createDateTime`: `2026-12-26T08:45:00.8180433+03:30` (`orderStateStr: "OnBoard"`), queue position **`#6,795`**, volume ahead **`496,507,602`** shares.
+
+### Live-verified read-only order status & queue endpoints
+- **`GET https://api-mts.orbis.easytrader.ir/core/api/order`** (`HTTP 200`): returns `{"orders": [...], "algoSuffixCharacters": "..."}`. Each row includes `id`, `hon`, `parentId`, `referenceId`, `symbolIsin` (**keep strictly in memory / never persist, log, or display**), `symbolName` (often `""`), `createDateTime`, `price`, `quantity`, `executedQuantity`, `side` (`0` = buy, `1` = sell), `orderState`, and `orderStateStr`.
+- **Order-list DOM (`[data-cy='order-list-container']`):**
+  - Row container: `div[data-cy="order-list-item-container-<orderId>"]` (`orderId` may include `@` and `~`, so always quote attribute selectors).
+  - Symbol name element: `div[data-cy="oms-order-list-item-<symbol>"]` (strip prefix to resolve Persian symbol name when `symbolName` is blank).
+  - Queue button: `ui-icon[data-cy="order-list-item-place-btn"]` (`aria-label="جایگاه سفارش"`).
+  - Rendered queue text fallback: `[data-cy="order-list-item-orderPlace"]`.
+- **`POST https://api-mts.orbis.easytrader.ir/ms/api/MarketSheet/order-place?actionType=...`** (`HTTP 200`): triggered by clicking `[data-cy="order-list-item-place-btn"]`; returns:
+  ```json
+  {
+    "orderPlaces": [
+      {
+        "orderId": "<redacted>",
+        "orderPlace": 6795,
+        "volumeAhead": 496507602
+      }
+    ]
+  }
+  ```
+- **Privacy & safety rule:** Never log, persist, print, or display `id`, `hon`, `parentId`, `referenceId`, `symbolIsin`, or `algoSuffixCharacters`. Always attach a read-only Playwright route guard aborting `DELETE`/`PUT`/`PATCH` and mutating order `POST` requests while checking status/queue.

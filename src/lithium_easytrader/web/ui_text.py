@@ -124,6 +124,23 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "timing_attempts": ("Submit clicks", "تعداد کلیک ارسال"),
     "confirm_delete": ("Delete this order permanently?", "این سفارش برای همیشه حذف شود؟"),
     "confirm_cancel": ("Cancel this order?", "این سفارش لغو شود؟"),
+    "broker_orders_btn": ("EasyTrader status", "وضعیت در ایزی‌تریدر"),
+    "broker_orders_tip": (
+        "Read-only check of your live EasyTrader open orders, registration time & queue position",
+        "بررسی فقط‌خواندنی سفارش‌های فعال، زمان ثبت و جایگاه صف در ایزی‌تریدر",
+    ),
+    "broker_orders_title": (
+        "Live EasyTrader orders (read-only)",
+        "سفارش‌های زنده در ایزی‌تریدر (فقط خواندنی)",
+    ),
+    "broker_orders_empty": (
+        "No open orders found on EasyTrader.",
+        "هیچ سفارش فعالی در ایزی‌تریدر یافت نشد.",
+    ),
+    "col_registered": ("Registered", "زمان ثبت"),
+    "col_queue": ("Queue", "جایگاه صف"),
+    "broker_filled": ("filled", "انجام‌شده"),
+    "broker_ahead": ("shares ahead", "سهم جلوتر"),
     # ---- New order form -------------------------------------------------
     "form_new": ("Schedule an order", "زمان‌بندی سفارش"),
     "form_edit": ("Editing order", "ویرایش سفارش"),

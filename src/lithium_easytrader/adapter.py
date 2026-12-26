@@ -24,7 +24,12 @@ from playwright.async_api import Locator, Page
 from .config import SelectorsConfig
 from .ledger import OrderRecord
 from .outcomes import OutcomeMonitor
-from .timeutil import average_edge_samples, filter_edge_samples, now_tehran
+from .timeutil import (
+    average_edge_samples,
+    filter_edge_samples,
+    normalize_symbol_key,
+    now_tehran,
+)
 
 logger = logging.getLogger(__name__)
 _API_OUTCOMES: ContextVar[_ApiOutcomeBuffer | None] = ContextVar(
@@ -430,7 +435,13 @@ PERSIAN_ARABIC_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩"
 AUTH_CALLBACK_PATHS = ("auth-callback", "oidc-callback", "signin-oidc", "/auth/callback")
 LOGIN_PATH_RE = re.compile(r"(^|[./_-])(login|signin|sso|auth)([./_-]|$)")
 ORDER_API_PATH_RE = re.compile(r"/core/api/v2/order(?:/|$)", re.IGNORECASE)
+BROKER_ORDERS_API_PATH_RE = re.compile(r"/core/api/order/?$", re.IGNORECASE)
+BROKER_ORDER_PLACE_API_PATH_RE = re.compile(r"/ms/api/MarketSheet/order-place/?$", re.IGNORECASE)
+BROKER_READONLY_BLOCK_PATH_RE = re.compile(
+    r"(?:/core/api/v2/order(?:/|$)|/(?:cancel|delete|modify)(?:/|$))", re.IGNORECASE
+)
 SERVER_TIME_PATH_RE = re.compile(r"/easy/api/account/server-time/", re.IGNORECASE)
+_DANGEROUS_BTN_WORDS = ("delete", "cancel", "edit", "حذف", "لغو", "ویرایش")
 ISO_UTC_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$", re.IGNORECASE)
 
 
@@ -699,6 +710,133 @@ class OrderFetchTemplateCapture:
     restored_ok: bool = True
     reason: str | None = None
     details: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerOrderStatus:
+    """Sanitized live EasyTrader order status (never holds IDs, ISINs, or tokens)."""
+
+    symbol: str
+    side: str
+    quantity: int
+    executed_quantity: int
+    price: int
+    order_state: str
+    created_at: str
+    queue_place: int | None = None
+    volume_ahead: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerOrdersSnapshot:
+    """Read-only snapshot of active orders and optional queue positions from EasyTrader."""
+
+    authenticated: bool
+    checked_at: str
+    orders: tuple[BrokerOrderStatus, ...] = ()
+    detail: str = ""
+    queue_checked: bool = False
+
+
+def _parse_broker_side(raw: object) -> str:
+    """Normalize EasyTrader numeric or textual order side into 'buy', 'sell', or 'unknown'."""
+    if isinstance(raw, bool):
+        return "unknown"
+    if raw == 0:
+        return "buy"
+    if raw == 1:
+        return "sell"
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("0", "buy"):
+            return "buy"
+        if cleaned in ("1", "sell"):
+            return "sell"
+    return "unknown"
+
+
+def _parse_optional_int(raw: object) -> int | None:
+    """Parse an integer from int/float/string (supporting Persian digits & commas)."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) else None
+    if isinstance(raw, str):
+        digits = normalize_numeric_text(raw)
+        if not digits:
+            return None
+        try:
+            return int(digits)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_order_places(payload: object) -> dict[str, tuple[int | None, int | None]]:
+    """Extract orderId -> (orderPlace, volumeAhead) from MarketSheet order-place payload."""
+    rows: object
+    if isinstance(payload, dict):
+        rows = payload.get("orderPlaces")
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, tuple[int | None, int | None]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_id = row.get("orderId")
+        if raw_id is None:
+            continue
+        order_id = str(raw_id).strip()
+        if not order_id:
+            continue
+        place = _parse_optional_int(row.get("orderPlace"))
+        ahead = _parse_optional_int(row.get("volumeAhead"))
+        out[order_id] = (place, ahead)
+    return out
+
+
+def _parse_raw_broker_orders(payload: object) -> list[dict[str, object]]:
+    """Parse raw /core/api/order payload into internal dicts (keeping raw_id in memory only)."""
+    rows: object
+    if isinstance(payload, dict):
+        rows = payload.get("orders")
+    elif isinstance(payload, list):
+        rows = payload
+    else:
+        return []
+    if not isinstance(rows, list):
+        return []
+    parsed: list[dict[str, object]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_id = str(row.get("id") or "").strip()
+        symbol_name = str(row.get("symbolName") or "").strip()
+        qty = _parse_optional_int(row.get("quantity")) or 0
+        executed = _parse_optional_int(row.get("executedQuantity")) or 0
+        price = _parse_optional_int(row.get("price")) or 0
+        side = _parse_broker_side(row.get("side"))
+        order_state = str(row.get("orderStateStr") or row.get("orderState") or "").strip()
+        created_at = str(row.get("createDateTime") or "").strip()
+        parsed.append(
+            {
+                "raw_id": raw_id,
+                "symbol": symbol_name,
+                "side": side,
+                "quantity": qty,
+                "executed_quantity": executed,
+                "price": price,
+                "order_state": order_state,
+                "created_at": created_at,
+            }
+        )
+    return parsed
 
 
 def _reconstruct_in_page_click_timing(
@@ -1705,6 +1843,267 @@ class EasyTraderAdapter:
         ):
             results.append(await self._probe_group(page, name, candidates))
         return results
+
+    async def fetch_broker_orders(
+        self,
+        page: Page,
+        *,
+        symbol: str | None = None,
+        include_queue: bool = True,
+        max_queue_checks: int = 10,
+    ) -> BrokerOrdersSnapshot:
+        """Read-only fetch of live EasyTrader open orders and optional queue positions."""
+        orders_payload: object = None
+        queue_by_id: dict[str, tuple[int | None, int | None]] = {}
+        pending_tasks: set[asyncio.Task[None]] = set()
+        page_listener_attached = False
+        ctx_listener_attached = False
+        route_guard_attached = False
+        ctx = getattr(page, "context", None)
+
+        async def _readonly_guard(route: object) -> None:
+            req = getattr(route, "request", None)
+            method = str(getattr(req, "method", "") or "").upper()
+            url = str(getattr(req, "url", "") or "")
+            path = urlparse(url).path
+            should_abort = method in ("DELETE", "PUT", "PATCH") or (
+                method == "POST" and bool(BROKER_READONLY_BLOCK_PATH_RE.search(path))
+            )
+            if should_abort:
+                await route.abort()  # type: ignore[attr-defined]
+            else:
+                await route.continue_()  # type: ignore[attr-defined]
+
+        async def _handle_response(resp: object) -> None:
+            nonlocal orders_payload
+            with suppress(Exception):
+                status = int(getattr(resp, "status", 0) or 0)
+                if status != 200:
+                    return
+                req = getattr(resp, "request", None)
+                method = str(getattr(req, "method", "") or "").upper()
+                path = urlparse(str(getattr(resp, "url", "") or "")).path
+                if method == "GET" and BROKER_ORDERS_API_PATH_RE.search(path):
+                    if orders_payload is None:
+                        orders_payload = await resp.json()  # type: ignore[attr-defined]
+                elif method == "POST" and BROKER_ORDER_PLACE_API_PATH_RE.search(path):
+                    extracted = _extract_order_places(await resp.json())  # type: ignore[attr-defined]
+                    if extracted:
+                        queue_by_id.update(extracted)
+
+        def _on_response(resp: object) -> None:
+            with suppress(Exception):
+                task = asyncio.create_task(_handle_response(resp))
+                pending_tasks.add(task)
+                task.add_done_callback(pending_tasks.discard)
+
+        try:
+            if callable(getattr(page, "route", None)):
+                await page.route("**/*", _readonly_guard)
+                route_guard_attached = True
+            if callable(getattr(page, "on", None)) and callable(
+                getattr(page, "remove_listener", None)
+            ):
+                with suppress(Exception):
+                    page.on("response", _on_response)
+                    page_listener_attached = True
+            if (
+                ctx is not None
+                and callable(getattr(ctx, "on", None))
+                and callable(getattr(ctx, "remove_listener", None))
+            ):
+                with suppress(Exception):
+                    ctx.on("response", _on_response)
+                    ctx_listener_attached = True
+
+            await self._goto_and_settle(page)
+            cur_url = str(getattr(page, "url", "") or "")
+            auth_matched = await self._any_visible_now(
+                page, self.selectors.authenticated_indicators
+            )
+            login_matched = await self._any_visible_now(page, self.selectors.login_indicators)
+            if not auth_matched and (login_matched or is_login_redirect_url(cur_url)):
+                return BrokerOrdersSnapshot(
+                    authenticated=False,
+                    checked_at=now_tehran().isoformat(),
+                    orders=(),
+                    detail="EasyTrader session expired — sign in again.",
+                )
+
+            deadline = time.perf_counter() + 4.0
+            while orders_payload is None and time.perf_counter() < deadline:
+                cur_url = str(getattr(page, "url", "") or "")
+                if is_login_redirect_url(cur_url):
+                    return BrokerOrdersSnapshot(
+                        authenticated=False,
+                        checked_at=now_tehran().isoformat(),
+                        orders=(),
+                        detail="EasyTrader session expired — sign in again.",
+                    )
+                await asyncio.sleep(0.15)
+
+            if orders_payload is None:
+                auth_matched = await self._any_visible_now(
+                    page, self.selectors.authenticated_indicators
+                )
+                login_matched = await self._any_visible_now(page, self.selectors.login_indicators)
+                cur_url = str(getattr(page, "url", "") or "")
+                if not auth_matched and (login_matched or is_login_redirect_url(cur_url)):
+                    return BrokerOrdersSnapshot(
+                        authenticated=False,
+                        checked_at=now_tehran().isoformat(),
+                        orders=(),
+                        detail="EasyTrader session expired — sign in again.",
+                    )
+                return BrokerOrdersSnapshot(
+                    authenticated=True,
+                    checked_at=now_tehran().isoformat(),
+                    orders=(),
+                    detail="EasyTrader order list endpoint did not respond in time.",
+                    queue_checked=False,
+                )
+
+            raw_orders = _parse_raw_broker_orders(orders_payload)
+            if raw_orders:
+                with suppress(Exception):
+                    await (
+                        page.locator("[data-cy='order-list-container']")
+                        .first.wait_for(state="attached", timeout=1500)
+                    )
+
+            dom_symbols: dict[str, str] = {}
+            if raw_orders and callable(getattr(page, "evaluate", None)):
+                with suppress(Exception):
+                    raw_map = await page.evaluate(
+                        """() => {
+                            const out = {};
+                            const sel = "[data-cy='order-list-container'] "
+                                + "[data-cy^='order-list-item-container-']";
+                            const rows = document.querySelectorAll(sel);
+                            for (const row of rows) {
+                                const rowCy = row.getAttribute('data-cy') || '';
+                                const prefix = 'order-list-item-container-';
+                                if (!rowCy.startsWith(prefix)) continue;
+                                const id = rowCy.slice(prefix.length);
+                                const symEl = row.querySelector(
+                                    "[data-cy^='oms-order-list-item-']"
+                                );
+                                if (id && symEl) {
+                                    const symCy = symEl.getAttribute('data-cy') || '';
+                                    const symPrefix = 'oms-order-list-item-';
+                                    if (symCy.startsWith(symPrefix)) {
+                                        out[id] = symCy.slice(symPrefix.length).trim();
+                                    }
+                                }
+                            }
+                            return out;
+                        }"""
+                    )
+                    if isinstance(raw_map, dict):
+                        dom_symbols = {
+                            str(k): str(v).strip() for k, v in raw_map.items() if str(k).strip()
+                        }
+
+            for entry in raw_orders:
+                raw_id = str(entry["raw_id"])
+                if raw_id and dom_symbols.get(raw_id):
+                    entry["symbol"] = dom_symbols[raw_id]
+
+            filter_key = normalize_symbol_key(symbol) if symbol and symbol.strip() else ""
+            if filter_key:
+                filtered = [
+                    entry
+                    for entry in raw_orders
+                    if filter_key in normalize_symbol_key(str(entry["symbol"]))
+                ]
+            else:
+                filtered = raw_orders
+
+            queue_checked = False
+            dom_queue_places: dict[str, int] = {}
+            if include_queue:
+                if not filtered:
+                    queue_checked = True
+                else:
+                    for entry in filtered[: max(0, max_queue_checks)]:
+                        raw_id = str(entry["raw_id"])
+                        if not raw_id:
+                            continue
+                        row_sel = f"[data-cy={json.dumps(f'order-list-item-container-{raw_id}')}]"
+                        btn = page.locator(
+                            f"{row_sel} [data-cy='order-list-item-place-btn']"
+                        ).first
+                        with suppress(Exception):
+                            if await btn.count() == 0:
+                                continue
+                            data_cy = str(await btn.get_attribute("data-cy") or "")
+                            aria = str(await btn.get_attribute("aria-label") or "")
+                            title = str(await btn.get_attribute("title") or "")
+                            meta_low = f"{aria} {title}".lower()
+                            if data_cy != "order-list-item-place-btn" or any(
+                                word in meta_low for word in _DANGEROUS_BTN_WORDS
+                            ):
+                                continue
+                            await btn.click(timeout=2000)
+                            queue_checked = True
+                            q_deadline = time.perf_counter() + 2.5
+                            while raw_id not in queue_by_id and time.perf_counter() < q_deadline:
+                                await asyncio.sleep(0.1)
+                            q_entry = queue_by_id.get(raw_id)
+                            if q_entry is None or q_entry[0] is None:
+                                place_loc = page.locator(
+                                    f"{row_sel} [data-cy='order-list-item-orderPlace']"
+                                ).first
+                                if await place_loc.count() > 0:
+                                    parsed_place = _parse_optional_int(
+                                        await place_loc.inner_text(timeout=1000)
+                                    )
+                                    if parsed_place is not None:
+                                        dom_queue_places[raw_id] = parsed_place
+
+            items: list[BrokerOrderStatus] = []
+            for entry in filtered:
+                raw_id = str(entry["raw_id"])
+                q_place, vol_ahead = queue_by_id.get(raw_id, (None, None))
+                if q_place is None and raw_id in dom_queue_places:
+                    q_place = dom_queue_places[raw_id]
+                items.append(
+                    BrokerOrderStatus(
+                        symbol=str(entry["symbol"]),
+                        side=str(entry["side"]),
+                        quantity=int(entry["quantity"]),  # type: ignore[arg-type]
+                        executed_quantity=int(entry["executed_quantity"]),  # type: ignore[arg-type]
+                        price=int(entry["price"]),  # type: ignore[arg-type]
+                        order_state=str(entry["order_state"]),
+                        created_at=str(entry["created_at"]),
+                        queue_place=q_place,
+                        volume_ahead=vol_ahead,
+                    )
+                )
+
+            return BrokerOrdersSnapshot(
+                authenticated=True,
+                checked_at=now_tehran().isoformat(),
+                orders=tuple(items),
+                detail=f"Loaded {len(items)} active order(s) from EasyTrader.",
+                queue_checked=queue_checked,
+            )
+        finally:
+            if page_listener_attached:
+                with suppress(Exception):
+                    page.remove_listener("response", _on_response)
+            if ctx_listener_attached and ctx is not None:
+                with suppress(Exception):
+                    ctx.remove_listener("response", _on_response)
+            if pending_tasks:
+                for task in list(pending_tasks):
+                    task.cancel()
+                with suppress(Exception):
+                    await asyncio.gather(*list(pending_tasks), return_exceptions=True)
+                pending_tasks.clear()
+            if route_guard_attached:
+                with suppress(Exception):
+                    await page.unroute("**/*", _readonly_guard)
 
     async def _select_symbol(self, page: Page, order: OrderRecord) -> None:
         """Search and select the order's symbol using configured search selectors."""
