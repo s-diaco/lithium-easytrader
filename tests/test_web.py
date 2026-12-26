@@ -2347,3 +2347,188 @@ async def test_activity_filters_and_export_link_in_browser(tmp_path: Path) -> No
     finally:
         server.should_exit = True
         await server_task
+
+
+def test_broker_orders_endpoint_en_fa_isolation_and_guards(tmp_path: Path) -> None:
+    """POST /orders/broker-status enforces CSRF, handles errors/empty, isolates users, & i18n."""
+    from lithium_easytrader.adapter import BrokerOrdersSnapshot, BrokerOrderStatus
+    from lithium_easytrader.scheduler import BrokerOrdersBusyError
+
+    client, settings = _make_client(tmp_path)
+    with client:
+        services = client.app.state.services
+        alice = services.ledger.create_user("alice", hash_password("AlicePass123!"))
+        admin = services.ledger.get_user_by_username("admin")
+        assert admin is not None
+
+        login_csrf = _extract_csrf(client.get("/login").text)
+        assert (
+            client.post(
+                "/login",
+                data={"username": "admin", "password": "TestPass1234!", "csrf_token": login_csrf},
+                follow_redirects=False,
+            ).status_code
+            == 303
+        )
+        dash = client.get("/")
+        assert dash.status_code == 200
+        assert 'id="broker-orders-btn"' in dash.text
+        assert 'id="broker-orders-region"' in dash.text
+        csrf = _extract_csrf(dash.text)
+
+        # 1) CSRF enforcement
+        bad_csrf = client.post("/orders/broker-status", data={"csrf_token": "bad"})
+        assert bad_csrf.status_code == 403
+
+        # 2) Missing session warning
+        missing = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert missing.status_code == 200
+        assert TRANSLATIONS["en"]["flash_broker_orders_need_state"] in missing.text
+
+        # Create admin storage_state so scheduler path runs
+        admin_state = settings.user_storage_state_path(admin.id)
+        admin_state.parent.mkdir(parents=True, exist_ok=True)
+        admin_state.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+
+        state: dict[str, object] = {"mode": "ok"}
+
+        async def _fake_fetch_now(user_id: int, *, symbol=None, include_queue=True):
+            _ = (user_id, symbol, include_queue)
+            if state["mode"] == "busy":
+                raise BrokerOrdersBusyError("busy")
+            if state["mode"] == "expired":
+                return BrokerOrdersSnapshot(
+                    authenticated=False,
+                    checked_at="2026-12-26T09:08:17+03:30",
+                    orders=(),
+                    detail="expired",
+                )
+            if state["mode"] == "empty":
+                return BrokerOrdersSnapshot(
+                    authenticated=True,
+                    checked_at="2026-12-26T09:08:17+03:30",
+                    orders=(),
+                    detail="Loaded 0",
+                    queue_checked=True,
+                )
+            return BrokerOrdersSnapshot(
+                authenticated=True,
+                checked_at="2026-12-26T09:08:17+03:30",
+                orders=(
+                    BrokerOrderStatus(
+                        symbol="سلیمان",
+                        side="buy",
+                        quantity=7000,
+                        executed_quantity=0,
+                        price=18980,
+                        order_state="OnBoard",
+                        created_at="2026-12-26T08:45:00.8180433+03:30",
+                        queue_place=6795,
+                        volume_ahead=496507602,
+                    ),
+                ),
+                detail="Loaded 1",
+                queue_checked=True,
+            )
+
+        services.scheduler.fetch_broker_orders_now = _fake_fetch_now
+
+        # 3) Busy guard warning
+        state["mode"] = "busy"
+        busy_resp = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert busy_resp.status_code == 200
+        assert TRANSLATIONS["en"]["flash_broker_orders_busy"] in busy_resp.text
+
+        # 4) Successful EN rendering
+        state["mode"] = "ok"
+        ok_en = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert ok_en.status_code == 200
+        for expected in (
+            "سلیمان",
+            "Buy",
+            "7,000",
+            "filled: 0",
+            "18,980",
+            "OnBoard",
+            "08:45:00.818",
+            "#6,795",
+            "496,507,602 shares ahead",
+        ):
+            assert expected in ok_en.text
+
+        # 5) Successful FA rendering
+        client.cookies.set("le_lang", "fa")
+        ok_fa = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert ok_fa.status_code == 200
+        for expected in (
+            UI_TEXT["broker_orders_title"][1],
+            UI_TEXT["broker_filled"][1],
+            UI_TEXT["broker_ahead"][1],
+        ):
+            assert expected in ok_fa.text
+        client.cookies.set("le_lang", "en")
+
+        # 6) Empty open orders rendering
+        state["mode"] = "empty"
+        empty_resp = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert empty_resp.status_code == 200
+        assert UI_TEXT["broker_orders_empty"][0] in empty_resp.text
+
+        # 7) Expired session warning
+        state["mode"] = "expired"
+        exp_resp = client.post(
+            "/orders/broker-status",
+            data={"csrf_token": csrf},
+            headers={"HX-Request": "true"},
+        )
+        assert exp_resp.status_code == 200
+        assert TRANSLATIONS["en"]["flash_broker_orders_expired"] in exp_resp.text
+
+        # 8) Per-user isolation: alice has no session file and cannot see admin's orders
+        state["mode"] = "ok"
+        alice_client = TestClient(client.app)
+        with alice_client:
+            a_login_csrf = _extract_csrf(alice_client.get("/login").text)
+            assert (
+                alice_client.post(
+                    "/login",
+                    data={
+                        "username": "alice",
+                        "password": "AlicePass123!",
+                        "csrf_token": a_login_csrf,
+                    },
+                    follow_redirects=False,
+                ).status_code
+                == 303
+            )
+            a_csrf = _extract_csrf(alice_client.get("/").text)
+            assert not settings.user_storage_state_path(alice.id).exists()
+            a_resp = alice_client.post(
+                "/orders/broker-status",
+                data={"csrf_token": a_csrf},
+                headers={"HX-Request": "true"},
+            )
+            assert a_resp.status_code == 200
+            assert TRANSLATIONS["en"]["flash_broker_orders_need_state"] in a_resp.text
+            assert "سلیمان" not in a_resp.text
+

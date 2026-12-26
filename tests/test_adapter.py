@@ -2820,3 +2820,282 @@ async def test_in_page_direct_fetch_capture_dispatch_retry_and_privacy_chromium(
         server.shutdown()
         server.server_close()
 
+
+async def test_fetch_broker_orders_parses_queue_filters_and_blocks_mutations(
+    tmp_path: Path,
+) -> None:
+    """fetch_broker_orders resolves DOM symbols, reads queue API & fallback, and blocks edits."""
+    from dataclasses import asdict
+
+    from lithium_easytrader.adapter import _extract_order_places, _parse_broker_side
+
+    assert _parse_broker_side(0) == "buy"
+    assert _parse_broker_side(1) == "sell"
+    assert _parse_broker_side(True) == "unknown"
+    assert _parse_broker_side("2") == "unknown"
+    assert _extract_order_places(
+        {"orderPlaces": [{"orderId": "abc", "orderPlace": "۱۲", "volumeAhead": 345}]}
+    ) == {"abc": (12, 345)}
+
+    exe = _find_chromium_executable()
+    if not exe:
+        pytest.skip("Chromium executable not available")
+
+    blocked_hits: list[str] = []
+    place_calls: list[str] = []
+    secret_id_1 = "1121EKrOWk@U0~Uo"
+    secret_id_2 = "2222ABC@X1~ZZ"
+    secret_id_3 = "3333BAD@Y2~QQ"
+    secret_isin = "IRO1SLMN0001"
+    secret_hon = 9912634
+    secret_algo = "SECRET_ALGO_SUFFIX"
+
+    mock_html = f"""<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"></head>
+<body>
+  <div data-cy="portfolio-menu-icon">ok</div>
+  <div data-cy="order-list-container">
+    <div data-cy="order-list-item-container-{secret_id_1}">
+      <div data-cy="oms-order-list-item-سلیمان">سلیمان</div>
+      <ui-icon data-cy="order-list-item-place-btn" aria-label="جایگاه سفارش">Q</ui-icon>
+      <span data-cy="order-list-item-orderPlace"></span>
+    </div>
+    <div data-cy="order-list-item-container-{secret_id_2}">
+      <div data-cy="oms-order-list-item-فولاد">فولاد</div>
+      <ui-icon data-cy="order-list-item-place-btn" aria-label="جایگاه سفارش">Q</ui-icon>
+      <span data-cy="order-list-item-orderPlace"></span>
+    </div>
+    <div data-cy="order-list-item-container-{secret_id_3}">
+      <div data-cy="oms-order-list-item-شستا">شستا</div>
+      <ui-icon data-cy="order-list-item-place-btn" aria-label="حذف سفارش">X</ui-icon>
+      <span data-cy="order-list-item-orderPlace"></span>
+    </div>
+  </div>
+  <script>
+    fetch('/core/api/order');
+    document.querySelectorAll("[data-cy='order-list-item-place-btn']").forEach((btn) => {{
+      btn.addEventListener('click', () => {{
+        const row = btn.closest("[data-cy^='order-list-item-container-']");
+        const id = row.getAttribute('data-cy').replace('order-list-item-container-', '');
+        if (id === {json.dumps(secret_id_1)}) {{
+          fetch('/ms/api/MarketSheet/order-place?actionType=1', {{
+            method: 'POST',
+            body: 'raw'
+          }}).then(() => {{
+            row.querySelector("[data-cy='order-list-item-orderPlace']").textContent = '6,795';
+          }});
+        }} else if (id === {json.dumps(secret_id_2)}) {{
+          row.querySelector("[data-cy='order-list-item-orderPlace']").textContent = '۱,۲۳۴';
+        }}
+      }});
+    }});
+  </script>
+</body></html>"""
+
+    login_html = """<!doctype html><html><body>
+      <form action="/login">
+        <input type="password" name="pw"><button type="submit">ورود</button>
+      </form>
+    </body></html>"""
+
+    class _OrdersHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/login-page"):
+                body = login_html.encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+            elif self.path.rstrip("/") == "/core/api/order":
+                body = json.dumps(
+                    {
+                        "algoSuffixCharacters": secret_algo,
+                        "orders": [
+                            {
+                                "id": secret_id_1,
+                                "hon": secret_hon,
+                                "parentId": "PARENT-1",
+                                "referenceId": "REF-1",
+                                "symbolIsin": secret_isin,
+                                "symbolName": "",
+                                "createDateTime": "2026-12-26T08:45:00.8180433+03:30",
+                                "price": 18980,
+                                "quantity": 7000,
+                                "executedQuantity": 0,
+                                "side": 0,
+                                "orderState": 6,
+                                "orderStateStr": "OnBoard",
+                            },
+                            {
+                                "id": secret_id_2,
+                                "hon": 12635,
+                                "symbolIsin": "IRO1FOLD0001",
+                                "symbolName": "",
+                                "createDateTime": "2026-12-26T08:46:00.100+03:30",
+                                "price": 5000,
+                                "quantity": 100,
+                                "executedQuantity": 25,
+                                "side": 1,
+                                "orderStateStr": "Partial",
+                            },
+                            {
+                                "id": secret_id_3,
+                                "hon": 12636,
+                                "symbolIsin": "IRO1SSST0001",
+                                "symbolName": "",
+                                "createDateTime": "2026-12-26T08:47:00+03:30",
+                                "price": 1000,
+                                "quantity": 50,
+                                "executedQuantity": 0,
+                                "side": 0,
+                                "orderStateStr": "OnBoard",
+                            },
+                        ],
+                    }
+                ).encode("utf-8")
+                ctype = "application/json"
+            else:
+                body = mock_html.encode("utf-8")
+                ctype = "text/html; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path.startswith("/ms/api/MarketSheet/order-place"):
+                place_calls.append(self.path)
+                body = json.dumps(
+                    {
+                        "orderPlaces": [
+                            {
+                                "orderId": secret_id_1,
+                                "orderPlace": 6795,
+                                "volumeAhead": 496507602,
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            blocked_hits.append(f"POST {self.path}")
+            self.send_response(500)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            blocked_hits.append(f"DELETE {self.path}")
+            self.send_response(500)
+            self.end_headers()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OrdersHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    state_path = tmp_path / "state.json"
+    state_path.write_text('{"cookies": [], "origins": []}')
+    browser = BrowserManager(state_path, headless=True, executable_path=exe)
+    selectors = SelectorsConfig(
+        base_url=f"http://127.0.0.1:{port}/",
+        trade_url=f"http://127.0.0.1:{port}/",
+        authenticated_indicators=["[data-cy='portfolio-menu-icon']"],
+        login_indicators=["input[type='password']"],
+    )
+    adapter = EasyTraderAdapter(selectors, tmp_path / "shots")
+    try:
+        async with browser.page_lease() as page:
+            snap = await adapter.fetch_broker_orders(page, include_queue=True)
+            assert snap.authenticated is True
+            assert snap.queue_checked is True
+            assert len(snap.orders) == 3
+
+            o1, o2, o3 = snap.orders
+            assert o1.symbol == "سلیمان"
+            assert o1.side == "buy"
+            assert o1.quantity == 7000
+            assert o1.executed_quantity == 0
+            assert o1.price == 18980
+            assert o1.order_state == "OnBoard"
+            assert o1.created_at == "2026-12-26T08:45:00.8180433+03:30"
+            assert o1.queue_place == 6795
+            assert o1.volume_ahead == 496507602
+
+            # DOM fallback with Persian digits and comma
+            assert o2.symbol == "فولاد"
+            assert o2.side == "sell"
+            assert o2.executed_quantity == 25
+            assert o2.queue_place == 1234
+            assert o2.volume_ahead is None
+
+            # Dangerous aria-label ('حذف سفارش') must never be clicked
+            assert o3.symbol == "شستا"
+            assert o3.queue_place is None
+
+            serialized = json.dumps(asdict(snap), ensure_ascii=False) + repr(snap)
+            for forbidden in (
+                secret_id_1,
+                secret_id_2,
+                secret_id_3,
+                secret_isin,
+                str(secret_hon),
+                secret_algo,
+                "PARENT-1",
+                "REF-1",
+            ):
+                assert forbidden not in serialized
+
+            # Read-only guard aborts DELETE and POST /core/api/v2/order
+            place_calls.clear()
+            # Re-test guard directly via a wrapped adapter run with page initiating mutations
+            guard_script_seen = {"done": False}
+            orig_goto = adapter._goto_and_settle
+
+            async def _goto_with_mutations(p):
+                await orig_goto(p)
+                if not guard_script_seen["done"]:
+                    guard_script_seen["done"] = True
+                    res = await p.evaluate(
+                        """async () => {
+                            const out = {};
+                            try {
+                                await fetch('/core/api/v2/order', {method: 'POST'});
+                                out.post = 'ok';
+                            } catch (e) { out.post = 'aborted'; }
+                            try {
+                                await fetch('/core/api/order/1', {method: 'DELETE'});
+                                out.del = 'ok';
+                            } catch (e) { out.del = 'aborted'; }
+                            return out;
+                        }"""
+                    )
+                    assert res == {"post": "aborted", "del": "aborted"}
+
+            adapter._goto_and_settle = _goto_with_mutations  # type: ignore[method-assign]
+            filtered = await adapter.fetch_broker_orders(
+                page, symbol="سليمان", include_queue=False
+            )
+            adapter._goto_and_settle = orig_goto  # type: ignore[method-assign]
+            assert blocked_hits == []
+            assert place_calls == []
+            assert filtered.authenticated is True
+            assert len(filtered.orders) == 1
+            assert filtered.orders[0].symbol == "سلیمان"
+            assert filtered.orders[0].queue_place is None
+
+            # Expired login page -> authenticated=False
+            adapter.selectors = selectors.model_copy(
+                update={
+                    "base_url": f"http://127.0.0.1:{port}/login-page",
+                    "trade_url": f"http://127.0.0.1:{port}/login-page",
+                }
+            )
+            expired = await adapter.fetch_broker_orders(page, include_queue=True)
+            assert expired.authenticated is False
+            assert expired.orders == ()
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()

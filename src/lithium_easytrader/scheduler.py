@@ -16,6 +16,7 @@ from typing import Literal
 from .adapter import (
     ORDER_API_PATH_RE,
     AttemptTiming,
+    BrokerOrdersSnapshot,
     ClickToSendMeasurement,
     EasyTraderAdapter,
     OmsClockProbeResult,
@@ -45,6 +46,10 @@ from .timeutil import (
 logger = logging.getLogger(__name__)
 
 JobKey = tuple[int, str]
+
+
+class BrokerOrdersBusyError(RuntimeError):
+    """Raised when an order is active or imminent."""
 
 
 # The scheduler measures its own edge samples a few minutes before the open.
@@ -333,6 +338,74 @@ class OrderScheduler:
         ):
             await self.probe_broker_clock(precise=False)
         return result
+
+    async def fetch_broker_orders_now(
+        self,
+        user_id: int,
+        *,
+        symbol: str | None = None,
+        include_queue: bool = True,
+    ) -> BrokerOrdersSnapshot:
+        """Run a read-only live EasyTrader order & queue check coordinated with the scheduler."""
+        if self.has_imminent_or_active_order(lead_seconds=15.0):
+            raise BrokerOrdersBusyError(
+                "A scheduled order is active or entering pre-warm. Try again shortly."
+            )
+
+        user = self.ledger.get_user_by_id(user_id)
+        if user is None:
+            return BrokerOrdersSnapshot(
+                authenticated=False,
+                checked_at=now_tehran().isoformat(),
+                orders=(),
+                detail="User not found",
+            )
+
+        state_path = self.settings.user_storage_state_path(user.id)
+        if not self.browser.has_storage_state(state_path):
+            self.ledger.set_session_health(
+                user.id, "missing", "storage_state.json not uploaded yet"
+            )
+            self._last_session_ok_mono.pop(user.id, None)
+            return BrokerOrdersSnapshot(
+                authenticated=False,
+                checked_at=now_tehran().isoformat(),
+                orders=(),
+                detail="storage_state.json not found; login locally and upload it",
+            )
+
+        async with (
+            self._user_nav_lock(user.id),
+            self.browser.page_lease(storage_state_path=state_path, close_immediately=True) as page,
+        ):
+            snapshot = await self.adapter.fetch_broker_orders(
+                page, symbol=symbol, include_queue=include_queue
+            )
+            if snapshot.authenticated:
+                await self._maybe_persist_user_state(state_path)
+
+        if snapshot.authenticated:
+            self._last_session_ok_mono[user.id] = time.monotonic()
+            if user.session_status != "valid":
+                self.ledger.set_session_health(user.id, "valid", "Authenticated session verified")
+        else:
+            self._last_session_ok_mono.pop(user.id, None)
+            self.ledger.set_session_health(
+                user.id, "expired", snapshot.detail or "EasyTrader session expired"
+            )
+
+        self.ledger.add_audit_log(
+            "broker_orders_checked",
+            user_id=user.id,
+            level="INFO" if snapshot.authenticated else "WARNING",
+            details={
+                "authenticated": snapshot.authenticated,
+                "order_count": len(snapshot.orders),
+                "queue_checked": snapshot.queue_checked,
+                "symbol_filter": (symbol or "").strip() or None,
+            },
+        )
+        return snapshot
 
     async def probe_broker_clock(self, *, precise: bool = False) -> BrokerClockStatus:
         """Measure local vs broker server clock offset and store in ledger.

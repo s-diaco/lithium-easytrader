@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
@@ -365,6 +367,84 @@ def cmd_verify_selectors(
             await browser.shutdown()
 
     asyncio.run(_run())
+
+
+@app.command("broker-orders")
+def cmd_broker_orders(
+    username: str = typer.Option("", "--user", "-u", help="Username whose session to inspect"),
+    symbol: str = typer.Option("", "--symbol", "-s", help="Optional symbol filter"),
+    queue: bool = typer.Option(
+        True,
+        "--queue/--no-queue",
+        help="Also fetch per-order queue position and volume ahead (read-only).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print sanitized snapshot as JSON."),
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+) -> None:
+    """Read-only check of active EasyTrader orders, registration time, and queue position."""
+    _configure_logging(verbose)
+    settings = Settings()
+    ledger = _open_ledger(settings)
+    user = _resolve_user(ledger, settings, username)
+    state_path = settings.user_storage_state_path(user.id)
+    selectors = load_selectors(settings.selectors_file)
+    browser = BrowserManager(
+        state_path,
+        headless=settings.playwright_headless,
+        executable_path=settings.playwright_chromium_executable_path,
+    )
+    adapter = EasyTraderAdapter(selectors, settings.artifacts_dir)
+
+    async def _run() -> bool:
+        if not browser.has_storage_state(state_path):
+            typer.echo(
+                f"Session missing for {user.username!r}: run 'lithium-easytrader login' "
+                "and upload it in the dashboard.",
+                err=True,
+            )
+            return False
+        try:
+            async with browser.page_lease(
+                storage_state_path=state_path, close_immediately=True
+            ) as page:
+                snapshot = await adapter.fetch_broker_orders(
+                    page, symbol=symbol.strip() or None, include_queue=queue
+                )
+        finally:
+            await browser.shutdown()
+
+        if as_json:
+            typer.echo(json.dumps(asdict(snapshot), ensure_ascii=False, indent=2))
+            return snapshot.authenticated
+
+        if not snapshot.authenticated:
+            typer.echo(
+                f"[{user.username}] Session invalid: {snapshot.detail}",
+                err=True,
+            )
+            return False
+
+        if not snapshot.orders:
+            typer.echo(f"[{user.username}] {snapshot.detail or 'No open orders found.'}")
+            return True
+
+        typer.echo(f"[{user.username}] {snapshot.detail} (checked_at={snapshot.checked_at})")
+        for o in snapshot.orders:
+            sym_display = o.symbol or "—"
+            queue_str = ""
+            if o.queue_place is not None:
+                ahead_str = f" (ahead: {o.volume_ahead:,})" if o.volume_ahead is not None else ""
+                queue_str = f" | queue=#{o.queue_place:,}{ahead_str}"
+            typer.echo(
+                f"  - {sym_display}: {o.side.upper()} {o.quantity:,} "
+                f"(filled: {o.executed_quantity:,}) @ {o.price:,} | "
+                f"state={o.order_state or '-'} | registered={o.created_at or '-'}{queue_str}"
+            )
+        return True
+
+    ok = asyncio.run(_run())
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 @app.command("check-clock")

@@ -2921,3 +2921,98 @@ async def test_scheduler_in_page_fetch_planning_fallback_and_escape_fail_closed(
         a.event == "order_fetch_template_escaped" and a.order_key == "fetch-escaped"
         for a in scheduler.ledger.list_audit_logs()
     )
+
+
+async def test_fetch_broker_orders_now_guards_busy_audits_and_updates_session(
+    tmp_path: Path,
+) -> None:
+    """fetch_broker_orders_now blocks when busy, audits safely, and syncs session health."""
+    from lithium_easytrader.adapter import BrokerOrdersSnapshot, BrokerOrderStatus
+    from lithium_easytrader.scheduler import BrokerOrdersBusyError
+
+    scheduler, order = first_submit_fixture(tmp_path)
+    uid = order.user_id
+
+    # 1) Active job raises BrokerOrdersBusyError
+    scheduler._task = asyncio.create_task(asyncio.sleep(10))
+    scheduler._active_jobs[(uid, "busy-job")] = asyncio.create_task(asyncio.sleep(10))
+    try:
+        with pytest.raises(BrokerOrdersBusyError):
+            await scheduler.fetch_broker_orders_now(uid)
+    finally:
+        scheduler._active_jobs[(uid, "busy-job")].cancel()
+        scheduler._active_jobs.clear()
+        scheduler._task.cancel()
+        await asyncio.gather(scheduler._task, return_exceptions=True)
+        scheduler._task = None
+
+    # 2) Missing storage_state.json marks session missing
+    state_path = scheduler.settings.user_storage_state_path(uid)
+    state_path.unlink(missing_ok=True)
+    scheduler.browser._has_state = False
+    missing_snap = await scheduler.fetch_broker_orders_now(uid)
+    assert missing_snap.authenticated is False
+    assert scheduler.ledger.get_session_health(uid)["status"] == "missing"
+
+    # 3) Valid snapshot updates session health to valid and logs sanitized audit event
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text('{"cookies": [], "origins": []}')
+    scheduler.browser._has_state = True
+    scheduler.ledger.set_session_health(uid, "unknown", "Not checked yet")
+
+    class _BrokerOrdersStubAdapter(FakeAdapter):
+        def __init__(self, snap: BrokerOrdersSnapshot) -> None:
+            super().__init__()
+            self._snap = snap
+
+        async def fetch_broker_orders(self, page, *, symbol=None, include_queue=True):
+            _ = (page, symbol, include_queue)
+            return self._snap
+
+    valid_snap = BrokerOrdersSnapshot(
+        authenticated=True,
+        checked_at=now_tehran().isoformat(),
+        orders=(
+            BrokerOrderStatus(
+                symbol="سلیمان",
+                side="buy",
+                quantity=7000,
+                executed_quantity=0,
+                price=18980,
+                order_state="OnBoard",
+                created_at="2026-12-26T08:45:00.8180433+03:30",
+                queue_place=6795,
+                volume_ahead=496507602,
+            ),
+        ),
+        detail="Loaded 1 active order(s) from EasyTrader.",
+        queue_checked=True,
+    )
+    scheduler.adapter = _BrokerOrdersStubAdapter(valid_snap)
+    res_ok = await scheduler.fetch_broker_orders_now(uid, symbol="سلیمان", include_queue=True)
+    assert res_ok == valid_snap
+    assert scheduler.ledger.get_session_health(uid)["status"] == "valid"
+    audit_ok = next(
+        a for a in scheduler.ledger.list_audit_logs() if a.event == "broker_orders_checked"
+    )
+    assert json.loads(audit_ok.details_json) == {
+        "authenticated": True,
+        "order_count": 1,
+        "queue_checked": True,
+        "symbol_filter": "سلیمان",
+    }
+
+    # 4) Expired snapshot updates session health to expired and clears session ok cache
+    expired_snap = BrokerOrdersSnapshot(
+        authenticated=False,
+        checked_at=now_tehran().isoformat(),
+        orders=(),
+        detail="EasyTrader session expired — sign in again.",
+        queue_checked=False,
+    )
+    scheduler.adapter = _BrokerOrdersStubAdapter(expired_snap)
+    res_exp = await scheduler.fetch_broker_orders_now(uid)
+    assert res_exp.authenticated is False
+    assert scheduler.ledger.get_session_health(uid)["status"] == "expired"
+    assert uid not in scheduler._last_session_ok_mono
+

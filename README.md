@@ -139,6 +139,7 @@ Before ever setting `FORCE_DRY_RUN=false` or disabling `dry_run` on an order:
 3. **Run a Dry-Run Order**: Schedule a test order 2–3 minutes ahead with `dry_run: true`, confirm the pre-warm screenshot shows the exact right symbol, side, quantity, and price, and confirm `DRY_RUN_DONE` completes cleanly near `0 ms` drift.
 4. **Confirm NTP Sync**: Verify the Dashboard **NTP Clock Sync** card reports `SYNCHRONIZED`.
 5. Only then set `FORCE_DRY_RUN=false` in `.env` and restart (`docker compose up -d`), keeping `max_total_value` tight on every live order.
+6. **Check Live Order Status & Queue (Read-Only)**: After an order runs, click **EasyTrader status** on the Orders panel (or run `lithium-easytrader broker-orders --user <username> [--symbol <symbol>] [--json]`) to inspect open orders, exact OMS registration time, and queue position / volume ahead without logging or displaying sensitive broker IDs/ISINs.
 
 ---
 
