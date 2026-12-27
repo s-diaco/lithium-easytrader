@@ -1849,7 +1849,50 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert TRANSLATIONS["en"]["flash_click_lead_requires_in_page"] in rejected_lead.text
         assert admin_client.app.state.services.settings.open_click_lead_enabled is False
 
-        # Re-enable in_page + click lead and set margin/estimator/one-way for restart check
+        # Re-enable in_page + click lead and switch to direct_http to verify preservation
+        direct_prep = admin_client.post(
+            "/diagnostics/execution-settings",
+            data={
+                "csrf_token": admin_csrf,
+                "open_click_mode": "in_page_fetch",
+                "open_click_lead_enabled": "true",
+            },
+            headers={"HX-Request": "true"},
+        )
+        assert direct_prep.status_code == 200
+        direct_mode = admin_client.post(
+            "/diagnostics/open-click-mode",
+            data={"csrf_token": admin_csrf, "open_click_mode": "direct_http"},
+            headers={"HX-Request": "true"},
+        )
+        assert direct_mode.status_code == 200
+        assert UI_TEXT["open_click_direct_http"][0] in direct_mode.text
+        assert admin_client.app.state.services.settings.open_click_mode == "direct_http"
+        assert admin_client.app.state.services.settings.open_click_lead_enabled is True
+        assert ledger.get_state("open_click_mode") == "direct_http"
+        assert ledger.get_state("open_click_lead_enabled") == "true"
+
+        # Save negative, zero, and positive open_target_bias_ms; reject invalid values with 422
+        for bias_str, expected_bias in (("-15", -15), ("0", 0), ("25", 25), ("-1", -1)):
+            bias_resp = admin_client.post(
+                "/diagnostics/execution-settings",
+                data={"csrf_token": admin_csrf, "open_target_bias_ms": bias_str},
+                headers={"HX-Request": "true"},
+            )
+            assert bias_resp.status_code == 200
+            assert admin_client.app.state.services.settings.open_target_bias_ms == expected_bias
+            assert ledger.get_state("open_target_bias_ms") == str(expected_bias)
+        for bad_bias in ("-201", "201", "abc", "12.5"):
+            bad_b = admin_client.post(
+                "/diagnostics/execution-settings",
+                data={"csrf_token": admin_csrf, "open_target_bias_ms": bad_bias},
+                headers={"HX-Request": "true"},
+            )
+            assert bad_b.status_code == 422
+            assert TRANSLATIONS["en"]["flash_exec_bias_invalid"] in bad_b.text
+        assert admin_client.app.state.services.settings.open_target_bias_ms == -1
+
+        # Re-enable in_page + click lead and set margin/estimator/one-way/bias for restart check
         re_enabled = admin_client.post(
             "/diagnostics/execution-settings",
             data={
@@ -1859,6 +1902,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
                 "open_click_lead_safety_margin_ms": "30",
                 "open_click_lead_estimator": "median",
                 "open_click_lead_include_one_way": "true",
+                "open_target_bias_ms": "-15",
             },
             headers={"HX-Request": "true"},
         )
@@ -1872,6 +1916,7 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert '"open_click_lead_safety_margin_ms": 30' in updated_log.details_json
         assert '"open_click_lead_estimator": "median"' in updated_log.details_json
         assert '"open_click_lead_include_one_way": true' in updated_log.details_json
+        assert '"open_target_bias_ms": -15' in updated_log.details_json
 
         # Non-admin user cannot view the forms or call the endpoint
         admin_client.post(
@@ -1890,6 +1935,8 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
             alice_dash = alice_client.get("/")
             assert alice_dash.status_code == 200
             assert 'id="clock-comp-form"' not in alice_dash.text
+            assert 'id="open-target-bias-form"' not in alice_dash.text
+            assert "-15 ms" in alice_dash.text
             assert 'id="click-lead-form"' not in alice_dash.text
             assert 'id="click-lead-margin-form"' not in alice_dash.text
             assert 'id="click-lead-estimator-form"' not in alice_dash.text
@@ -1910,13 +1957,14 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
         assert restarted_client.app.state.services.settings.open_click_lead_safety_margin_ms == 30
         assert restarted_client.app.state.services.settings.open_click_lead_estimator == "median"
         assert restarted_client.app.state.services.settings.open_click_lead_include_one_way is True
+        assert restarted_client.app.state.services.settings.open_target_bias_ms == -15
 
         restart_csrf = _login_client(restarted_client, "admin", "TestPass1234!")
         saved_fetch = restarted_client.post(
             "/diagnostics/execution-settings",
             data={
                 "csrf_token": restart_csrf,
-                "open_click_mode": "in_page_fetch",
+                "open_click_mode": "direct_http",
                 "open_click_lead_enabled": "true",
             },
             headers={"HX-Request": "true"},
@@ -1925,8 +1973,9 @@ def test_admin_execution_settings_ui_persistence_and_access_control(tmp_path: Pa
 
     restarted_fetch_client, _ = _make_client(tmp_path)
     with restarted_fetch_client:
-        assert restarted_fetch_client.app.state.services.settings.open_click_mode == "in_page_fetch"
+        assert restarted_fetch_client.app.state.services.settings.open_click_mode == "direct_http"
         assert restarted_fetch_client.app.state.services.settings.open_click_lead_enabled is True
+        assert restarted_fetch_client.app.state.services.settings.open_target_bias_ms == -15
         assert (
             restarted_fetch_client.app.state.services.settings.open_click_lead_estimator == "median"
         )

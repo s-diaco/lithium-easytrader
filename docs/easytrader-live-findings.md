@@ -257,3 +257,29 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
   }
   ```
 - **Privacy & safety rule:** Never log, persist, print, or display `id`, `hon`, `parentId`, `referenceId`, `symbolIsin`, or `algoSuffixCharacters`. Always attach a read-only Playwright route guard aborting `DELETE`/`PUT`/`PATCH` and mutating order `POST` requests while checking status/queue.
+
+---
+
+## 12. `2026-12-27` PaaS vs VPS Telemetry, `direct_http`, and `open_target_bias_ms`
+
+### Sanitized `2026-12-27` `08:45:00` observations (`in_page_fetch`)
+- **PaaS (`سلیمان`, `BUY 100k @ 19,920`):** NTP `-0.027 ms`; `oms-server-time` `+6.69 ms` (`rtt: 24.62 ms`, `one_way: 12.31 ms`); `planned_click_drift_ms: 0.0 ms`; JS `1.2 ms`; `observed_click_to_send_ms: 3.85 ms` (`sent_at: 08:44:59.984863`); estimated OMS arrival `08:45:00.0039` (`+3.9 ms`); `response_rtt_ms: 1,217 ms`; `isSuccessful: true` (Attempt 1, no `8701`); registered `08:45:01`, queue **`#7,016`**.
+- **Production VPS (`ختوسعه`, `BUY 18k @ 7,950`):** NTP `+0.066 ms`; `d.easytrader.ir` RTT `105.8 ms`; `oms-server-time` `+6.11 ms` (`rtt: 34.77 ms`, `one_way: 17.39 ms`, jitter `22.9–47.3 ms`); `planned_click_drift_ms: +0.5 ms`; JS `7.2 ms`; `observed_click_to_send_ms: 17.76 ms` (`sent_at: 08:44:59.994771`); estimated OMS arrival `08:45:00.0183` (`+18.3 ms`); `response_rtt_ms: 2,171 ms`; `isSuccessful: true` (Attempt 1, no `8701`); registered `08:45:02`, queue **`#16,570`**.
+- **Takeaways:**
+  1. `in_page_fetch` still incurs `3.85–17.76 ms` browser dispatch lag plus EasyTrader's Service Worker hop after `page.on("request")`.
+  2. Across all 4 recent `in_page_fetch` opens (estimated arrivals `+18.3 ms`, `+9.5 ms`, `+7.5 ms`, `+3.9 ms`), **0 `8701` rejections** occurred, meaning EasyTrader's ingress/auth pipeline absorbs some latency ahead of `8701`.
+
+### Opt-in `OPEN_CLICK_MODE=direct_http`
+- Reuses the exact same pre-network `fetch`/`XHR` template capture hook during Chromium prewarm (plus matching-URL cookies via `page.context.cookies([url])`, `Origin`, `Referer`, and `User-Agent` kept strictly in memory — never logged or persisted).
+- Skips `measure_click_to_send` when template capture succeeds (no browser CORS warmup needed on a Python socket); still runs it if template capture fails and `OPEN_CLICK_LEAD_ENABLED=true`.
+- Allocates a dedicated per-order keep-alive HTTP/1.1 `httpx.AsyncClient` (`http2=False`, respecting `PLAYWRIGHT_PROXY_*`) and warms its TCP+TLS socket at `T - 5s` via `GET /easy/api/account/server-time/<epoch_ms>` directly on that client (full RTT-compensated clock sync for the first order per `(open_key, uid)`, 1-probe keep-alive for concurrent orders so every socket stays warm).
+- Dispatches directly from Python at `click_at[0]` using a cooperative sleep + bounded spin (`SPIN_LEAD_MS = 5`, `MAX_SPIN_MS = 12`), bypassing Chromium and the Service Worker completely. Refreshes UTC `createDateTime` and any fresher in-memory `Authorization` header.
+- **Safety & fallback:**
+  - If the `T - 5s` direct HTTP warmup fails (e.g., `401`/`403`/TLS error), logs `direct_http_warmup_unavailable` (sanitized), closes the client, runs fallback `probe_in_page_oms_clock` if time remains, and automatically falls back to `in_page_fetch` (`fallback_reason: "direct_http_warmup_failed"`). If template capture failed, falls back to `in_page` (`fallback_reason: "fetch_template_unavailable"`).
+  - Retries ONLY on explicit retryable rejections (e.g., `8701`) respecting `retry_max_attempts`, `retry_window_ms`, and `SymbolOrderPacer` (`>= 350 ms`). Timeouts, network errors, HTTP `5xx`, and unparseable responses immediately stop retries and mark `UNKNOWN` (`inflight_order_post_unresolved` / `ambiguous_order_post_response`). HTTP `401`/`403` fails immediately as `non_retryable_rejection`.
+
+### Empirical calibration with `OPEN_TARGET_BIAS_MS`
+- Signed integer bias (`-200..+200 ms`, default `0 ms`), configurable via `.env` and **Diagnostics → Safety settings** across all modes: `click_moment = center_at - lead_ms + open_target_bias_ms`.
+- Negative values fire earlier (advance) to probe EasyTrader's true `8701` ingress cutoff; positive values fire later (delay).
+- **Recommended calibration approach:** Use `retry_max_attempts >= 2` (with `retry_window_ms >= 5000` and `retry_interval_ms = 350`) when testing negative bias so an early `8701` rejection can retry safely; negative bias with `retry_max_attempts = 1` emits `open_target_bias_with_single_attempt`.
+

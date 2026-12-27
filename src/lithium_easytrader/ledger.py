@@ -913,26 +913,28 @@ class Ledger:
                     'open_click_lead_safety_margin_ms',
                     'open_click_lead_estimator',
                     'open_click_lead_include_one_way',
+                    'open_target_bias_ms',
                     'runtime_open_click_mode',
                     'runtime_compensate_broker_clock_offset',
                     'runtime_open_click_lead_enabled',
                     'runtime_open_click_lead_safety_margin_ms',
                     'runtime_open_click_lead_estimator',
-                    'runtime_open_click_lead_include_one_way'
+                    'runtime_open_click_lead_include_one_way',
+                    'runtime_open_target_bias_ms'
                 )
                 """
             ).fetchall()
         data = {str(r["key"]): str(r["value"]).strip().lower() for r in rows}
         out: dict[str, Any] = {}
         mode = data.get("open_click_mode", "")
-        if mode not in ("in_page_fetch", "in_page", "single", "pair"):
+        if mode not in ("direct_http", "in_page_fetch", "in_page", "single", "pair"):
             mode = data.get("runtime_open_click_mode", "")
         if mode == "pair":
             logger.warning(
                 "Stored open_click_mode='pair' has been removed; coercing to 'in_page'."
             )
             out["open_click_mode"] = "in_page"
-        elif mode in ("in_page_fetch", "in_page", "single"):
+        elif mode in ("direct_http", "in_page_fetch", "in_page", "single"):
             out["open_click_mode"] = mode
         comp = data.get("compensate_broker_clock_offset", "")
         if comp not in ("true", "false"):
@@ -966,6 +968,17 @@ class Ledger:
             include_one_way = data.get("runtime_open_click_lead_include_one_way", "")
         if include_one_way in ("true", "false"):
             out["open_click_lead_include_one_way"] = include_one_way == "true"
+        bias_raw = data.get("open_target_bias_ms", "")
+        if not bias_raw:
+            bias_raw = data.get("runtime_open_target_bias_ms", "")
+        if bias_raw:
+            bias_val: int | None
+            try:
+                bias_val = int(bias_raw)
+            except ValueError:
+                bias_val = None
+            if bias_val is not None and -200 <= bias_val <= 200:
+                out["open_target_bias_ms"] = bias_val
         return out
 
     def set_runtime_execution_settings(
@@ -977,10 +990,11 @@ class Ledger:
         open_click_lead_safety_margin_ms: int | None = None,
         open_click_lead_estimator: str | None = None,
         open_click_lead_include_one_way: bool | None = None,
+        open_target_bias_ms: int | None = None,
     ) -> None:
         """Atomically persist runtime execution settings to app_state."""
         mode = open_click_mode.strip().lower()
-        if mode not in ("in_page_fetch", "in_page", "single"):
+        if mode not in ("direct_http", "in_page_fetch", "in_page", "single"):
             raise ValueError(f"Unsupported open_click_mode: {open_click_mode!r}")
         if open_click_lead_safety_margin_ms is not None and (
             isinstance(open_click_lead_safety_margin_ms, bool)
@@ -997,6 +1011,14 @@ class Ledger:
                 raise ValueError(
                     f"Unsupported open_click_lead_estimator: {open_click_lead_estimator!r}"
                 )
+        if open_target_bias_ms is not None and (
+            isinstance(open_target_bias_ms, bool)
+            or not isinstance(open_target_bias_ms, int)
+            or not (-200 <= open_target_bias_ms <= 200)
+        ):
+            raise ValueError(
+                "open_target_bias_ms must be an integer between -200 and 200"
+            )
         now_iso = now_tehran().isoformat()
         pairs: list[tuple[str, str]] = [
             ("open_click_mode", mode),
@@ -1029,6 +1051,8 @@ class Ledger:
                     "true" if open_click_lead_include_one_way else "false",
                 )
             )
+        if open_target_bias_ms is not None:
+            pairs.append(("open_target_bias_ms", str(open_target_bias_ms)))
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for k, v in pairs:

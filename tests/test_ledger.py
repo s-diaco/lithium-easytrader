@@ -513,6 +513,38 @@ def test_runtime_execution_settings_persistence(tmp_path: Path) -> None:
         "open_click_lead_estimator": "median",
         "open_click_lead_include_one_way": True,
     }
+    final_ledger.set_runtime_execution_settings(
+        open_click_mode="direct_http",
+        compensate_broker_clock_offset=True,
+        open_click_lead_enabled=True,
+        open_click_lead_safety_margin_ms=10,
+        open_click_lead_estimator="MEDIAN",
+        open_click_lead_include_one_way=True,
+        open_target_bias_ms=-1,
+    )
+    assert Ledger(db_path).get_runtime_execution_settings() == {
+        "open_click_mode": "direct_http",
+        "compensate_broker_clock_offset": True,
+        "open_click_lead_enabled": True,
+        "open_click_lead_safety_margin_ms": 10,
+        "open_click_lead_estimator": "median",
+        "open_click_lead_include_one_way": True,
+        "open_target_bias_ms": -1,
+    }
+    for valid_bias in (-25, 0, 40):
+        final_ledger.set_runtime_execution_settings(
+            open_click_mode="direct_http",
+            compensate_broker_clock_offset=True,
+            open_target_bias_ms=valid_bias,
+        )
+        assert Ledger(db_path).get_runtime_execution_settings()["open_target_bias_ms"] == valid_bias
+    for bad_bias in (True, False, -201, 201):
+        with pytest.raises(ValueError, match="open_target_bias_ms"):
+            reopened.set_runtime_execution_settings(
+                open_click_mode="direct_http",
+                compensate_broker_clock_offset=False,
+                open_target_bias_ms=bad_bias,  # type: ignore[arg-type]
+            )
     with pytest.raises(ValueError, match="open_click_lead_estimator"):
         reopened.set_runtime_execution_settings(
             open_click_mode="in_page",

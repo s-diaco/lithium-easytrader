@@ -234,6 +234,7 @@ UI_TEXT: dict[str, tuple[str, str]] = {
     "open_click_single": ("Single click (Playwright)", "تک‌کلیک (Playwright)"),
     "open_click_in_page": ("Single in-page timer", "تک‌کلیک زمان‌سنج درون‌صفحه"),
     "open_click_in_page_fetch": ("Direct in-page fetch (API)", "ارسال مستقیم درون‌صفحه (API)"),
+    "open_click_direct_http": ("Direct Python HTTP (keep-alive)", "ارسال مستقیم HTTP پایتون (سوکت گرم)"),
     "safety_open_click_hint": (
         "Saved for the next open. No restart.",
         "برای گشایش بعدی ذخیره می‌شود. نیازی به راه‌اندازی دوباره نیست.",
@@ -243,14 +244,19 @@ UI_TEXT: dict[str, tuple[str, str]] = {
         "Shift opening clicks by measured broker clock offset (keep off for exchange-open timing unless verified).",
         "جابه‌جایی زمان کلیک گشایش بر اساس اختلاف ساعت کارگزاری (برای گشایش بازار خاموش نگه دارید مگر با بررسی دقیق).",
     ),
+    "safety_target_bias": ("Open target arrival bias", "تغییر هدف زمان گشایش"),
+    "diag_target_bias_hint": (
+        "Signed shift applied to planned opening dispatch (-200 to +200 ms; negative fires earlier, positive later).",
+        "جابه‌جایی علامت‌دار زمان ارسال گشایش (۲۰۰- تا ۲۰۰+ میلی‌ثانیه؛ منفی زودتر و مثبت دیرتر ارسال می‌کند).",
+    ),
     "safety_click_lead": ("Pre-open click lead", "پیش‌اندازی کلیک گشایش"),
     "diag_click_lead_hint": (
         "Opt-in: pre-08:45 sampling measures click-to-send latency in-page and shifts the 08:45 click earlier by min/median(warm) minus margin.",
         "اختیاری: پیش از ۰۸:۴۵ تأخیر کلیک تا ارسال را درون صفحه می‌سنجد و کلیک ۰۸:۴۵ را به‌اندازه کمینه/میانه منهای حاشیه جلو می‌اندازد.",
     ),
     "diag_click_lead_requires_in_page": (
-        "Disabled — requires an in-page mode (in_page or in_page_fetch).",
-        "غیرفعال — نیازمند یکی از حالت‌های درون‌صفحه (in_page یا in_page_fetch) است.",
+        "Disabled — requires an in-page or direct API mode (in_page, in_page_fetch, or direct_http).",
+        "غیرفعال — نیازمند حالت‌های درون‌صفحه یا API مستقیم (in_page، in_page_fetch یا direct_http) است.",
     ),
     "safety_click_lead_margin": ("Click lead safety margin", "حاشیه ایمنی پیش‌اندازی کلیک"),
     "diag_click_lead_margin_hint": (

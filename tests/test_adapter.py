@@ -3099,3 +3099,329 @@ async def test_fetch_broker_orders_parses_queue_filters_and_blocks_mutations(
         await browser.shutdown()
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_direct_http_capture_probe_dispatch_retry_fail_closed_and_privacy_chromium(tmp_path):
+    """direct_http captures template+cookies, probes warm socket, retries 8701, and fails closed."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import httpx
+
+    from lithium_easytrader.timeutil import now_tehran
+
+    executable = _find_chromium_executable()
+    if not executable:
+        pytest.skip("chromium is not installed")
+
+    token = "Bearer secret-direct-token-777"
+    cookie_val = "secret-cookie-val-888"
+    isin = "IRO1FOLD0001"
+    old_dt = "2026-12-27T05:14:00.000Z"
+    page_html = (
+        f"""<!doctype html><html><body>
+    <input id="qty" value="10" />
+    <input id="price" value="7220" />
+    <button id="submit" type="button">Send</button>
+    <script>
+      document.querySelector('#submit').addEventListener('click', () => {{
+        const body = JSON.stringify({{
+          order: {{
+            price: Number(document.querySelector('#price').value),
+            quantity: Number(document.querySelector('#qty').value),
+            side: 0,
+            validityType: 74,
+            createDateTime: '{old_dt}',
+            symbolIsin: '{isin}',
+            orderModelType: 0,
+            totalValue: 72200,
+            orderFrom: 34,
+          }}
+        }});
+        window.fetch('/core/api/v2/order', {{
+          method: 'POST',
+          headers: {{
+            'Content-Type': 'application/json',
+            'Authorization': '{token}',
+          }},
+          body,
+        }}).catch(() => {{}});
+      }});
+    </script>
+    </body></html>"""
+    ).encode()
+
+    state: dict[str, object] = {
+        "mode": "retry_8701",
+        "posts": [],
+        "probes": [],
+        "probe_status": 200,
+    }
+    lock = threading.Lock()
+
+    class _DirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith("/easy/api/account/server-time/"):
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with lock:
+                    state["probes"].append(hdrs)  # type: ignore[union-attr]
+                    code = int(state["probe_status"])  # type: ignore[arg-type]
+                body = json.dumps({"serverTimestamp": int(time.time() * 1000) + 5}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", f"et_sess={cookie_val}; Path=/")
+            self.send_header("Content-Length", str(len(page_html)))
+            self.end_headers()
+            self.wfile.write(page_html)
+
+        def do_POST(self):
+            if self.path.startswith("/core/api/v2/order"):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with lock:
+                    posts = state["posts"]
+                    assert isinstance(posts, list)
+                    idx = len(posts) + 1
+                    posts.append((idx, hdrs, raw))
+                    mode = str(state["mode"])
+                if mode == "retry_8701" and idx == 1:
+                    code = 200
+                    resp: object = {
+                        "isSuccessful": False,
+                        "message": "8701: outside hours",
+                        "omsError": [{"code": 8701, "name": "OmsCustomError", "error": "8701"}],
+                    }
+                elif mode == "http_500":
+                    code = 500
+                    resp = {"error": "boom"}
+                elif mode == "http_401":
+                    code = 401
+                    resp = {"isSuccessful": False, "message": "unauthorized"}
+                else:
+                    code = 200
+                    resp = {"isSuccessful": True, "id": "ord-secret-99"}
+                body = json.dumps(resp).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            _ = (format, args)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    selectors = SelectorsConfig(
+        base_url=f"{base_url}/",
+        trade_url=f"{base_url}/",
+        quantity_input=["#qty"],
+        price_input=["#price"],
+        submit_button=["#submit"],
+        confirm_wait_ms=2000,
+        action_timeout_ms=3000,
+        retry_error_keywords=["8701"],
+    )
+    adapter = EasyTraderAdapter(selectors, tmp_path / "artifacts")
+    storage_state = tmp_path / "state.json"
+    storage_state.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+    browser = BrowserManager(storage_state, headless=True, executable_path=executable)
+    order = SimpleNamespace(
+        user_id=1,
+        order_key="direct-http-1",
+        symbol="فولاد",
+        side="buy",
+        quantity=10,
+        price=7220,
+    )
+
+    try:
+        async with (
+            browser.page_lease(storage_state_path=storage_state, close_immediately=True) as page,
+            httpx.AsyncClient(http2=False) as client,
+        ):
+            assert await adapter.install_order_capture_hook(page) is True
+            await page.goto(f"{base_url}/", wait_until="domcontentloaded")
+            cap = await adapter.capture_order_fetch_template(page, order, None)
+            assert cap.ok is True
+            assert state["posts"] == []
+            assert token not in repr(adapter._page_order_templates)
+            assert isin not in repr(adapter._page_order_templates)
+
+            # Warm OMS clock probe over direct httpx client succeeds with auth + cookie
+            probe_hdrs = await adapter.build_direct_http_headers(
+                page,
+                f"{base_url}/easy/api/account/server-time",
+                user_agent="TestUA/1.0",
+            )
+            probe_ok = await adapter.probe_direct_http_oms_clock(
+                client,
+                f"{base_url}/easy/api/account/server-time",
+                headers=probe_hdrs,
+                probe_count=3,
+                warmup=True,
+                interval_ms=10,
+                timeout_s=2.0,
+            )
+            assert probe_ok.ok is True
+            assert probe_ok.auth_header_used is True
+            assert state["probes"][0].get("authorization") == token  # type: ignore[index]
+            assert f"et_sess={cookie_val}" in state["probes"][0].get("cookie", "")  # type: ignore[index]
+
+            # 401 probe fails cleanly without leaking credentials
+            state["probe_status"] = 401
+            probe_401 = await adapter.probe_direct_http_oms_clock(
+                client,
+                f"{base_url}/easy/api/account/server-time",
+                headers=probe_hdrs,
+                probe_count=2,
+                warmup=True,
+                interval_ms=10,
+                timeout_s=2.0,
+            )
+            assert probe_401.ok is False
+            assert probe_401.reason == "http_401"
+            assert token not in repr(probe_401)
+            assert cookie_val not in repr(probe_401)
+
+            # Scheduled direct_http dispatch retries 8701 with >=300ms spacing & refreshes datetime
+            state["mode"] = "retry_8701"
+            state["posts"] = []
+            target = now_tehran() + timedelta(milliseconds=90)
+            outcome = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                retry_max_attempts=2,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
+                initial_click_at=target,
+                direct_http_client=client,
+                direct_http_user_agent="TestUA/1.0",
+            )
+            assert outcome.status == "SUBMITTED"
+            assert outcome.attempts == 2
+            posts = state["posts"]
+            assert isinstance(posts, list) and len(posts) == 2
+            _, hdrs1, raw1 = posts[0]
+            assert hdrs1.get("authorization") == token
+            assert f"et_sess={cookie_val}" in hdrs1.get("cookie", "")
+            assert hdrs1.get("origin") == base_url
+            assert hdrs1.get("referer") == f"{base_url}/"
+            assert hdrs1.get("user-agent") == "TestUA/1.0"
+            assert old_dt not in raw1
+            assert outcome.attempt_timings[0].timestamp_kind == "direct_http_request"
+            assert outcome.attempt_timings[0].click_calls[0].dispatch_method == "direct_http"
+            gap = outcome.attempt_timings[1].click_calls[0].gap_ms
+            assert gap is not None and gap >= 300.0
+            blob = json.dumps(
+                {
+                    "detail": outcome.detail,
+                    "http": list(outcome.http_responses),
+                    "timings": [t.matched_text for t in outcome.attempt_timings],
+                }
+            )
+            for secret in (token, cookie_val, isin, "ord-secret-99"):
+                assert secret not in blob
+
+            # HTTP 500 -> fail-closed UNKNOWN, zero retries
+            state["mode"] = "http_500"
+            state["posts"] = []
+            out_500 = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                retry_max_attempts=3,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
+                direct_http_client=client,
+            )
+            assert out_500.status == "UNKNOWN"
+            assert out_500.attempts == 1
+            assert len(state["posts"]) == 1  # type: ignore[arg-type]
+            assert out_500.attempt_timings[0].reason == "ambiguous_order_post_response"
+
+            # HTTP 401 -> non-retryable FAILED, zero retries
+            state["mode"] = "http_401"
+            state["posts"] = []
+            out_401 = await adapter.execute_prepared_order(
+                page,
+                order,
+                effective_dry_run=False,
+                retry_max_attempts=3,
+                retry_window_ms=3000,
+                retry_interval_ms=350,
+                direct_http_client=client,
+            )
+            assert out_401.status == "FAILED"
+            assert out_401.attempts == 1
+            assert len(state["posts"]) == 1  # type: ignore[arg-type]
+            assert out_401.attempt_timings[0].retry_stop_reason == "non_retryable_rejection"
+
+            # Timeout -> fail-closed UNKNOWN, zero retries
+            timeout_calls = 0
+
+            async def _timeout_handler(req: httpx.Request) -> httpx.Response:
+                nonlocal timeout_calls
+                timeout_calls += 1
+                raise httpx.ReadTimeout("timed out", request=req)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_timeout_handler)
+            ) as timeout_client:
+                out_to = await adapter.execute_prepared_order(
+                    page,
+                    order,
+                    effective_dry_run=False,
+                    retry_max_attempts=3,
+                    retry_window_ms=3000,
+                    retry_interval_ms=350,
+                    direct_http_client=timeout_client,
+                )
+            assert out_to.status == "UNKNOWN"
+            assert timeout_calls == 1
+            assert out_to.attempt_timings[0].reason == "inflight_order_post_unresolved"
+
+            # ConnectError -> fail-closed UNKNOWN, zero retries
+            err_calls = 0
+
+            async def _conn_err_handler(req: httpx.Request) -> httpx.Response:
+                nonlocal err_calls
+                err_calls += 1
+                raise httpx.ConnectError("reset", request=req)
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_conn_err_handler)
+            ) as err_client:
+                out_err = await adapter.execute_prepared_order(
+                    page,
+                    order,
+                    effective_dry_run=False,
+                    retry_max_attempts=3,
+                    retry_window_ms=3000,
+                    retry_interval_ms=350,
+                    direct_http_client=err_client,
+                )
+            assert out_err.status == "UNKNOWN"
+            assert err_calls == 1
+            assert out_err.attempt_timings[0].reason == "ambiguous_order_post_response"
+    finally:
+        await browser.shutdown()
+        server.shutdown()
+        server.server_close()
+

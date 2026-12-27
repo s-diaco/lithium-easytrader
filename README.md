@@ -223,18 +223,36 @@ orders (`in_page` by default):
   `UNKNOWN` if a capture request ever escapes to the network or as `FAILED`
   (`order_fetch_template_restore_failed`) if ticket inputs cannot be verified/restored
   after capture. Templates stay strictly in memory and are cleared on page close.
+- `direct_http` (opt-in): reuses the same pre-network template capture hook during
+  Chromium prewarm (plus URL-matching cookies, `Origin`, `Referer`, and `User-Agent`
+  held strictly in memory), skips `measure_click_to_send` when the template is ready,
+  warms a dedicated per-order keep-alive HTTP/1.1 `httpx.AsyncClient` against
+  `GET /easy/api/account/server-time/<epoch_ms>` at `T - 5s`, and dispatches directly
+  from Python using a bounded spin-timer (`SPIN_LEAD_MS = 5`, `MAX_SPIN_MS = 12`),
+  bypassing Chromium and the Service Worker. If the `T - 5s` direct HTTP warmup fails,
+  logs `direct_http_warmup_unavailable` and automatically falls back to `in_page_fetch`
+  (`fallback_reason: "direct_http_warmup_failed"`); if template capture failed, falls
+  back to `in_page` (`fallback_reason: "fetch_template_unavailable"`). Retries only on
+  explicit retryable rejections (`8701`), failing closed to `UNKNOWN` on timeouts,
+  network errors, HTTP `5xx`, or ambiguous payloads.
 - `single` (fallback): one Playwright `loc.click()` at/after `center_at` (if
   `isTrusted: true` is ever required).
 
+`OPEN_TARGET_BIAS_MS` (default `0`, range `-200..200`) applies a signed millisecond
+shift across all opening modes (`click_moment = center_at - lead_ms + bias_ms`):
+negative values fire earlier (advance) and positive values fire later (delay). Using
+negative bias with `retry_max_attempts < 2` logs `open_target_bias_with_single_attempt`.
+
 Right before live opening dispatch (`T - 5s`), the scheduler runs a warm authenticated
-in-page `GET /easy/api/account/server-time/<epoch_ms>` probe (reusing EasyTrader's
+`GET /easy/api/account/server-time/<epoch_ms>` probe (directly on each order's
+`httpx.AsyncClient` in `direct_http` mode, or in-page otherwise, reusing EasyTrader's
 same-origin `Authorization` header passively captured in memory during prewarm — never
 logged or persisted — to upgrade `http-date-edge` to `oms-server-time` when
-RTT-compensated samples succeed, or issuing a single keep-alive for subsequent users
-sharing the open) to keep the browser connection hot into `08:45:00`.
+RTT-compensated samples succeed, or issuing a single keep-alive for subsequent orders
+sharing the open) to keep the connection hot into `08:45:00`.
 
 An admin can change `OPEN_CLICK_MODE`, `COMPENSATE_BROKER_CLOCK_OFFSET`,
-`OPEN_CLICK_LEAD_ENABLED`, `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS`,
+`OPEN_TARGET_BIAS_MS`, `OPEN_CLICK_LEAD_ENABLED`, `OPEN_CLICK_LEAD_SAFETY_MARGIN_MS`,
 `OPEN_CLICK_LEAD_ESTIMATOR` (`min` or `median`), and `OPEN_CLICK_LEAD_INCLUDE_ONE_WAY`
 from Diagnostics → Safety settings (`OPEN_CLICK_LEAD_ENABLED` is automatically
 turned off and disabled when `OPEN_CLICK_MODE` is `single`). Choices are
@@ -242,19 +260,18 @@ stored in the ledger and override `.env` until changed again, including after a
 process restart. The running scheduler reads them when it plans the next open,
 so no restart is required for changes to take effect.
 
-When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` / `in_page_fetch` orders
-scheduled on or after `08:45:00` Tehran time, the scheduler waits until shortly before
+When opt-in `OPEN_CLICK_LEAD_ENABLED=true` is enabled for `in_page` / `in_page_fetch`
+(or `direct_http` when template capture fell back) orders scheduled on or after
+`08:45:00` Tehran time, the scheduler waits until shortly before
 `08:45:00 - OPEN_CLICK_LEAD_GUARD_S`, runs `1` warmup click plus `OPEN_CLICK_LEAD_PROBES`
 (default `3`) pre-open clicks using a tick-aligned out-of-band `probe_price`, verifies
 `isSuccessful=false` and full ticket restoration (failing closed if restore fails or a
-probe is ever accepted), and for `in_page` (or `in_page_fetch` fallback) shifts the
-planned click earlier by
+probe is ever accepted), and for `in_page` (or fallback) shifts the planned click earlier by
 `max(0, estimator(kept_warm) + one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`
 (where `estimator` is `min` or `median`, and optional `one_way_lead` is half of measured
-pre-open RTT capped at `50 ms`). When `in_page_fetch` is active, sampling still warms
-CORS `OPTIONS /core/api/v2/order` and populates fallback lead, while dispatch skips
-`estimator(kept_warm)` and applies only `0 ms` or optional
-`max(0, one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)`.
+pre-open RTT capped at `50 ms`). When `in_page_fetch` or `direct_http` is active,
+dispatch skips `estimator(kept_warm)` and applies only `0 ms` or optional
+`max(0, one_way_lead - OPEN_CLICK_LEAD_SAFETY_MARGIN_MS)` (plus `OPEN_TARGET_BIAS_MS`).
 
 Playwright actionability, durable safety checks, OS scheduling, browser
 processing, and network transit still cause positive lateness. Exact broker

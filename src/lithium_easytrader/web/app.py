@@ -209,6 +209,8 @@ class AppServices:
             self.settings.open_click_lead_include_one_way = runtime_exec[
                 "open_click_lead_include_one_way"
             ]
+        if "open_target_bias_ms" in runtime_exec:
+            self.settings.open_target_bias_ms = runtime_exec["open_target_bias_ms"]
         if self.settings.open_click_mode == "single":
             self.settings.open_click_lead_enabled = False
         bootstrap_user = self.ledger.bootstrap_env_admin(
@@ -1533,6 +1535,7 @@ def create_app(
         open_click_lead_safety_margin_ms: str | None = Form(None),
         open_click_lead_estimator: str | None = Form(None),
         open_click_lead_include_one_way: str | None = Form(None),
+        open_target_bias_ms: str | None = Form(None),
     ) -> Response:
         """Persist runtime execution timing controls."""
         lang = _request_lang(request)
@@ -1632,6 +1635,26 @@ def create_app(
                 "yes",
             )
 
+        if open_target_bias_ms is None:
+            target_bias_ms = services.settings.open_target_bias_ms
+        else:
+            parsed_bias: int | None
+            try:
+                parsed_bias = int(open_target_bias_ms.strip())
+            except ValueError:
+                parsed_bias = None
+            if parsed_bias is None or not (-200 <= parsed_bias <= 200):
+                flash = ("error", format_text(lang, "flash_exec_bias_invalid"))
+                if _is_htmx(request):
+                    return templates.TemplateResponse(
+                        request,
+                        "partials/status.html",
+                        dashboard_context(request, user, flash=flash),
+                        status_code=422,
+                    )
+                return RedirectResponse(url="/#diag", status_code=303)
+            target_bias_ms = parsed_bias
+
         services.ledger.set_runtime_execution_settings(
             open_click_mode=chosen_mode,
             compensate_broker_clock_offset=comp,
@@ -1639,6 +1662,7 @@ def create_app(
             open_click_lead_safety_margin_ms=margin_ms,
             open_click_lead_estimator=chosen_estimator,
             open_click_lead_include_one_way=include_one_way,
+            open_target_bias_ms=target_bias_ms,
         )
         services.settings.open_click_mode = chosen_mode
         services.settings.compensate_broker_clock_offset = comp
@@ -1646,6 +1670,7 @@ def create_app(
         services.settings.open_click_lead_safety_margin_ms = margin_ms
         services.settings.open_click_lead_estimator = chosen_estimator
         services.settings.open_click_lead_include_one_way = include_one_way
+        services.settings.open_target_bias_ms = target_bias_ms
         services.scheduler.notify_changed()
         services.ledger.add_audit_log(
             "execution_settings_updated",
@@ -1659,6 +1684,7 @@ def create_app(
                 "open_click_lead_safety_margin_ms": margin_ms,
                 "open_click_lead_estimator": chosen_estimator,
                 "open_click_lead_include_one_way": include_one_way,
+                "open_target_bias_ms": target_bias_ms,
             },
         )
         flash = ("success", format_text(lang, "flash_exec_settings_saved"))
