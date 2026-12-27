@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.13.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.12.0...v0.13.0) (2026-12-27)
+
+
+### Features
+
+* add direct_http dispatch and open_target_bias_ms ([6243edb](https://github.com/s-diaco/lithium-easytrader/commit/6243edb652cf08493017c9cf20664cd199113d40))
+* add direct_http dispatch and open_target_bias_ms ([4cbc6da](https://github.com/s-diaco/lithium-easytrader/commit/4cbc6dad67fd460b70c609047e1328257a05988e))
+
+
+### Bug Fixes
+
+* keep http-date clock probes warm on HEAD Connection: close ([25f175f](https://github.com/s-diaco/lithium-easytrader/commit/25f175f4f62c40938d5c0c00a0a39c86603c0299))
+
+
+### Documentation
+
+* add 2026-12-27 VPS vs PaaS network, DNS, and CPU diagnosis ([9a12c52](https://github.com/s-diaco/lithium-easytrader/commit/9a12c5253b69aa0a8bb88f39377953e4372f1152))
+
 ## [0.12.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.11.1...v0.12.0) (2026-12-26)
 
 
