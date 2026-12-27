@@ -419,16 +419,26 @@ def _parse_http_date_header(date_value: str | None) -> datetime | None:
 
 
 async def _probe_http_date_once(
-    client: httpx.AsyncClient, url: str
-) -> tuple[datetime, float, float, float] | None:
-    """Perform one HTTP Date probe, returning (broker_dt, offset_ms, rtt_ms, local_mid_epoch)."""
+    client: httpx.AsyncClient, url: str, *, use_get: bool = False
+) -> tuple[datetime, float, float, float, bool] | None:
+    """Perform one HTTP Date probe.
+
+    Returns ``(broker_dt, offset_ms, rtt_ms, local_mid_epoch, switch_to_get)``.
+    """
     t0_mono = time.perf_counter()
     t0_utc = datetime.now(UTC)
-    resp = await client.head(url)
-    if resp.status_code in (405, 501) or not resp.headers.get("date"):
-        t0_mono = time.perf_counter()
-        t0_utc = datetime.now(UTC)
+    if use_get:
         resp = await client.get(url)
+        switch_to_get = True
+    else:
+        resp = await client.head(url)
+        if resp.status_code in (405, 501) or not resp.headers.get("date"):
+            t0_mono = time.perf_counter()
+            t0_utc = datetime.now(UTC)
+            resp = await client.get(url)
+            switch_to_get = True
+        else:
+            switch_to_get = "close" in resp.headers.get("connection", "").lower()
     t1_mono = time.perf_counter()
 
     broker_dt = _parse_http_date_header(resp.headers.get("date"))
@@ -438,7 +448,7 @@ async def _probe_http_date_once(
     rtt_ms = (t1_mono - t0_mono) * 1000.0
     local_mid_epoch = t0_utc.timestamp() + (rtt_ms / 2000.0)
     offset_ms = (broker_dt.timestamp() - local_mid_epoch) * 1000.0
-    return broker_dt, offset_ms, rtt_ms, local_mid_epoch
+    return broker_dt, offset_ms, rtt_ms, local_mid_epoch, switch_to_get
 
 
 def resolve_broker_server_time_url(base_url: str, configured_url: str = "") -> str | None:
@@ -521,10 +531,13 @@ async def measure_broker_clock_offset(
                     )
 
             samples: list[tuple[datetime, float, float, float]] = []
+            use_get = False
             for _ in range(3):
-                probe = await _probe_http_date_once(client, url)
+                probe = await _probe_http_date_once(client, url, use_get=use_get)
                 if probe is not None:
-                    samples.append(probe)
+                    broker_dt, offset_ms, rtt_ms, local_mid_epoch, switch_to_get = probe
+                    use_get = use_get or switch_to_get
+                    samples.append((broker_dt, offset_ms, rtt_ms, local_mid_epoch))
 
             if not samples:
                 return BrokerClockStatus(
@@ -554,10 +567,11 @@ async def measure_broker_clock_offset(
             deadline = time.perf_counter() + 1.35
             while time.perf_counter() < deadline:
                 await asyncio.sleep(0.03)
-                probe = await _probe_http_date_once(client, url)
+                probe = await _probe_http_date_once(client, url, use_get=use_get)
                 if probe is None:
                     continue
-                cur_dt, _, cur_rtt, cur_mid = probe
+                cur_dt, _, cur_rtt, cur_mid, switch_to_get = probe
+                use_get = use_get or switch_to_get
                 cur_sec = int(cur_dt.timestamp())
                 if cur_sec == prev_sec + 1:
                     edge_local_epoch = (prev_mid + cur_mid) / 2.0

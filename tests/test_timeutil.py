@@ -298,3 +298,55 @@ def test_derive_probe_price_respects_side_and_tick_alignment() -> None:
     assert derive_probe_price(0, "buy") is None
     assert derive_probe_price(100, "buy") is None  # == tick 100, cannot halve cleanly
     assert derive_probe_price(600_000_000, "sell") is None
+
+
+@pytest.mark.asyncio
+async def test_measure_broker_clock_offset_switches_to_get_on_head_connection_close() -> None:
+    methods: list[str] = []
+
+    class _HeadCloseHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            methods.append("HEAD")
+            self.send_response_only(200)
+            self.send_header("Date", email.utils.format_datetime(datetime.now(UTC), usegmt=True))
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+        def do_GET(self) -> None:  # noqa: N802
+            methods.append("GET")
+            body = b"ok"
+            self.send_response_only(200)
+            self.send_header("Date", email.utils.format_datetime(datetime.now(UTC), usegmt=True))
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            _ = format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HeadCloseHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/"
+        fast = await measure_broker_clock_offset(url, sample_second_edge=False)
+        assert fast.source == "http-date"
+        assert fast.offset_ms is not None
+        assert methods == ["HEAD", "GET", "GET"]
+
+        methods.clear()
+        edge = await measure_broker_clock_offset(url, sample_second_edge=True)
+        assert edge.source == "http-date-edge"
+        assert edge.offset_ms is not None
+        assert methods[0] == "HEAD"
+        assert len(methods) >= 3
+        assert all(m == "GET" for m in methods[1:])
+    finally:
+        server.shutdown()
+        server.server_close()

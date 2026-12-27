@@ -16,6 +16,10 @@ services:
     env_file:
       - path: ../lithium-easytrader/.env
         required: false
+    dns:
+      - 217.218.155.155
+      - 217.218.127.127
+      - 1.1.1.1
     environment:
       - TZ=${TZ:-Asia/Tehran}
       - DATA_DIR=/app/data
