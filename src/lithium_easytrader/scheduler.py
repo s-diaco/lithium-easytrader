@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+import httpx
+
 from .adapter import (
     ORDER_API_PATH_RE,
     AttemptTiming,
@@ -117,6 +119,7 @@ class OpenClickPlan:
     lead_reason: str = "disabled"
     lead_estimator: str = "min"
     lead_one_way_ms: float = 0.0
+    target_bias_ms: int = 0
 
 
 class SymbolOrderPacer:
@@ -687,6 +690,31 @@ class OrderScheduler:
             )
         return target_dt - timedelta(milliseconds=applied_ms), applied_ms
 
+    def _build_direct_http_client(self) -> httpx.AsyncClient:
+        """Build a dedicated per-order keep-alive HTTP/1.1 client for direct_http dispatch."""
+        proxy_cfg = self.settings.playwright_proxy_settings()
+        proxy: httpx.Proxy | None = None
+        if proxy_cfg:
+            server = proxy_cfg["server"]
+            username = proxy_cfg.get("username")
+            if username:
+                proxy = httpx.Proxy(
+                    url=server,
+                    auth=(username, proxy_cfg.get("password", "")),
+                )
+            else:
+                proxy = httpx.Proxy(url=server)
+        return httpx.AsyncClient(
+            http2=False,
+            proxy=proxy,
+            follow_redirects=False,
+            limits=httpx.Limits(
+                max_keepalive_connections=4,
+                max_connections=8,
+                keepalive_expiry=30.0,
+            ),
+        )
+
     def _plan_open_clicks(
         self,
         open_at: datetime,
@@ -694,8 +722,10 @@ class OrderScheduler:
         retry_max_attempts: int = 1,
         user_id: int | None = None,
         fetch_template_ready: bool = False,
+        direct_http_ready: bool = False,
+        direct_http_fallback_reason: str | None = None,
     ) -> OpenClickPlan:
-        """Plan the opening dispatch while respecting clock comp, lead, and direct-fetch mode.
+        """Plan the opening dispatch while respecting clock comp, lead, bias, and dispatch mode.
 
         A dashboard Probe is only a check and never places these clicks.
         """
@@ -706,7 +736,16 @@ class OrderScheduler:
 
         effective_mode = configured_mode
         fallback_reason: str | None = None
-        if configured_mode == "in_page_fetch" and not fetch_template_ready:
+        if configured_mode == "direct_http":
+            if direct_http_ready and fetch_template_ready:
+                effective_mode = "direct_http"
+            elif fetch_template_ready:
+                effective_mode = "in_page_fetch"
+                fallback_reason = direct_http_fallback_reason or "direct_http_unavailable"
+            else:
+                effective_mode = "in_page"
+                fallback_reason = "fetch_template_unavailable"
+        elif configured_mode == "in_page_fetch" and not fetch_template_ready:
             effective_mode = "in_page"
             fallback_reason = "fetch_template_unavailable"
 
@@ -716,9 +755,10 @@ class OrderScheduler:
         lead_fresh = False
         lead_estimator = "min"
         lead_one_way_ms = 0.0
-        if effective_mode == "in_page_fetch":
-            # Direct fetch bypasses Angular's click handler, so never subtract click-to-send lead.
-            lead_estimator = "direct_fetch"
+        if effective_mode in ("direct_http", "in_page_fetch"):
+            # Direct API modes bypass Angular's click handler, so never subtract click-to-send lead.
+            is_direct_http = effective_mode == "direct_http"
+            lead_estimator = "direct_http" if is_direct_http else "direct_fetch"
             if (
                 self.settings.open_click_lead_include_one_way
                 and edge is not None
@@ -731,9 +771,16 @@ class OrderScheduler:
                 lead_ms = round(max(0.0, lead_one_way_ms - margin_ms), 2)
                 lead_sample_at = edge.sampled_at.isoformat()
                 lead_fresh = lead_ms > 0
-                lead_reason = "fetch_one_way" if lead_ms > 0 else "fetch_one_way_margin_zero"
+                if lead_ms > 0:
+                    lead_reason = "direct_http_one_way" if is_direct_http else "fetch_one_way"
+                else:
+                    lead_reason = (
+                        "direct_http_one_way_margin_zero"
+                        if is_direct_http
+                        else "fetch_one_way_margin_zero"
+                    )
             else:
-                lead_reason = "fetch_direct"
+                lead_reason = "direct_http" if is_direct_http else "fetch_direct"
         elif not self.settings.open_click_lead_enabled:
             lead_reason = "disabled"
         elif effective_mode != "in_page":
@@ -766,8 +813,9 @@ class OrderScheduler:
             else:
                 lead_reason = "missing_or_stale"
 
+        bias_ms = int(self.settings.open_target_bias_ms)
         click_moment = (
-            center_at - timedelta(milliseconds=lead_ms) if lead_ms > 0 else center_at
+            center_at - timedelta(milliseconds=lead_ms) + timedelta(milliseconds=bias_ms)
         )
         if edge is None:
             return OpenClickPlan(
@@ -789,6 +837,7 @@ class OrderScheduler:
                 lead_reason=lead_reason,
                 lead_estimator=lead_estimator,
                 lead_one_way_ms=lead_one_way_ms,
+                target_bias_ms=bias_ms,
             )
 
         one_way_ms = edge.rtt_ms / 2.0
@@ -813,6 +862,7 @@ class OrderScheduler:
             lead_reason=lead_reason,
             lead_estimator=lead_estimator,
             lead_one_way_ms=lead_one_way_ms,
+            target_bias_ms=bias_ms,
         )
 
     async def _run_precheck_if_needed(self, order: OrderRecord) -> None:
@@ -889,7 +939,7 @@ class OrderScheduler:
         for timing in timings:
             try:
                 details = asdict(timing)
-                details["timestamp_kind"] = "playwright_call_not_network_send"
+                details["timestamp_kind"] = timing.timestamp_kind
                 poll_ms = timing.phase_ms.get("outcome_poll", 0.0)
                 details["outcome_poll_overrun_ms"] = round(
                     max(0.0, poll_ms - timing.confirm_wait_ms), 3
@@ -1028,15 +1078,18 @@ class OrderScheduler:
                     )
                 return
 
-            async with self.browser.page_lease(
-                storage_state_path=state_path, close_immediately=True
-            ) as page:
+            async with (
+                self.browser.page_lease(
+                    storage_state_path=state_path, close_immediately=True
+                ) as page,
+                contextlib.AsyncExitStack() as direct_stack,
+            ):
                 try:
                     async with self._user_nav_lock(uid):
                         if self._stop_event.is_set():
                             return
                         if (
-                            self.settings.open_click_mode == "in_page_fetch"
+                            self.settings.open_click_mode in ("in_page_fetch", "direct_http")
                             and not effective_dry_run
                             and callable(getattr(self.adapter, "install_order_capture_hook", None))
                         ):
@@ -1084,7 +1137,7 @@ class OrderScheduler:
 
                 if (
                     not effective_dry_run
-                    and self.settings.open_click_mode == "in_page_fetch"
+                    and self.settings.open_click_mode in ("in_page_fetch", "direct_http")
                     and callable(getattr(self.adapter, "capture_order_fetch_template", None))
                 ):
                     cap = await self.adapter.capture_order_fetch_template(page, order, prepared)
@@ -1160,10 +1213,19 @@ class OrderScheduler:
                 effective_interval_ms = max(
                     order.retry_interval_ms, self.settings.min_symbol_order_interval_ms
                 )
+                has_captured_template = callable(
+                    getattr(self.adapter, "has_order_fetch_template", None)
+                ) and bool(self.adapter.has_order_fetch_template(page, order))
+                lead_needed_for_mode = self.settings.open_click_mode in (
+                    "in_page",
+                    "in_page_fetch",
+                ) or (
+                    self.settings.open_click_mode == "direct_http" and not has_captured_template
+                )
                 if (
                     self.settings.open_click_lead_enabled
                     and not effective_dry_run
-                    and self.settings.open_click_mode in ("in_page", "in_page_fetch")
+                    and lead_needed_for_mode
                     and prepared is not None
                     and prepared.outcome_ready
                     and callable(getattr(self.adapter, "measure_click_to_send", None))
@@ -1560,12 +1622,123 @@ class OrderScheduler:
                 st_url = resolve_broker_server_time_url(
                     self.settings.broker_base_url, self.settings.broker_server_time_url
                 )
+                fetch_ready = (
+                    not effective_dry_run
+                    and self.settings.open_click_mode in ("in_page_fetch", "direct_http")
+                    and callable(getattr(self.adapter, "has_order_fetch_template", None))
+                    and bool(self.adapter.has_order_fetch_template(page, order))
+                )
+                direct_http_client: httpx.AsyncClient | None = None
+                direct_http_ready = False
+                direct_http_fallback_reason: str | None = None
+                if (
+                    not effective_dry_run
+                    and self.settings.open_click_mode == "direct_http"
+                    and fetch_ready
+                ):
+                    direct_http_client = self._build_direct_http_client()
+                    direct_stack.push_async_callback(direct_http_client.aclose)
+                    direct_http_ready = True
+
+                def _record_oms_probe_result(
+                    oms_res: OmsClockProbeResult,
+                    *,
+                    open_key: str,
+                    need_clock_sync: bool,
+                    transport: str,
+                ) -> None:
+                    if (
+                        need_clock_sync
+                        and oms_res.ok
+                        and oms_res.offset_ms is not None
+                        and oms_res.rtt_ms is not None
+                        and oms_res.rtt_ms > 0
+                    ):
+                        sampled_at = now_tehran()
+                        self._open_edges[open_key] = OpenEdgeAverage(
+                            sampled_at=sampled_at,
+                            offset_ms=oms_res.offset_ms,
+                            rtt_ms=oms_res.rtt_ms,
+                            source="oms-server-time",
+                        )
+                        self.ledger.set_broker_clock_status(
+                            BrokerClockStatus(
+                                offset_ms=oms_res.offset_ms,
+                                rtt_ms=oms_res.rtt_ms,
+                                source="oms-server-time",
+                                checked_at=sampled_at.isoformat(),
+                                warning=None,
+                            )
+                        )
+                        self.ledger.add_audit_log(
+                            "open_oms_clock_ready",
+                            user_id=uid,
+                            order_key=okey,
+                            level="INFO",
+                            details={
+                                "open_at": open_key,
+                                "sampled_at": sampled_at.isoformat(),
+                                "source": "oms-server-time",
+                                "transport": transport,
+                                "offset_ms": oms_res.offset_ms,
+                                "rtt_ms": oms_res.rtt_ms,
+                                "one_way_ms": round(oms_res.rtt_ms / 2.0, 2),
+                                "auth_header_used": oms_res.auth_header_used,
+                                "probes_attempted": oms_res.probes_attempted,
+                                "probes_valid": oms_res.probes_valid,
+                                "probes_kept": oms_res.probes_kept,
+                                "probes_dropped": oms_res.probes_dropped,
+                                "samples": list(oms_res.samples),
+                            },
+                        )
+                    elif oms_res.ok:
+                        self.ledger.add_audit_log(
+                            "open_oms_keepalive_ok",
+                            user_id=uid,
+                            order_key=okey,
+                            level="INFO",
+                            details={
+                                "open_at": open_key,
+                                "transport": transport,
+                                "offset_ms": oms_res.offset_ms,
+                                "rtt_ms": oms_res.rtt_ms,
+                                "auth_header_used": oms_res.auth_header_used,
+                                "samples": list(oms_res.samples),
+                            },
+                        )
+                    else:
+                        self.ledger.add_audit_log(
+                            "open_oms_clock_unavailable",
+                            user_id=uid,
+                            order_key=okey,
+                            level="WARNING",
+                            details={
+                                "open_at": open_key,
+                                "transport": transport,
+                                "keepalive_only": not need_clock_sync,
+                                "reason": oms_res.reason,
+                                "auth_header_used": oms_res.auth_header_used,
+                                "probes_attempted": oms_res.probes_attempted,
+                                "probes_valid": oms_res.probes_valid,
+                                "probes_kept": oms_res.probes_kept,
+                                "probes_dropped": oms_res.probes_dropped,
+                                "samples": list(oms_res.samples),
+                            },
+                        )
+
+                can_direct_probe = (
+                    direct_http_ready
+                    and direct_http_client is not None
+                    and callable(getattr(self.adapter, "probe_direct_http_oms_clock", None))
+                )
+                can_in_page_probe = callable(
+                    getattr(self.adapter, "probe_in_page_oms_clock", None)
+                ) and callable(getattr(page, "evaluate", None))
                 if (
                     not effective_dry_run
                     and self.settings.broker_clock_sync_enabled
                     and st_url is not None
-                    and callable(getattr(self.adapter, "probe_in_page_oms_clock", None))
-                    and callable(getattr(page, "evaluate", None))
+                    and (can_direct_probe or can_in_page_probe)
                 ):
                     base_center = self._resolve_effective_target(target_dt)[0]
                     comp_buffer_s = (
@@ -1592,89 +1765,50 @@ class OrderScheduler:
                     ):
                         open_key = target_dt.isoformat()
                         oms_pair_key = (open_key, uid)
-                        async with self._oms_probe_lock(open_key, uid):
-                            if oms_pair_key not in self._open_oms_probed:
-                                self._open_oms_probed.add(oms_pair_key)
+                        if can_direct_probe and direct_http_client is not None:
+                            probe_headers: dict[str, str] = {}
+                            if callable(getattr(self.adapter, "build_direct_http_headers", None)):
+                                probe_headers = await self.adapter.build_direct_http_headers(
+                                    page,
+                                    st_url,
+                                    user_agent=self.settings.playwright_user_agent,
+                                )
+                            async with self._oms_probe_lock(open_key, uid):
+                                first_for_open = oms_pair_key not in self._open_oms_probed
+                                if first_for_open:
+                                    self._open_oms_probed.add(oms_pair_key)
                                 existing_edge = self._fresh_open_edge(target_dt)
-                                need_clock_sync = (
+                                need_clock_sync = first_for_open and (
                                     existing_edge is None
                                     or existing_edge.source != "oms-server-time"
                                 )
                                 remain_s = (oms_deadline_dt - now_tehran()).total_seconds()
                                 if remain_s >= 0.5:
-                                    async with self._user_nav_lock(uid):
-                                        oms_res: OmsClockProbeResult = (
-                                            await self.adapter.probe_in_page_oms_clock(
-                                                page,
-                                                st_url,
-                                                probe_count=(
-                                                    OPEN_OMS_PROBE_COUNT if need_clock_sync else 1
-                                                ),
-                                                warmup=need_clock_sync,
-                                                interval_ms=OPEN_OMS_PROBE_INTERVAL_MS,
-                                                timeout_s=min(2.5, max(0.3, remain_s - 0.1)),
-                                            )
+                                    oms_res: OmsClockProbeResult = (
+                                        await self.adapter.probe_direct_http_oms_clock(
+                                            direct_http_client,
+                                            st_url,
+                                            headers=probe_headers,
+                                            probe_count=(
+                                                OPEN_OMS_PROBE_COUNT if need_clock_sync else 1
+                                            ),
+                                            warmup=need_clock_sync,
+                                            interval_ms=OPEN_OMS_PROBE_INTERVAL_MS,
+                                            timeout_s=min(2.5, max(0.3, remain_s - 0.1)),
                                         )
-                                    if (
-                                        need_clock_sync
-                                        and oms_res.ok
-                                        and oms_res.offset_ms is not None
-                                        and oms_res.rtt_ms is not None
-                                        and oms_res.rtt_ms > 0
-                                    ):
-                                        sampled_at = now_tehran()
-                                        self._open_edges[open_key] = OpenEdgeAverage(
-                                            sampled_at=sampled_at,
-                                            offset_ms=oms_res.offset_ms,
-                                            rtt_ms=oms_res.rtt_ms,
-                                            source="oms-server-time",
-                                        )
-                                        self.ledger.set_broker_clock_status(
-                                            BrokerClockStatus(
-                                                offset_ms=oms_res.offset_ms,
-                                                rtt_ms=oms_res.rtt_ms,
-                                                source="oms-server-time",
-                                                checked_at=sampled_at.isoformat(),
-                                                warning=None,
-                                            )
-                                        )
-                                        self.ledger.add_audit_log(
-                                            "open_oms_clock_ready",
-                                            user_id=uid,
-                                            order_key=okey,
-                                            level="INFO",
-                                            details={
-                                                "open_at": open_key,
-                                                "sampled_at": sampled_at.isoformat(),
-                                                "source": "oms-server-time",
-                                                "offset_ms": oms_res.offset_ms,
-                                                "rtt_ms": oms_res.rtt_ms,
-                                                "one_way_ms": round(oms_res.rtt_ms / 2.0, 2),
-                                                "auth_header_used": oms_res.auth_header_used,
-                                                "probes_attempted": oms_res.probes_attempted,
-                                                "probes_valid": oms_res.probes_valid,
-                                                "probes_kept": oms_res.probes_kept,
-                                                "probes_dropped": oms_res.probes_dropped,
-                                                "samples": list(oms_res.samples),
-                                            },
-                                        )
-                                    elif not need_clock_sync and oms_res.ok:
-                                        self.ledger.add_audit_log(
-                                            "open_oms_keepalive_ok",
-                                            user_id=uid,
-                                            order_key=okey,
-                                            level="INFO",
-                                            details={
-                                                "open_at": open_key,
-                                                "offset_ms": oms_res.offset_ms,
-                                                "rtt_ms": oms_res.rtt_ms,
-                                                "auth_header_used": oms_res.auth_header_used,
-                                                "samples": list(oms_res.samples),
-                                            },
+                                    )
+                                    if oms_res.ok:
+                                        _record_oms_probe_result(
+                                            oms_res,
+                                            open_key=open_key,
+                                            need_clock_sync=need_clock_sync,
+                                            transport="direct_http",
                                         )
                                     else:
+                                        direct_http_ready = False
+                                        direct_http_fallback_reason = "direct_http_warmup_failed"
                                         self.ledger.add_audit_log(
-                                            "open_oms_clock_unavailable",
+                                            "direct_http_warmup_unavailable",
                                             user_id=uid,
                                             order_key=okey,
                                             level="WARNING",
@@ -1690,33 +1824,86 @@ class OrderScheduler:
                                                 "samples": list(oms_res.samples),
                                             },
                                         )
+                                        with contextlib.suppress(Exception):
+                                            await direct_http_client.aclose()
+                                        direct_http_client = None
+                                        remain_s = (oms_deadline_dt - now_tehran()).total_seconds()
+                                        if remain_s >= 0.5 and can_in_page_probe:
+                                            async with self._user_nav_lock(uid):
+                                                fallback_res: OmsClockProbeResult = (
+                                                    await self.adapter.probe_in_page_oms_clock(
+                                                        page,
+                                                        st_url,
+                                                        probe_count=(
+                                                            OPEN_OMS_PROBE_COUNT
+                                                            if need_clock_sync
+                                                            else 1
+                                                        ),
+                                                        warmup=need_clock_sync,
+                                                        interval_ms=OPEN_OMS_PROBE_INTERVAL_MS,
+                                                        timeout_s=min(
+                                                            2.5, max(0.3, remain_s - 0.1)
+                                                        ),
+                                                    )
+                                                )
+                                            _record_oms_probe_result(
+                                                fallback_res,
+                                                open_key=open_key,
+                                                need_clock_sync=need_clock_sync,
+                                                transport="in_page",
+                                            )
+                        elif can_in_page_probe:
+                            async with self._oms_probe_lock(open_key, uid):
+                                if oms_pair_key not in self._open_oms_probed:
+                                    self._open_oms_probed.add(oms_pair_key)
+                                    existing_edge = self._fresh_open_edge(target_dt)
+                                    need_clock_sync = (
+                                        existing_edge is None
+                                        or existing_edge.source != "oms-server-time"
+                                    )
+                                    remain_s = (oms_deadline_dt - now_tehran()).total_seconds()
+                                    if remain_s >= 0.5:
+                                        async with self._user_nav_lock(uid):
+                                            oms_res = await self.adapter.probe_in_page_oms_clock(
+                                                page,
+                                                st_url,
+                                                probe_count=(
+                                                    OPEN_OMS_PROBE_COUNT if need_clock_sync else 1
+                                                ),
+                                                warmup=need_clock_sync,
+                                                interval_ms=OPEN_OMS_PROBE_INTERVAL_MS,
+                                                timeout_s=min(2.5, max(0.3, remain_s - 0.1)),
+                                            )
+                                        _record_oms_probe_result(
+                                            oms_res,
+                                            open_key=open_key,
+                                            need_clock_sync=need_clock_sync,
+                                            transport="in_page",
+                                        )
 
                 compensation_details: dict = {}
                 effective_target_dt, applied_offset_ms = self._resolve_effective_target(
                     target_dt, compensation_details
-                )
-                fetch_ready = (
-                    not effective_dry_run
-                    and self.settings.open_click_mode == "in_page_fetch"
-                    and callable(getattr(self.adapter, "has_order_fetch_template", None))
-                    and bool(self.adapter.has_order_fetch_template(page, order))
                 )
                 click_plan = self._plan_open_clicks(
                     target_dt,
                     retry_max_attempts=order.retry_max_attempts,
                     user_id=uid,
                     fetch_template_ready=fetch_ready,
+                    direct_http_ready=(direct_http_ready and direct_http_client is not None),
+                    direct_http_fallback_reason=direct_http_fallback_reason,
                 )
                 arm_in_page = (not effective_dry_run) and click_plan.mode in (
                     "in_page",
                     "in_page_fetch",
+                    "direct_http",
                 )
                 # Claim and the gate run before the click so they do not delay
-                # in-page dispatch.
+                # in-page or direct_http dispatch.
                 dispatch_at = (
                     click_plan.click_at[0] - timedelta(milliseconds=OPEN_CLICK_ARM_LEAD_MS)
                     if arm_in_page
-                    else effective_target_dt
+                    else (effective_target_dt if effective_dry_run else click_plan.click_at[0])
                 )
 
                 def _apply_plan_warnings(plan: OpenClickPlan) -> None:
@@ -1748,6 +1935,19 @@ class OrderScheduler:
                             "Click-to-send lead %.2f ms applied for %s with "
                             "retry_max_attempts=%s; early 8701 rejection cannot retry",
                             plan.lead_ms,
+                            okey,
+                            order.retry_max_attempts,
+                        )
+                    if (
+                        not effective_dry_run
+                        and plan.target_bias_ms < 0
+                        and order.retry_max_attempts < 2
+                    ):
+                        warnings.append("open_target_bias_with_single_attempt")
+                        logger.warning(
+                            "Negative open_target_bias_ms=%d ms applied for %s with "
+                            "retry_max_attempts=%s; early 8701 rejection cannot retry",
+                            plan.target_bias_ms,
                             okey,
                             order.retry_max_attempts,
                         )
@@ -1818,6 +2018,13 @@ class OrderScheduler:
                 }
                 if not effective_dry_run and click_plan.mode == "in_page_fetch":
                     exec_kwargs["use_direct_fetch"] = True
+                elif (
+                    not effective_dry_run
+                    and click_plan.mode == "direct_http"
+                    and direct_http_client is not None
+                ):
+                    exec_kwargs["direct_http_client"] = direct_http_client
+                    exec_kwargs["direct_http_user_agent"] = self.settings.playwright_user_agent
                 outcome = await self.adapter.execute_prepared_order(
                     page,
                     latest,
@@ -1965,6 +2172,9 @@ class OrderScheduler:
                             "open_click_lead_one_way_ms": (
                                 0.0 if effective_dry_run else click_plan.lead_one_way_ms
                             ),
+                            "open_target_bias_ms": (
+                                0 if effective_dry_run else click_plan.target_bias_ms
+                            ),
                             "planned_click_at": (
                                 planned_click_dt.isoformat()
                                 if planned_click_dt is not None
@@ -2015,7 +2225,11 @@ class OrderScheduler:
                             "reason": outcome.attempt_timings[-1].reason
                             if outcome.attempt_timings
                             else "dry_run_or_no_diagnostics",
-                            "timestamp_kind": "playwright_call_not_network_send",
+                            "timestamp_kind": (
+                                "direct_http_request"
+                                if summary_open_mode == "direct_http"
+                                else "playwright_call_not_network_send"
+                            ),
                         },
                     )
                 level = "INFO" if outcome.status in ("SUBMITTED", "DRY_RUN_DONE") else "ERROR"

@@ -220,6 +220,7 @@ def test_settings_open_click_mode_defaults_and_normalization(
     assert Settings().open_click_mode == "in_page"
     assert Settings(open_click_mode="  SINGLE ").open_click_mode == "single"
     assert Settings(open_click_mode="  IN_PAGE_FETCH ").open_click_mode == "in_page_fetch"
+    assert Settings(open_click_mode="  DIRECT_HTTP ").open_click_mode == "direct_http"
     assert Settings(open_click_mode="   ").open_click_mode == "in_page"
     assert Settings.model_validate({"open_click_mode": None}).open_click_mode == "in_page"
     with caplog.at_level("WARNING"):
@@ -235,6 +236,7 @@ def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.Monkey
     monkeypatch.delenv("OPEN_CLICK_LEAD_ENABLED", raising=False)
     monkeypatch.delenv("OPEN_CLICK_LEAD_ESTIMATOR", raising=False)
     monkeypatch.delenv("OPEN_CLICK_LEAD_INCLUDE_ONE_WAY", raising=False)
+    monkeypatch.delenv("OPEN_TARGET_BIAS_MS", raising=False)
     defaults = Settings()
     assert defaults.open_click_lead_enabled is False
     assert defaults.open_click_lead_probes == 3
@@ -243,6 +245,7 @@ def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.Monkey
     assert defaults.open_click_lead_guard_s == 15
     assert defaults.open_click_lead_estimator == "min"
     assert defaults.open_click_lead_include_one_way is False
+    assert defaults.open_target_bias_ms == 0
 
     assert Settings(open_click_lead_estimator="  MEDIAN ").open_click_lead_estimator == "median"
     assert Settings(open_click_lead_estimator="  ").open_click_lead_estimator == "min"
@@ -260,4 +263,15 @@ def test_settings_open_click_lead_defaults_and_bounds(monkeypatch: pytest.Monkey
         Settings(open_click_lead_guard_s=2)
     with pytest.raises(ValidationError):
         Settings(open_click_lead_estimator="mean")
+
+
+def test_settings_open_target_bias_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPEN_TARGET_BIAS_MS", raising=False)
+    assert Settings().open_target_bias_ms == 0
+    for valid in (-200, -15, -1, 0, 200):
+        assert Settings(open_target_bias_ms=valid).open_target_bias_ms == valid
+    for invalid in (-201, 201):
+        with pytest.raises(ValidationError):
+            Settings(open_target_bias_ms=invalid)
+
 

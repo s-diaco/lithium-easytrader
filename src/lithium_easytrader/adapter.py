@@ -13,11 +13,12 @@ from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+import httpx
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page
 
@@ -1017,6 +1018,117 @@ def _parse_oms_server_time_payload(
     return result
 
 
+def _summarize_oms_clock_samples(
+    sanitized: list[dict[str, object]],
+    *,
+    keepalive_only: bool,
+    auth_used: bool,
+    warmup: bool,
+    total_count: int,
+    first_error: str | None,
+) -> OmsClockProbeResult:
+    """Filter and average sanitized OMS server-time probe entries."""
+    if keepalive_only:
+        first = sanitized[0] if sanitized else None
+        if (
+            first is not None
+            and first.get("status") == 200
+            and isinstance(first.get("rtt_ms"), (int, float))
+            and float(first["rtt_ms"]) > 0
+        ):
+            off_raw = first.get("offset_ms")
+            off_num = float(off_raw) if isinstance(off_raw, (int, float)) else None
+            return OmsClockProbeResult(
+                ok=True,
+                keepalive_only=True,
+                auth_header_used=auth_used,
+                offset_ms=off_num,
+                rtt_ms=float(first["rtt_ms"]),
+                probes_attempted=1,
+                probes_valid=1,
+                samples=tuple(sanitized),
+            )
+        return OmsClockProbeResult(
+            ok=False,
+            keepalive_only=True,
+            auth_header_used=auth_used,
+            probes_attempted=1,
+            probes_valid=0,
+            samples=tuple(sanitized),
+            reason=first_error or "keepalive_failed",
+        )
+
+    readings: list[tuple[float, float]] = []
+    for entry in sanitized:
+        if warmup and int(entry["index"]) == 0:
+            continue
+        off_raw = entry.get("offset_ms")
+        rtt_raw = entry.get("rtt_ms")
+        if (
+            entry.get("status") == 200
+            and isinstance(off_raw, (int, float))
+            and isinstance(rtt_raw, (int, float))
+            and float(rtt_raw) > 0
+        ):
+            readings.append((float(off_raw), float(rtt_raw)))
+
+    kept = filter_edge_samples(readings)
+    averaged = average_edge_samples(readings)
+    if averaged is None or len(kept) < 2:
+        return OmsClockProbeResult(
+            ok=False,
+            keepalive_only=False,
+            auth_header_used=auth_used,
+            probes_attempted=len(sanitized) or total_count,
+            probes_valid=len(readings),
+            probes_kept=len(kept),
+            probes_dropped=max(0, len(readings) - len(kept)),
+            samples=tuple(sanitized),
+            reason=first_error or "insufficient_warm_samples",
+        )
+    return OmsClockProbeResult(
+        ok=True,
+        keepalive_only=False,
+        auth_header_used=auth_used,
+        offset_ms=round(averaged[0], 2),
+        rtt_ms=round(averaged[1], 2),
+        probes_attempted=len(sanitized) or total_count,
+        probes_valid=len(readings),
+        probes_kept=len(kept),
+        probes_dropped=len(readings) - len(kept),
+        samples=tuple(sanitized),
+    )
+
+
+def _prepare_direct_body(raw_body: str, create_dt_literal: str | None) -> bytes:
+    """Refresh captured UTC createDateTime literal if present and encode UTF-8 bytes."""
+    body = raw_body
+    if create_dt_literal and create_dt_literal in body:
+        now_utc = datetime.now(UTC)
+        iso_ms = now_utc.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now_utc.microsecond // 1000:03d}Z"
+        body = body.replace(create_dt_literal, iso_ms, 1)
+    return body.encode("utf-8")
+
+
+async def _wait_until_direct_target(target_dt: datetime) -> None:
+    """Cooperatively sleep until T-5ms, then run a bounded spin up to 12ms."""
+    spin_lead_ms = 5.0
+    max_spin_ms = 12.0
+    for _ in range(12):
+        rem_ms = (target_dt - now_tehran()).total_seconds() * 1000.0
+        if rem_ms <= spin_lead_ms:
+            break
+        await asyncio.sleep((rem_ms - spin_lead_ms) / 1000.0)
+    rem_ms = (target_dt - now_tehran()).total_seconds() * 1000.0
+    if rem_ms <= 0:
+        return
+    target_mono = time.perf_counter() + rem_ms / 1000.0
+    spin_deadline = time.perf_counter() + max_spin_ms / 1000.0
+    while time.perf_counter() < spin_deadline:
+        if time.perf_counter() >= target_mono and now_tehran() >= target_dt:
+            break
+
+
 @dataclass(frozen=True, slots=True)
 class _ApiOutcomeEntry:
     seq: int
@@ -1240,6 +1352,71 @@ class EasyTraderAdapter:
     def has_order_fetch_template(self, page: Page, order: OrderRecord) -> bool:
         """Return True when a verified, matching in-memory direct-fetch template is ready."""
         return self._build_order_fetch_request(page, order) is not None
+
+    async def build_direct_http_headers(
+        self,
+        page: Page,
+        target_url: str,
+        *,
+        base_headers: dict[str, str] | None = None,
+        user_agent: str = "",
+    ) -> dict[str, str]:
+        """Build ephemeral in-memory headers including matching-URL cookies for direct HTTP."""
+        headers: dict[str, str] = (
+            dict(base_headers) if base_headers is not None else {"Accept": "application/json"}
+        )
+        fresher_auth = self._get_page_auth_header(page, target_url)
+        if fresher_auth:
+            headers["Authorization"] = fresher_auth
+        page_origin = _origin_key(str(getattr(page, "url", "") or ""))
+        if page_origin:
+            headers["Origin"] = page_origin
+            headers["Referer"] = f"{page_origin}/"
+        cleaned_ua = user_agent.strip()
+        if cleaned_ua:
+            headers["User-Agent"] = cleaned_ua
+        ctx = getattr(page, "context", None)
+        cookies_fn = getattr(ctx, "cookies", None) if ctx is not None else None
+        if callable(cookies_fn):
+            with suppress(Exception):
+                raw_cookies = cookies_fn([target_url])
+                cookies = await raw_cookies if inspect.isawaitable(raw_cookies) else raw_cookies
+                if isinstance(cookies, list):
+                    pairs: list[str] = []
+                    for item in cookies:
+                        if not isinstance(item, dict):
+                            continue
+                        name = str(item.get("name") or "").strip()
+                        val = item.get("value")
+                        if name and isinstance(val, str):
+                            pairs.append(f"{name}={val}")
+                    if pairs:
+                        headers["Cookie"] = "; ".join(pairs)
+        return headers
+
+    async def build_direct_http_order_request(
+        self,
+        page: Page,
+        order: OrderRecord,
+        *,
+        user_agent: str = "",
+    ) -> dict[str, object] | None:
+        """Build ephemeral in-memory direct HTTP POST payload and headers from cached template."""
+        base = self._build_order_fetch_request(page, order)
+        if base is None:
+            return None
+        headers = await self.build_direct_http_headers(
+            page,
+            str(base["url"]),
+            base_headers=dict(base["headers"]),  # type: ignore[arg-type]
+            user_agent=user_agent,
+        )
+        return {
+            "url": base["url"],
+            "headers": headers,
+            "body": base["body"],
+            "createDateTimeLiteral": base["createDateTimeLiteral"],
+        }
 
     async def install_order_capture_hook(self, page: Page) -> bool:
         """Install pre-network fetch/XHR template capture hook before navigating."""
@@ -2466,75 +2643,120 @@ class EasyTraderAdapter:
                     first_error = err_clean
             sanitized.append(entry)
 
-        if keepalive_only:
-            first = sanitized[0] if sanitized else None
-            if (
-                first is not None
-                and first.get("status") == 200
-                and isinstance(first.get("rtt_ms"), (int, float))
-                and float(first["rtt_ms"]) > 0
-            ):
-                off_raw = first.get("offset_ms")
-                off_num = float(off_raw) if isinstance(off_raw, (int, float)) else None
-                return OmsClockProbeResult(
-                    ok=True,
-                    keepalive_only=True,
-                    auth_header_used=auth_used,
-                    offset_ms=off_num,
-                    rtt_ms=float(first["rtt_ms"]),
-                    probes_attempted=1,
-                    probes_valid=1,
-                    samples=tuple(sanitized),
-                )
+        return _summarize_oms_clock_samples(
+            sanitized,
+            keepalive_only=keepalive_only,
+            auth_used=auth_used,
+            warmup=warmup,
+            total_count=total_count,
+            first_error=first_error,
+        )
+
+    async def probe_direct_http_oms_clock(
+        self,
+        client: httpx.AsyncClient,
+        server_time_url: str,
+        *,
+        headers: dict[str, str],
+        probe_count: int = 4,
+        warmup: bool = True,
+        interval_ms: int = 60,
+        timeout_s: float = 2.5,
+    ) -> OmsClockProbeResult:
+        """Run warm keep-alive GET /server-time probes directly over an httpx.AsyncClient."""
+        clean_url = server_time_url.strip().rstrip("/")
+        if not clean_url:
+            return OmsClockProbeResult(ok=False, reason="server_time_url_empty")
+
+        get_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower() != "content-type" and isinstance(v, str) and v.strip()
+        }
+        if not any(k.lower() == "accept" for k in get_headers):
+            get_headers["Accept"] = "application/json"
+        auth_used = any(
+            k.lower() == "authorization" and bool(v.strip()) for k, v in get_headers.items()
+        )
+        keepalive_only = (not warmup) and probe_count <= 1
+        total_count = 1 if keepalive_only else (1 if warmup else 0) + max(2, probe_count)
+        per_req_timeout_s = max(0.2, timeout_s)
+        sanitized: list[dict[str, object]] = []
+        first_error: str | None = None
+        try:
+            async with asyncio.timeout(max(0.2, timeout_s)):
+                for idx in range(total_count):
+                    if idx > 0 and interval_ms > 0:
+                        await asyncio.sleep(interval_ms / 1000.0)
+                    t0_wall = time.time() * 1000.0
+                    t0_mono = time.perf_counter()
+                    status_val: int | None = None
+                    rtt_val: float | None = None
+                    off_val: float | None = None
+                    err_clean: str | None = None
+                    fatal = False
+                    try:
+                        resp = await client.get(
+                            f"{clean_url}/{int(t0_wall)}",
+                            headers=get_headers,
+                            timeout=per_req_timeout_s,
+                        )
+                        rtt_val = round((time.perf_counter() - t0_mono) * 1000.0, 2)
+                        status_val = int(resp.status_code)
+                        if 200 <= status_val < 300:
+                            payload = resp.json()
+                            raw_ts = (
+                                payload.get("serverTimestamp")
+                                if isinstance(payload, dict)
+                                else None
+                            )
+                            if (
+                                isinstance(raw_ts, (int, float))
+                                and not isinstance(raw_ts, bool)
+                                and math.isfinite(float(raw_ts))
+                                and float(raw_ts) > 1_500_000_000_000
+                            ):
+                                off_val = round(float(raw_ts) - (t0_wall + rtt_val / 2.0), 2)
+                            else:
+                                err_clean = "invalid_server_timestamp"
+                        else:
+                            err_clean = f"http_{status_val}"
+                            if status_val in (401, 403, 404):
+                                fatal = True
+                    except Exception as exc:
+                        rtt_val = round((time.perf_counter() - t0_mono) * 1000.0, 2)
+                        err_clean = type(exc).__name__
+                        fatal = True
+                    entry: dict[str, object] = {
+                        "index": idx,
+                        "status": status_val,
+                        "rtt_ms": rtt_val,
+                        "offset_ms": off_val,
+                    }
+                    if err_clean:
+                        entry["error"] = err_clean[:120]
+                        if first_error is None:
+                            first_error = err_clean[:120]
+                    sanitized.append(entry)
+                    if fatal:
+                        break
+        except TimeoutError:
             return OmsClockProbeResult(
                 ok=False,
-                keepalive_only=True,
-                auth_header_used=auth_used,
-                probes_attempted=1,
-                probes_valid=0,
-                samples=tuple(sanitized),
-                reason=first_error or "keepalive_failed",
-            )
-
-        readings: list[tuple[float, float]] = []
-        for entry in sanitized:
-            if warmup and int(entry["index"]) == 0:
-                continue
-            off_raw = entry.get("offset_ms")
-            rtt_raw = entry.get("rtt_ms")
-            if (
-                entry.get("status") == 200
-                and isinstance(off_raw, (int, float))
-                and isinstance(rtt_raw, (int, float))
-                and float(rtt_raw) > 0
-            ):
-                readings.append((float(off_raw), float(rtt_raw)))
-
-        kept = filter_edge_samples(readings)
-        averaged = average_edge_samples(readings)
-        if averaged is None or len(kept) < 2:
-            return OmsClockProbeResult(
-                ok=False,
-                keepalive_only=False,
+                keepalive_only=keepalive_only,
                 auth_header_used=auth_used,
                 probes_attempted=len(sanitized) or total_count,
-                probes_valid=len(readings),
-                probes_kept=len(kept),
-                probes_dropped=max(0, len(readings) - len(kept)),
                 samples=tuple(sanitized),
-                reason=first_error or "insufficient_warm_samples",
+                reason="timeout",
             )
-        return OmsClockProbeResult(
-            ok=True,
-            keepalive_only=False,
-            auth_header_used=auth_used,
-            offset_ms=round(averaged[0], 2),
-            rtt_ms=round(averaged[1], 2),
-            probes_attempted=len(sanitized) or total_count,
-            probes_valid=len(readings),
-            probes_kept=len(kept),
-            probes_dropped=len(readings) - len(kept),
-            samples=tuple(sanitized),
+
+        return _summarize_oms_clock_samples(
+            sanitized,
+            keepalive_only=keepalive_only,
+            auth_used=auth_used,
+            warmup=warmup,
+            total_count=total_count,
+            first_error=first_error,
         )
 
     async def measure_click_to_send(
@@ -3183,6 +3405,354 @@ class EasyTraderAdapter:
             return "UNKNOWN", seen_weak_err, ""
         return "UNKNOWN", "", ""
 
+    async def _execute_direct_http_order(
+        self,
+        page: Page,
+        order: OrderRecord,
+        *,
+        client: httpx.AsyncClient,
+        direct_req: dict[str, object],
+        retry_max_attempts: int,
+        retry_window_ms: int,
+        retry_interval_ms: int,
+        acquire_submit_slot: Callable[[], AbstractAsyncContextManager[None]] | None,
+        should_continue: Callable[[], Awaitable[bool]] | None,
+        on_retry_rejection: Callable[[int, str], Awaitable[None]] | None,
+        first_dispatch_guard: Callable[[], Awaitable[bool]] | None,
+        initial_click_at: datetime | None,
+        trace: _ExecutionTrace,
+        http_events: list[dict[str, object]],
+    ) -> SubmitOutcome:
+        """Dispatch POST /core/api/v2/order directly from Python over a warm httpx socket."""
+        url = str(direct_req["url"])
+        parsed_url = urlparse(url)
+        raw_body = str(direct_req["body"])
+        raw_dt_lit = direct_req.get("createDateTimeLiteral")
+        create_dt_lit = raw_dt_lit if isinstance(raw_dt_lit, str) and raw_dt_lit else None
+        base_headers: dict[str, str] = dict(direct_req["headers"])  # type: ignore[arg-type]
+
+        slot_factory = acquire_submit_slot or _noop_slot
+        max_attempts = max(1, retry_max_attempts)
+        post_timeout_s = max(self.selectors.confirm_wait_ms / 1000.0, 5.0)
+        retry_deadline = time.perf_counter() + retry_window_ms / 1000.0
+        last_fire_mono: float | None = None
+        last_err_detail = ""
+        clicks_sent = 0
+
+        async def capture(prefix: str) -> str | None:
+            if page is None or not callable(getattr(page, "screenshot", None)):
+                return None
+            with suppress(Exception):
+                if not trace.attempts:
+                    return await self._capture_screenshot(page, prefix)
+                with _timed_phase(trace.attempts[-1], "screenshot"):
+                    return await self._capture_screenshot(page, prefix)
+            return None
+
+        for attempt in range(1, max_attempts + 1):
+            timing = AttemptTiming(
+                attempt=attempt,
+                started_at=now_tehran().isoformat(),
+                retry_interval_ms=retry_interval_ms,
+                retry_window_ms=retry_window_ms,
+                confirm_wait_ms=self.selectors.confirm_wait_ms,
+                timestamp_kind="direct_http_request",
+            )
+            trace.attempts.append(timing)
+
+            if attempt > 1:
+                with _timed_phase(timing, "retry_guard"):
+                    keep_going = should_continue is None or await should_continue()
+                if not keep_going:
+                    trace.attempts.pop()
+                    shot = await capture(self._order_shot_prefix(order, "aborted"))
+                    return SubmitOutcome(
+                        status="FAILED",
+                        detail=f"Retry aborted before attempt {attempt}: {last_err_detail}",
+                        screenshot_name=shot,
+                        attempts=clicks_sent,
+                    )
+                remaining_ms = (retry_deadline - time.perf_counter()) * 1000.0
+                timing.retry_window_remaining_ms = round(remaining_ms, 3)
+                if remaining_ms <= 0:
+                    timing.reason = "retry_window_expired"
+                    timing.outcome = "FAILED"
+                    timing.outcome_detected_at = now_tehran().isoformat()
+                    shot = await capture(self._order_shot_prefix(order, "failed"))
+                    return SubmitOutcome(
+                        status="FAILED",
+                        detail=last_err_detail or "retry_window_expired",
+                        screenshot_name=shot,
+                        attempts=clicks_sent,
+                    )
+                if acquire_submit_slot is None and last_fire_mono is not None:
+                    wait_s = (retry_interval_ms / 1000.0) - (time.perf_counter() - last_fire_mono)
+                    if wait_s > 0:
+                        with _timed_phase(timing, "interval_sleep"):
+                            await asyncio.sleep(wait_s)
+
+            post_task: asyncio.Task[httpx.Response] | None = None
+            call: ClickTiming | None = None
+            http_entry: dict[str, object] | None = None
+            fire_mono = 0.0
+            slot_started = time.perf_counter()
+            async with slot_factory():
+                timing.phase_ms["pacing_wait"] = timing.phase_ms.get("pacing_wait", 0.0) + round(
+                    (time.perf_counter() - slot_started) * 1000.0, 3
+                )
+                if attempt == 1:
+                    if first_dispatch_guard is not None:
+                        with _timed_phase(timing, "first_dispatch_gate"):
+                            allowed = await first_dispatch_guard()
+                    else:
+                        allowed = should_continue is None or await should_continue()
+                    if not allowed:
+                        timing.reason = (
+                            "first_dispatch_aborted"
+                            if first_dispatch_guard is not None
+                            else "dispatch_aborted"
+                        )
+                        timing.outcome = "FAILED"
+                        timing.outcome_detected_at = now_tehran().isoformat()
+                        shot = await capture(self._order_shot_prefix(order, "aborted"))
+                        return SubmitOutcome(
+                            status="FAILED",
+                            detail=timing.reason,
+                            screenshot_name=shot,
+                            attempts=0,
+                        )
+                else:
+                    allowed = should_continue is None or await should_continue()
+                    remaining_ms = (retry_deadline - time.perf_counter()) * 1000.0
+                    timing.retry_window_remaining_ms = round(remaining_ms, 3)
+                    if not allowed or remaining_ms <= 0:
+                        timing.reason = "retry_aborted" if not allowed else "retry_window_expired"
+                        timing.outcome = "FAILED"
+                        timing.outcome_detected_at = now_tehran().isoformat()
+                        shot = await capture(
+                            self._order_shot_prefix(order, "aborted" if not allowed else "failed")
+                        )
+                        return SubmitOutcome(
+                            status="FAILED",
+                            detail=(
+                                f"Retry aborted before attempt {attempt}: {last_err_detail}"
+                                if not allowed
+                                else (last_err_detail or "retry_window_expired")
+                            ),
+                            screenshot_name=shot,
+                            attempts=clicks_sent,
+                        )
+
+                req_headers = dict(base_headers)
+                fresher_auth = self._get_page_auth_header(page, url)
+                if fresher_auth:
+                    req_headers["Authorization"] = fresher_auth
+
+                if attempt == 1 and initial_click_at is not None:
+                    with _timed_phase(timing, "arm_wait"):
+                        await _wait_until_direct_target(initial_click_at)
+
+                body_bytes = _prepare_direct_body(raw_body, create_dt_lit)
+                fire_wall = now_tehran()
+                fire_mono = time.perf_counter()
+                if attempt == 1:
+                    retry_deadline = fire_mono + retry_window_ms / 1000.0
+                call = ClickTiming(
+                    started_at=fire_wall.isoformat(),
+                    started_offset_ms=round((fire_mono - trace.started_mono) * 1000.0, 3),
+                    gap_ms=(
+                        round((fire_mono - trace.previous_click_mono) * 1000.0, 3)
+                        if trace.previous_click_mono is not None
+                        else None
+                    ),
+                    dispatch_method="direct_http",
+                )
+                trace.previous_click_mono = fire_mono
+                last_fire_mono = fire_mono
+                timing.click_calls.append(call)
+                clicks_sent += 1
+                if len(http_events) < 16:
+                    http_entry = {
+                        "method": "POST",
+                        "host": parsed_url.netloc,
+                        "path": parsed_url.path,
+                        "sent_at": fire_wall.isoformat(),
+                        "sent_offset_ms": round((fire_mono - trace.started_mono) * 1000.0, 2),
+                        "status": None,
+                        "date_header": None,
+                        "received_at": None,
+                        "response_rtt_ms": None,
+                    }
+                    http_events.append(http_entry)
+                post_task = asyncio.create_task(
+                    client.post(
+                        url,
+                        content=body_bytes,
+                        headers=req_headers,
+                        timeout=post_timeout_s,
+                    )
+                )
+                # Let the event loop begin transmitting so SymbolOrderPacer stamps send time.
+                await asyncio.sleep(0)
+
+            assert post_task is not None and call is not None
+            try:
+                with _timed_phase(timing, "outcome_poll"):
+                    resp = await post_task
+            except asyncio.CancelledError:
+                if not post_task.done():
+                    post_task.cancel()
+                    with suppress(BaseException):
+                        await post_task
+                call.result = "RAISED"
+                call.completed_at = now_tehran().isoformat()
+                call.duration_ms = round((time.perf_counter() - fire_mono) * 1000.0, 3)
+                raise
+            except httpx.TimeoutException:
+                done_wall = now_tehran()
+                done_mono = time.perf_counter()
+                call.result = "RAISED"
+                call.completed_at = done_wall.isoformat()
+                call.duration_ms = round((done_mono - fire_mono) * 1000.0, 3)
+                if http_entry is not None:
+                    http_entry["request_failed"] = "timeout"
+                timing.outcome = "UNKNOWN"
+                timing.outcome_detected_at = done_wall.isoformat()
+                timing.reason = "inflight_order_post_unresolved"
+                timing.retry_stop_reason = "inflight_order_post_unresolved"
+                shot = await capture(self._order_shot_prefix(order, "unknown"))
+                return SubmitOutcome(
+                    status="UNKNOWN",
+                    detail=(
+                        "Direct HTTP order POST timed out; stopped retries to prevent duplicates. "
+                        "Check EasyTrader open orders manually."
+                    ),
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+            except Exception as exc:
+                done_wall = now_tehran()
+                done_mono = time.perf_counter()
+                fail_kind = _clean_oms_text(type(exc).__name__, limit=120) or "request_error"
+                call.result = "RAISED"
+                call.completed_at = done_wall.isoformat()
+                call.duration_ms = round((done_mono - fire_mono) * 1000.0, 3)
+                if http_entry is not None:
+                    http_entry["request_failed"] = fail_kind
+                timing.outcome = "UNKNOWN"
+                timing.outcome_detected_at = done_wall.isoformat()
+                timing.reason = "ambiguous_order_post_response"
+                timing.retry_stop_reason = "ambiguous_order_post_response"
+                shot = await capture(self._order_shot_prefix(order, "unknown"))
+                return SubmitOutcome(
+                    status="UNKNOWN",
+                    detail=(
+                        f"Direct HTTP order POST failed ({fail_kind}); stopped retries to "
+                        "prevent duplicates. Check EasyTrader open orders manually."
+                    ),
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+
+            done_wall = now_tehran()
+            done_mono = time.perf_counter()
+            rtt_ms = round((done_mono - fire_mono) * 1000.0, 2)
+            call.result = "RETURNED"
+            call.completed_at = done_wall.isoformat()
+            call.duration_ms = round((done_mono - fire_mono) * 1000.0, 3)
+            status_code = int(resp.status_code)
+            if http_entry is not None:
+                date_hdr = resp.headers.get("date")
+                http_entry["status"] = status_code
+                http_entry["date_header"] = str(date_hdr) if date_hdr is not None else None
+                http_entry["received_at"] = done_wall.isoformat()
+                http_entry["response_rtt_ms"] = rtt_ms
+
+            raw_payload: object = None
+            with suppress(Exception):
+                raw_payload = resp.json()
+            parsed = _parse_oms_order_payload(raw_payload, status_code=status_code)
+            if http_entry is not None and parsed.api_summary:
+                http_entry.update(parsed.api_summary)
+
+            observed_ms = round((done_mono - trace.started_mono) * 1000.0, 2)
+            timing.outcome_detected_at = done_wall.isoformat()
+            timing.evidence_source = "broker_api"
+            timing.matched_selector = parsed.selector
+            timing.matched_text = parsed.text[:200]
+            timing.browser_observed_ms = observed_ms
+            if parsed.status is not None:
+                timing.observed_signals = [
+                    {
+                        "status": parsed.status,
+                        "selector": parsed.selector,
+                        "text": parsed.text[:200],
+                        "observed_ms": observed_ms,
+                        "seq": attempt,
+                    }
+                ]
+
+            if parsed.status == "SUBMITTED":
+                timing.outcome = "SUBMITTED"
+                timing.reason = parsed.reason or "broker_api_accepted"
+                shot = await capture(self._order_shot_prefix(order, "submitted"))
+                return SubmitOutcome(
+                    status="SUBMITTED",
+                    detail=f"Order submitted (matched success indicator: {parsed.selector})",
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+
+            if parsed.status is None:
+                timing.outcome = "UNKNOWN"
+                timing.reason = "ambiguous_order_post_response"
+                timing.retry_stop_reason = "ambiguous_order_post_response"
+                shot = await capture(self._order_shot_prefix(order, "unknown"))
+                return SubmitOutcome(
+                    status="UNKNOWN",
+                    detail=(
+                        f"Ambiguous direct HTTP order response (HTTP {status_code}); stopped "
+                        "retries to prevent duplicates. Check EasyTrader open orders manually."
+                    ),
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+
+            timing.outcome = "FAILED"
+            timing.reason = parsed.reason or "broker_api_rejected"
+            last_err_detail = (
+                f"Broker rejected order on attempt {attempt} "
+                f"(matched error indicator: {parsed.selector})"
+            )
+            if status_code in (401, 403) or not self._is_retryable_rejection(parsed.text):
+                timing.retry_stop_reason = "non_retryable_rejection"
+                shot = await capture(self._order_shot_prefix(order, "failed"))
+                return SubmitOutcome(
+                    status="FAILED",
+                    detail=last_err_detail,
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+            if on_retry_rejection is not None:
+                with _timed_phase(timing, "rejection_callback"):
+                    await on_retry_rejection(attempt, last_err_detail)
+            if attempt >= max_attempts:
+                shot = await capture(self._order_shot_prefix(order, "failed"))
+                return SubmitOutcome(
+                    status="FAILED",
+                    detail=last_err_detail,
+                    screenshot_name=shot,
+                    attempts=clicks_sent,
+                )
+
+        shot = await capture(self._order_shot_prefix(order, "failed"))
+        return SubmitOutcome(
+            status="FAILED",
+            detail=last_err_detail or "direct_http_no_attempts",
+            screenshot_name=shot,
+            attempts=clicks_sent,
+        )
+
     async def execute_prepared_order(
         self,
         page: Page,
@@ -3199,6 +3769,8 @@ class EasyTraderAdapter:
         first_dispatch_guard: Callable[[], Awaitable[bool]] | None = None,
         initial_click_at: datetime | None = None,
         use_direct_fetch: bool = False,
+        direct_http_client: httpx.AsyncClient | None = None,
+        direct_http_user_agent: str = "",
     ) -> SubmitOutcome:
         """Execute with buffered diagnostics.
 
@@ -3207,10 +3779,57 @@ class EasyTraderAdapter:
         retain the ordinary should_continue check immediately before dispatch.
         ``initial_click_at`` schedules one opening click inside the page via
         ``IN_PAGE_CLICK_JS`` (or ``IN_PAGE_FETCH_JS`` when ``use_direct_fetch=True``
-        and a verified template is cached for the page).
+        and a verified template is cached for the page). When ``direct_http_client``
+        is provided and a matching template is cached, dispatch bypasses Chromium
+        and posts directly over that pre-warmed ``httpx.AsyncClient``.
         """
         trace = _ExecutionTrace()
         http_events: list[dict[str, object]] = []
+        if not effective_dry_run and direct_http_client is not None:
+            direct_req = await self.build_direct_http_order_request(
+                page, order, user_agent=direct_http_user_agent
+            )
+            if direct_req is not None:
+                try:
+                    outcome = await self._execute_direct_http_order(
+                        page,
+                        order,
+                        client=direct_http_client,
+                        direct_req=direct_req,
+                        retry_max_attempts=retry_max_attempts,
+                        retry_window_ms=retry_window_ms,
+                        retry_interval_ms=retry_interval_ms,
+                        acquire_submit_slot=acquire_submit_slot,
+                        should_continue=should_continue,
+                        on_retry_rejection=on_retry_rejection,
+                        first_dispatch_guard=first_dispatch_guard,
+                        initial_click_at=initial_click_at,
+                        trace=trace,
+                        http_events=http_events,
+                    )
+                    for attempt_timing in trace.attempts:
+                        if attempt_timing.outcome == "IN_PROGRESS":
+                            attempt_timing.outcome = outcome.status
+                    return replace(
+                        outcome,
+                        attempt_timings=tuple(trace.attempts),
+                        http_responses=tuple(http_events),
+                    )
+                except BaseException:
+                    for attempt_timing in trace.attempts:
+                        if attempt_timing.outcome == "IN_PROGRESS":
+                            attempt_timing.outcome = "INTERRUPTED"
+                    raise
+                finally:
+                    for timing in trace.attempts:
+                        with suppress(Exception):
+                            logger.info(
+                                "order_attempt_timing user_id=%s order_key=%s timing=%s",
+                                order.user_id,
+                                order.order_key,
+                                json.dumps(asdict(timing), ensure_ascii=False),
+                            )
+            use_direct_fetch = False
         req_map: dict[int, tuple[dict[str, object], float]] = {}
         api_buf = _ApiOutcomeBuffer(started_mono=trace.started_mono)
         pending_api_tasks: set[asyncio.Task[None]] = set()

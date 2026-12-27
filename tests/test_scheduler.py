@@ -3016,3 +3016,336 @@ async def test_fetch_broker_orders_now_guards_busy_audits_and_updates_session(
     assert scheduler.ledger.get_session_health(uid)["status"] == "expired"
     assert uid not in scheduler._last_session_ok_mono
 
+
+@pytest.mark.asyncio
+async def test_scheduler_direct_http_orchestration_fallbacks_and_keepalive(tmp_path, monkeypatch):
+    """direct_http skips click lead, warms each client socket, and falls back cleanly."""
+    from unittest.mock import AsyncMock
+
+    from lithium_easytrader.adapter import (
+        ClickToSendMeasurement,
+        OmsClockProbeResult,
+        OrderFetchTemplateCapture,
+    )
+
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid = 1
+    open_at = datetime.fromisoformat("2026-12-27T08:45:00+03:30")
+    open_at_2 = open_at + timedelta(days=1)
+    open_at_3 = open_at + timedelta(days=2)
+    wall = {"now": open_at - timedelta(seconds=35)}
+
+    scheduler.settings.open_click_mode = "direct_http"
+    scheduler.settings.open_click_lead_enabled = True
+    scheduler.settings.open_click_lead_include_one_way = False
+    scheduler.settings.open_target_bias_ms = -10
+    scheduler.settings.compensate_broker_clock_offset = False
+    scheduler.settings.broker_clock_sync_enabled = True
+    scheduler.settings.broker_server_time_url = (
+        "https://mock-st.local/easy/api/account/server-time"
+    )
+
+    class _EvalBrowser(FakeBrowser):
+        @asynccontextmanager
+        async def page_lease(self, **kwargs):
+            _ = kwargs
+            yield SimpleNamespace(evaluate=AsyncMock())
+
+    scheduler.browser = _EvalBrowser()
+    for dt in (open_at, open_at_2, open_at_3):
+        scheduler._open_edges[dt.isoformat()] = OpenEdgeAverage(
+            sampled_at=dt - timedelta(seconds=120),
+            offset_ms=10.0,
+            rtt_ms=12.0,
+            source="http-date-edge",
+        )
+
+    async def fake_wait(dt: datetime) -> None:
+        if wall["now"] < dt:
+            wall["now"] = dt
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    direct_probes: list[dict[str, object]] = []
+    in_page_probes: list[dict[str, object]] = []
+    lead_calls: list[str] = []
+    seen_exec: list[dict[str, object]] = []
+
+    class DirectStubAdapter(FakeAdapter):
+        def __init__(self, *, cap_ok: bool = True, direct_probe_ok: bool = True) -> None:
+            super().__init__()
+            self.cap_ok = cap_ok
+            self.direct_probe_ok = direct_probe_ok
+            self.template_ready = False
+
+        async def install_order_capture_hook(self, page) -> bool:
+            _ = page
+            return True
+
+        async def capture_order_fetch_template(self, page, order_rec, prepared):
+            _ = (page, order_rec, prepared)
+            if self.cap_ok:
+                self.template_ready = True
+                return OrderFetchTemplateCapture(ok=True, details={"transport": "fetch"})
+            return OrderFetchTemplateCapture(ok=False, reason="capture_timeout_or_empty")
+
+        def has_order_fetch_template(self, page, order_rec) -> bool:
+            _ = (page, order_rec)
+            return self.template_ready
+
+        async def build_direct_http_headers(self, page, target_url, *, user_agent="", **_kw):
+            _ = (page, target_url, user_agent)
+            return {"Accept": "application/json", "Authorization": "Bearer red"}
+
+        async def probe_direct_http_oms_clock(
+            self, client, server_time_url, *, headers, probe_count, warmup, interval_ms, timeout_s
+        ):
+            _ = (server_time_url, headers, interval_ms, timeout_s)
+            direct_probes.append(
+                {"client": client, "probe_count": probe_count, "warmup": warmup}
+            )
+            if not self.direct_probe_ok:
+                return OmsClockProbeResult(
+                    ok=False,
+                    keepalive_only=not warmup,
+                    auth_header_used=True,
+                    reason="http_403",
+                )
+            return OmsClockProbeResult(
+                ok=True,
+                keepalive_only=not warmup,
+                auth_header_used=True,
+                offset_ms=5.0,
+                rtt_ms=20.0,
+                probes_attempted=probe_count,
+                probes_valid=probe_count,
+                probes_kept=probe_count,
+            )
+
+        async def probe_in_page_oms_clock(
+            self, page, server_time_url, *, probe_count, warmup, interval_ms, timeout_s
+        ):
+            _ = (page, server_time_url, interval_ms, timeout_s)
+            in_page_probes.append({"probe_count": probe_count, "warmup": warmup})
+            return OmsClockProbeResult(
+                ok=True,
+                keepalive_only=not warmup,
+                auth_header_used=True,
+                offset_ms=6.0,
+                rtt_ms=24.0,
+                probes_attempted=probe_count,
+                probes_valid=probe_count,
+                probes_kept=probe_count,
+            )
+
+        async def measure_click_to_send(self, page, order_rec, prepared, **_kw):
+            _ = (page, prepared)
+            lead_calls.append(order_rec.order_key)
+            return ClickToSendMeasurement(
+                warmup_ms=40.0,
+                warm_samples_ms=(30.0, 32.0),
+                probe_price=100,
+                touched_form=True,
+                restored_ok=True,
+            )
+
+        async def execute_prepared_order(self, page, order_rec, **kwargs):
+            seen_exec.append(
+                {
+                    "key": order_rec.order_key,
+                    "initial_click_at": kwargs.get("initial_click_at"),
+                    "use_direct_fetch": bool(kwargs.get("use_direct_fetch", False)),
+                    "direct_http_client": kwargs.get("direct_http_client"),
+                }
+            )
+            kwargs.pop("direct_http_client", None)
+            kwargs.pop("direct_http_user_agent", None)
+            return await super().execute_prepared_order(page, order_rec, **kwargs)
+
+    # 1) First order: skips click lead, runs full direct clock sync, dispatches via direct_http
+    scheduler.adapter = DirectStubAdapter(cap_ok=True, direct_probe_ok=True)
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="dh-1",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            ),
+            OrderInput(
+                order_id="dh-2",
+                symbol="شستا",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=2,
+            ),
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o1 = scheduler.ledger.get_order(uid, "dh-1")
+    o2 = scheduler.ledger.get_order(uid, "dh-2")
+    assert o1 is not None and o2 is not None
+    await scheduler._execute_order_lifecycle(o1)
+    assert lead_calls == []
+    assert len(direct_probes) == 1
+    assert direct_probes[0]["probe_count"] == 4
+    assert direct_probes[0]["warmup"] is True
+    assert scheduler._open_edges[open_at.isoformat()].source == "oms-server-time"
+    assert seen_exec[-1]["direct_http_client"] is direct_probes[0]["client"]
+    assert seen_exec[-1]["initial_click_at"] == open_at - timedelta(milliseconds=10)
+    sum1 = _summary(scheduler, uid, "dh-1")
+    assert sum1["open_click_mode"] == "direct_http"
+    assert sum1["open_target_bias_ms"] == -10
+    assert sum1["timestamp_kind"] == "direct_http_request"
+
+    # 2) Second order sharing (open_at, uid): still runs 1-probe keep-alive on its own client
+    wall["now"] = open_at - timedelta(seconds=35)
+    await scheduler._execute_order_lifecycle(o2)
+    assert len(direct_probes) == 2
+    assert direct_probes[1]["probe_count"] == 1
+    assert direct_probes[1]["warmup"] is False
+    assert direct_probes[1]["client"] is not direct_probes[0]["client"]
+    assert seen_exec[-1]["direct_http_client"] is direct_probes[1]["client"]
+
+    # 3) Warmup failure -> fallback to in_page_fetch + fallback in-page OMS probe
+    wall["now"] = open_at_2 - timedelta(seconds=35)
+    scheduler.adapter = DirectStubAdapter(cap_ok=True, direct_probe_ok=False)
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="dh-warmup-fail",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at_2,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o3 = scheduler.ledger.get_order(uid, "dh-warmup-fail")
+    assert o3 is not None
+    await scheduler._execute_order_lifecycle(o3)
+    assert len(in_page_probes) == 1
+    assert seen_exec[-1]["direct_http_client"] is None
+    assert seen_exec[-1]["use_direct_fetch"] is True
+    sum3 = _summary(scheduler, uid, "dh-warmup-fail")
+    assert sum3["open_click_mode"] == "in_page_fetch"
+    assert sum3["open_click_configured_mode"] == "direct_http"
+    assert sum3["open_click_fallback_reason"] == "direct_http_warmup_failed"
+    assert any(
+        a.event == "direct_http_warmup_unavailable" and a.order_key == "dh-warmup-fail"
+        for a in scheduler.ledger.list_audit_logs()
+    )
+
+    # 4) Template capture failure -> runs measure_click_to_send & falls back to in_page
+    wall["now"] = open_at_3 - timedelta(seconds=35)
+    scheduler.adapter = DirectStubAdapter(cap_ok=False, direct_probe_ok=True)
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="dh-cap-fail",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at_3,
+                dry_run=False,
+                retry_max_attempts=2,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    o4 = scheduler.ledger.get_order(uid, "dh-cap-fail")
+    assert o4 is not None
+    await scheduler._execute_order_lifecycle(o4)
+    assert lead_calls == ["dh-cap-fail"]
+    sum4 = _summary(scheduler, uid, "dh-cap-fail")
+    assert sum4["open_click_mode"] == "in_page"
+    assert sum4["open_click_configured_mode"] == "direct_http"
+    assert sum4["open_click_fallback_reason"] == "fetch_template_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_open_target_bias_ms_modes_and_warning(tmp_path, monkeypatch):
+    """open_target_bias_ms shifts click_at across all modes and warns on single-attempt negative."""
+    scheduler, _ = first_submit_fixture(tmp_path)
+    uid = 1
+    open_at = datetime.fromisoformat("2026-12-27T08:45:00+03:30")
+    scheduler.settings.compensate_broker_clock_offset = False
+    scheduler.settings.open_click_lead_enabled = False
+    scheduler.settings.open_click_lead_include_one_way = False
+
+    for mode, ready_kw in (
+        ("direct_http", {"fetch_template_ready": True, "direct_http_ready": True}),
+        ("in_page_fetch", {"fetch_template_ready": True}),
+        ("in_page", {}),
+        ("single", {}),
+    ):
+        scheduler.settings.open_click_mode = mode  # type: ignore[assignment]
+        scheduler.settings.open_target_bias_ms = -25
+        plan_early = scheduler._plan_open_clicks(open_at, user_id=uid, **ready_kw)
+        assert plan_early.mode == mode
+        assert plan_early.target_bias_ms == -25
+        assert plan_early.click_at == (open_at - timedelta(milliseconds=25),)
+
+        scheduler.settings.open_target_bias_ms = 40
+        plan_late = scheduler._plan_open_clicks(open_at, user_id=uid, **ready_kw)
+        assert plan_late.click_at == (open_at + timedelta(milliseconds=40),)
+
+    # Single-attempt negative bias emits warning in clock_compensation
+    wall = {"now": open_at - timedelta(seconds=30)}
+    scheduler.settings.open_click_mode = "in_page"
+    scheduler.settings.open_target_bias_ms = -15
+    scheduler.settings.broker_clock_sync_enabled = False
+
+    async def fake_wait(dt: datetime) -> None:
+        if wall["now"] < dt:
+            wall["now"] = dt
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr("lithium_easytrader.scheduler.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr("lithium_easytrader.adapter.now_tehran", lambda: wall["now"])
+    monkeypatch.setattr(scheduler, "_precision_wait_until", fake_wait)
+
+    scheduler.ledger.import_orders(
+        uid,
+        [
+            OrderInput(
+                order_id="bias-single-warn",
+                symbol="فولاد",
+                side="buy",
+                quantity=10,
+                price=5000,
+                execute_at=open_at,
+                dry_run=False,
+                retry_max_attempts=1,
+            )
+        ],
+        default_max_order_value=1_000_000,
+    )
+    order = scheduler.ledger.get_order(uid, "bias-single-warn")
+    assert order is not None
+    await scheduler._execute_order_lifecycle(order)
+    summary = _summary(scheduler, uid, "bias-single-warn")
+    assert summary["open_target_bias_ms"] == -15
+    assert "open_target_bias_with_single_attempt" in str(
+        summary["clock_compensation"].get("warning", "")
+    )
+
+
