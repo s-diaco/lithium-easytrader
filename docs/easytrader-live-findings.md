@@ -283,3 +283,40 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 - Negative values fire earlier (advance) to probe EasyTrader's true `8701` ingress cutoff; positive values fire later (delay).
 - **Recommended calibration approach:** Use `retry_max_attempts >= 2` (with `retry_window_ms >= 5000` and `retry_interval_ms = 350`) when testing negative bias so an early `8701` rejection can retry safely; negative bias with `retry_max_attempts = 1` emits `open_target_bias_with_single_attempt`.
 
+---
+
+## 13. `2026-12-27` VPS vs PaaS Network Routing, DNS & CPU Latency Diagnosis
+
+### Capture Scope
+- **Window:** `2026-12-27 13:08–13:12 Asia/Tehran` (off-hours, read-only probes; zero `PENDING` orders on either host).
+- **Hosts & ASNs:**
+  - **Production VPS (`PS1741450680`, `193.111.234.251`, v`0.11.1`):** `AS43754` (Asiatech / `IR-ARAZ-DC-20191011`, `IR`), 2 shared KVM vCPUs (`Xeon E5-2680 v4 @ 2.40GHz`), 8 containers.
+  - **PaaS (`lithiumv2`, `ProPlus` 2000m CPU / 4GiB RAM, v`0.12.0`):** `AS41227` (Sotoon Cloud Infrastructure, `IR`), egress `87.247.168.144`.
+  - **Targets (`api-mts.orbis.easytrader.ir`, `d.easytrader.ir`):** `45.156.200.{64,97,129,145}` (`45.156.200.0/24`), `AS214277` (Mofid Brokerage PJSC / `MofidNet01`, `IR`). No `AAAA` records; identical IPv4 set across system, `1.1.1.1`, `8.8.8.8`, `178.22.122.100`, and `185.51.200.2`.
+
+### Key Measured Baseline (Off-Hours)
+- **Pure IPv4 TCP connect (no DNS):**
+  - VPS container: `.97/.129/.145` `0.56–0.79 ms` (med `0.61–0.74 ms`); `.64` `0.64 ms` med (`12.4–13.5 ms` cold first-SYN spike).
+  - PaaS container: `.97/.129/.145` `0.93–2.89 ms` (med `1.12–1.31 ms`); `.64` `1.34 ms` med (`19.2–20.2 ms` cold first-SYN spike).
+- **Warm HTTP/1.1 keep-alive (`n=20`, TLSv1.3):**
+  - VPS container: `api-mts` (`401`) **`4.66 / 5.56 / 6.24 / 6.46 ms`** (jitter `1.80 ms`, stdev `0.52 ms`); `d.easytrader.ir` (`GET 200`) **`6.55 / 7.37 / 9.30 / 15.33 ms`** (jitter `8.78 ms`, stdev `1.84 ms`). VPS host `curl -4` warm RTT was `3.73–5.75 ms` (Docker bridge overhead `~1.2–1.8 ms`).
+  - PaaS container: `api-mts` (`401`) **`4.85 / 5.83 / 8.11 / 8.21 ms`** (jitter `3.36 ms`, stdev `0.84 ms`); `d.easytrader.ir` (`GET 200`) **`6.62 / 7.85 / 10.08 / 10.32 ms`** (jitter `3.70 ms`, stdev `1.10 ms`).
+- **VPS `mtr -4 -r -c 20 -w`:** 6 domestic hops, **0 foreign hops**, `0.6–0.9 ms` avg, `0.0%` loss on hops 1–5 (`40–50%` ICMP rate-limiting on edge hop 6 only; `0%` TCP loss).
+- **CPU, throttling & NTP:**
+  - VPS historical `sar` (`08:40–08:50` on Dec 26 & 27): `%steal = 0.11–0.16%`, `%idle = 90–94%`; live `mpstat` `%steal = 0.00%`; container `nr_throttled = 0`; `sleep_jitter_ms` `0.11 / 0.29 / 0.59 ms`; NTP `offset = 0.005 ms` (`systemd-timesyncd` stratum 2: `-257 µs`, delay `851 µs`, jitter `260 µs`).
+  - PaaS container: NTP `offset = -0.064 ms`, but **`nr_throttled = 67` (`throttled_usec = 6,086,430` ≈ `6.09 s`)** and `sleep_jitter_ms` `0.10 / 2.06 / 4.47 ms`.
+
+### Root Causes Identified
+1. **`d.easytrader.ir` `105.8 ms` / `check-clock` `102.28 ms` (compound DNS + `HEAD` bug):**
+   - VPS `/run/systemd/resolve/resolv.conf` listed 3 foreign resolvers first (`8.8.8.8` `52–61 ms`, `1.1.1.1` `85–87 ms`, `9.9.9.9` `82–114 ms`), so glibc/Docker (`127.0.0.11`) ignored Iranian DNS (`217.218.155.155`, `1 ms`) past `MAXNS=3` and bypassed `systemd-resolved` caching (`87.9–178.4 ms` per container lookup). Clean official Iranian resolvers tested at `1–2 ms` for both `A` and `AAAA`: `217.218.155.155` (`1 ms`), `217.218.127.127` (`1 ms`), `194.225.62.80` (`2 ms`).
+   - All 4 `d.easytrader.ir` IPs return **`Connection: close`** on HTTP/1.1 `HEAD` (while returning `Connection: keep-alive` on HTTP/1.1 `GET`). `timeutil._probe_http_date_once()` sent `HEAD` over HTTP/1.1, tearing down the socket on every probe and forcing a fresh foreign DNS + TCP + TLS handshake (`97.6–144.6 ms` VPS; `14.6–137.1 ms` PaaS with K8s CoreDNS `options ndots:5`).
+2. **`api-mts` `34.77 ms` + `17.76 ms` `observed_click_to_send_ms` at `08:44:54–08:45:00`:**
+   - Off-hours RTT is `5.6–5.8 ms` on both ASNs; both spiked together at `08:44:54` (`24.62 ms` PaaS vs `34.77 ms` VPS), isolating `~20 ms` to EasyTrader backend load rather than VPS WAN routing.
+   - The remaining VPS excess (`+10 ms` jitter and `17.76 ms` vs `3.85 ms` `observed_click_to_send_ms`) aligns with Chromium + Service Worker contention on the 2-vCPU 8-container VPS (`0.11.1` vs PaaS `0.12.0`).
+
+### Remediations Implemented
+1. **Service-scoped Iranian DNS (`deploy/selfhost-overlay.yml`):** Set `dns: [217.218.155.155, 217.218.127.127, 1.1.1.1]` on `lithium-easytrader` (fits `MAXNS=3`, avoids touching other containers or host DNS).
+2. **Keep-alive `GET` switch on `HEAD` `Connection: close` (`src/lithium_easytrader/timeutil.py`):** `_probe_http_date_once()` detects `Connection: close` on `HEAD` and `measure_broker_clock_offset()` switches subsequent warmup and second-edge probes to keep-alive `GET`.
+3. **Rollout of PR #63 (`OPEN_CLICK_MODE=direct_http`):** Enabled on both Production VPS and PaaS to remove Chromium + Service Worker from the `08:45:00` hot path.
+4. **Follow-up items (deferred):** Phase 3 open-window benchmark (`08:35 / 08:43 / 08:45:10 Asia/Tehran`, Sat–Wed, on a host without a `PENDING` order), and PaaS plan sizing review (`proplus` → `ultra`) only if `nr_throttled` continues rising under `direct_http`.
+
