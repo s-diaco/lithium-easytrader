@@ -315,7 +315,7 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
    - The remaining VPS excess (`+10 ms` jitter and `17.76 ms` vs `3.85 ms` `observed_click_to_send_ms`) aligns with Chromium + Service Worker contention on the 2-vCPU 8-container VPS (`0.11.1` vs PaaS `0.12.0`).
 
 ### Remediations Implemented
-1. **Service-scoped Iranian DNS (`deploy/selfhost-overlay.yml`):** Set `dns: [217.218.155.155, 217.218.127.127, 1.1.1.1]` on `lithium-easytrader` (fits `MAXNS=3`, avoids touching other containers or host DNS).
+1. **Service-scoped Iranian DNS (`deploy/selfhost-overlay.yml`):** Set `dns: [217.218.155.155, 217.218.127.127, 194.225.62.80]` on `lithium-easytrader` (strictly Iranian-only TIC + IPM resolvers, fits `MAXNS=3`, avoids touching other containers or host DNS).
 2. **Keep-alive `GET` switch on `HEAD` `Connection: close` (`src/lithium_easytrader/timeutil.py`):** `_probe_http_date_once()` detects `Connection: close` on `HEAD` and `measure_broker_clock_offset()` switches subsequent warmup and second-edge probes to keep-alive `GET`.
 3. **Rollout of PR #63 (`OPEN_CLICK_MODE=direct_http`):** Enabled on both Production VPS and PaaS to remove Chromium + Service Worker from the `08:45:00` hot path.
 4. **Follow-up items (deferred):** Phase 3 open-window benchmark (`08:35 / 08:43 / 08:45:10 Asia/Tehran`, Sat–Wed, on a host without a `PENDING` order), and PaaS plan sizing review (`proplus` → `ultra`) only if `nr_throttled` continues rising under `direct_http`.

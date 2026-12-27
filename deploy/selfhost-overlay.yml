@@ -19,7 +19,7 @@ services:
     dns:
       - 217.218.155.155
       - 217.218.127.127
-      - 1.1.1.1
+      - 194.225.62.80
     environment:
       - TZ=${TZ:-Asia/Tehran}
       - DATA_DIR=/app/data
