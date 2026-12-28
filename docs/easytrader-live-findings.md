@@ -320,3 +320,25 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 3. **Rollout of PR #63 (`OPEN_CLICK_MODE=direct_http`):** Enabled on both Production VPS and PaaS to remove Chromium + Service Worker from the `08:45:00` hot path.
 4. **Follow-up items (deferred):** Phase 3 open-window benchmark (`08:35 / 08:43 / 08:45:10 Asia/Tehran`, Sat–Wed, on a host without a `PENDING` order), and PaaS plan sizing review (`proplus` → `ultra`) only if `nr_throttled` continues rising under `direct_http`.
 
+---
+
+## 14. `2026-12-28` First Live `direct_http` Open Telemetry & Queue Results
+
+### Pre-Open Baseline (`08:28 Asia/Tehran`)
+- **Production VPS (`AS43754`, Iranian-only DNS `[217.218.155.155, 217.218.127.127, 194.225.62.80]`):** DNS `d.easytrader.ir` `2.29 ms` v4 / `3.21 ms` v6, `api-mts` `14.91 ms` v4 / `3.23 ms` v6; cold `tcp_ms` incl. DNS `3.19 ms` (`api-mts`) / `2.39 ms` (`d.easytrader.ir`); warm `api-mts` keep-alive (`n=20`, `401`) `4.67 / 5.54 / 8.34 / 9.06 ms`; `sleep_jitter_ms` `0.11 / 0.14 / 1.57 ms`; `nr_throttled = 0`.
+- **PaaS (`AS41227`, CoreDNS `ndots:5`):** DNS `63.85–91.90 ms`; warm `api-mts` keep-alive (`n=20`, `401`) `4.32 / 5.52 / 6.54 / 6.95 ms`; `sleep_jitter_ms` `0.08 / 0.19 / 0.20 ms`; `nr_throttled = 0` (`236,416` periods pre-open).
+
+### Sanitized `2026-12-28` `08:45:00` observations (`direct_http`, `COMPENSATE_BROKER_CLOCK_OFFSET=true`, `include_one_way=true`, `safety_margin=0`, `open_target_bias_ms=0`, `retry_max_attempts=2`)
+- **Production VPS (`ختوسعه`, `BUY 17k @ 8,340`):** NTP `+0.003 ms`; `T - 3m` `open_edge_average_ready` (`http-date-edge`) **`5.68 ms`** (`5/5` kept, `5.28–6.40 ms`, down from `105.82 ms`); `T - 5s` `open_oms_clock_ready` (`direct_http`) **`10.23 ms`** (`one_way: 5.12 ms`, offset `+2.54 ms`, `4/4` warm `9.52–11.39 ms`, jitter `1.87 ms`, cold #0 `20.08 ms`); `planned_click_drift_ms: +0.072 ms`; `observed_click_to_send_ms: 0.004 ms`; `POST` sent `08:44:59.992412` (est. OMS arrival `08:45:00.00007`); `response_rtt_ms: 1,113.79 ms`; `exec_duration_ms: 1,454.61 ms`; Attempt 1 `SUBMITTED` (`isSuccessful: true`, `0` `8701`, `0` fallback); OMS `createDateTime: 2026-12-28T08:45:00.8667247+03:30` (`OnBoard`), queue **`#12,463`** (volume ahead **`808,775,292`**); `nr_throttled = 0`.
+- **PaaS (`سلیمان`, `BUY 100k @ 20,910`):** NTP `-0.022 ms`; `T - 3m` `open_edge_average_ready` (`http-date-edge`) **`6.11 ms`** (`4/5` kept, dropped `20.99 ms`); `T - 5s` `open_oms_clock_ready` (`direct_http`) **`8.95 ms`** (`one_way: 4.47 ms`, offset `+2.77 ms`, `3/4` warm `7.88–10.73 ms`, cold #0 `111.57 ms`, dropped `58.05 ms` spike); `planned_click_drift_ms: +0.065 ms`; `observed_click_to_send_ms: 0.002 ms`; `POST` sent `08:44:59.992825` (est. OMS arrival `08:45:00.00007`); `response_rtt_ms: 1,175.69 ms`; `exec_duration_ms: 1,557.06 ms`; Attempt 1 `SUBMITTED` (`isSuccessful: true`, `0` `8701`, `0` fallback); OMS `createDateTime: 2026-12-28T08:45:00.8955263+03:30` (`OnBoard`), queue **`#5,772`** (volume ahead **`388,700,813`**); `cgroup` `nr_throttled` jumped `0 → 70` (`+6.29 s` throttled during `08:35–08:45` Chromium precheck/prewarm).
+
+### Post-Open Snapshot (`08:46:32–08:46:50 Asia/Tehran`)
+- **VPS:** `api-mts` keep-alive `3.13 / 4.21 / 4.92 / 5.27 ms` (jitter `2.14 ms`), `d.easytrader.ir` keep-alive `5.94 / 6.42 / 7.83 / 392.66 ms` (1 outlier), `sleep_jitter_ms` `0.12 / 0.18 / 0.36 ms`, `vmstat 1 5` `%st = 0%`, `mtr -4 -c 10 api-mts` 6 domestic hops `0.3–0.9 ms` avg (`0%` loss hops 1–5; `20%` ICMP rate-limit hop 6).
+- **PaaS:** `api-mts` keep-alive `4.01 / 4.67 / 7.43 / 12.40 ms` (jitter `8.39 ms`), `d.easytrader.ir` keep-alive `6.24 / 6.93 / 8.34 / 10.33 ms`, `sleep_jitter_ms` `0.07 / 1.24 / 2.56 ms`.
+
+### Takeaways
+1. Service-scoped Iranian DNS + `HEAD→GET` keep-alive cut VPS `open_edge_average_ready` from `105.82 ms` to **`5.68 ms`** (`18.6×` faster) and eliminated `~100 ms` cold lookup spikes seen on PaaS (`111.57 ms` vs `20.08 ms`).
+2. `direct_http` eliminated Chromium + Service Worker dispatch lag (`17.76 ms → 0.004 ms` VPS; `3.85 ms → 0.002 ms` PaaS) and moved both hosts into `08:45:00.8xx` OMS registration (VPS `28.8 ms` ahead of PaaS with `0` CPU throttling).
+3. `0` `8701` rejections at estimated arrival `08:45:00.00007` (`+0.07 ms`, `retry_max_attempts=2`) confirms room to test a small negative `open_target_bias_ms` (e.g. `-5` to `-10 ms` on one host with the other as `0 ms` control).
+4. PaaS `ProPlus` still throttled `+70` periods (`6.29 s`) during the Chromium precheck/prewarm burst; VPS remains the cleaner unthrottled primary without upgrading PaaS to `ultra`.
+
