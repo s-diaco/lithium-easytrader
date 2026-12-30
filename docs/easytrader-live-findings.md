@@ -359,3 +359,20 @@ Sanitized summary of live production VPS runs executed during TSE market hours w
 1. **`-20 ms` passed cleanly on Attempt 1** with `0` `8701` rejections, widening VPS's OMS registration lead over PaaS from `28.8 ms` (at `0/0` on `2026-12-28`) to **`60.4 ms`** (`-176.0 ms` on HTTP response) and improving VPS queue (`#12,463 → #12,176`) despite ~250 ms heavier open load.
 2. **Next binary-search step (`2026-12-30`):** Promote PaaS to the proven **`-20 ms`** and step VPS to **`-50 ms`** (keeping `retry_max_attempts >= 2`) to bracket EasyTrader's true `8701` ingress cutoff.
 
+---
+
+## 16. `2026-12-30` `open_target_bias_ms` A/B Calibration (`-50 ms` vs `-20 ms`)
+
+### Configuration
+- Both hosts ran `direct_http`, `COMPENSATE_BROKER_CLOCK_OFFSET=true`, `include_one_way=true`, `safety_margin=0`, `retry_max_attempts=2`, `retry_window_ms=5000`.
+- **Probe (Production VPS):** `open_target_bias_ms = -50`.
+- **Control (PaaS `lithiumv2`):** `open_target_bias_ms = -20`.
+
+### Sanitized `2026-12-30` `08:45:00` observations
+- **Production VPS (`کاوان`, `BUY 1k @ 80,540`, `bias = -50 ms`):** NTP `-0.002 ms`; `T - 3m` `open_edge_average_ready` (`http-date-edge`) `5.97 ms` (`4/5` kept); `T - 5s` `open_oms_clock_ready` (`direct_http`) `9.12 ms` (`one_way: 4.56 ms`, offset `+3.41 ms`, `4/4` warm `7.75–11.32 ms`, cold #0 `17.84 ms`); `planned_click_drift_ms: +0.104 ms`; `observed_click_to_send_ms: ~0 ms`; `POST` sent `08:44:59.942134` (est. ingress arrival `08:44:59.95010`, `-49.9 ms`); `response_rtt_ms: 297.73 ms` (`received_at: 08:45:00.2399`, `exec_duration_ms: 628.2 ms`); Attempt 1 `SUBMITTED` (`isSuccessful: true`, `0` `8701`, `0` fallback); OMS `createDateTime: 2026-12-30T08:45:00.0587365+03:30` (`OnBoard`), queue **`#837`** (volume ahead **`16,278,323`**); ingress → OMS `createDateTime` pipeline `108.6 ms`; `nr_throttled = 0`.
+- **PaaS (`سلیمان`, `BUY 100k @ 23,040`, `bias = -20 ms`):** NTP `-0.336 ms`; `T - 3m` `open_edge_average_ready` (`http-date-edge`) `5.90 ms` (`5/5` kept); `T - 5s` `open_oms_clock_ready` (`direct_http`) `8.98 ms` (`one_way: 4.49 ms`, offset `+0.97 ms`, `4/4` warm `7.85–10.81 ms`, cold #0 `85.49 ms`); `planned_click_drift_ms: +0.071 ms`; `observed_click_to_send_ms: ~0 ms`; `POST` sent `08:44:59.974611` (est. ingress arrival `08:44:59.98007`, `-19.9 ms`); `response_rtt_ms: 428.34 ms` (`received_at: 08:45:00.4029`, `exec_duration_ms: 806.52 ms`); Attempt 1 `SUBMITTED` (`isSuccessful: true`, `0` `8701`, `0` fallback); OMS `createDateTime: 2026-12-30T08:45:00.0905292+03:30` (`OnBoard`), queue **`#2,844`** (volume ahead **`196,026,147`**); ingress → OMS `createDateTime` pipeline `110.5 ms`; `cgroup` `nr_throttled` jumped `31 → 80` (`+7.03 s` throttled during `08:36–08:46`).
+
+### Takeaways & Next Step (`2027-01-02`)
+1. **Exact 1:1 linear scaling & `~109 ms` pipeline delay:** Advancing `open_target_bias_ms` by `30 ms` (`-20 → -50 ms`) yielded **`31.8 ms` earlier OMS `createDateTime`** (`08:45:00.0905 → 08:45:00.0587`) and **`163.1 ms` earlier HTTP completion**. Both hosts showed an almost identical `108.6–110.5 ms` delay between estimated ingress arrival and OMS `createDateTime`, with `0` `8701` rejections at `-50 ms` (`+58.7 ms` margin still remaining).
+2. **Next binary-search step (`2027-01-02`):** Promote PaaS to the proven **`-50 ms`** and step VPS to **`-85 ms`** (keeping `retry_max_attempts >= 2`) to probe near the `~100 ms` pipeline floor.
+
