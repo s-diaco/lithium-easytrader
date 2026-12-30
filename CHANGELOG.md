@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.1](https://github.com/s-diaco/lithium-easytrader/compare/v0.13.0...v0.13.1) (2026-12-30)
+
+
+### Documentation
+
+* add 2026-12-28 live direct_http open telemetry and queue results ([52eb19c](https://github.com/s-diaco/lithium-easytrader/commit/52eb19cea86c2fc1cc7a156f879e05d4971e09f1))
+* add 2026-12-28 live direct_http open telemetry and queue results ([a8d8dcc](https://github.com/s-diaco/lithium-easytrader/commit/a8d8dcc2f79cb966bd3109d5ae41124b6b63d8b4))
+* add 2026-12-29 open_target_bias_ms A/B calibration results ([3495a5e](https://github.com/s-diaco/lithium-easytrader/commit/3495a5e97e8f73b1798dfd2ba51b21dbe897fa07))
+* add 2026-12-29 open_target_bias_ms A/B calibration results ([5a27a79](https://github.com/s-diaco/lithium-easytrader/commit/5a27a794ab284b9440d16998e7b697ce433858ae))
+* add 2026-12-30 open_target_bias_ms A/B calibration results ([d38e5cd](https://github.com/s-diaco/lithium-easytrader/commit/d38e5cdcbd93d62117bb5691a3ac891467111494))
+* add 2026-12-30 open_target_bias_ms A/B calibration results ([e100a1a](https://github.com/s-diaco/lithium-easytrader/commit/e100a1ae37e3d18143c1c3bd12a79248cc6573e2))
+
 ## [0.13.0](https://github.com/s-diaco/lithium-easytrader/compare/v0.12.0...v0.13.0) (2026-12-27)
 
 
